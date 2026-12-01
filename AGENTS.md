@@ -30,7 +30,7 @@ CI builds for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. The co
 | Path | What it holds |
 |---|---|
 | `crates/ca-server/` | The server binary: configuration, startup, supervision of the parts. |
-| `crates/ca-<part>/` | One library crate per part of the architecture, such as `ca-ingest` or `ca-recorder`. Later plans add them. |
+| `crates/ca-<name>/` | The library crates. The media crates keep the split of the code they come from, such as `ca-core`, `ca-rtsp` and `ca-mux`. The crates that Camera Assistant adds are named after the parts of the architecture, such as `ca-recorder`. Later plans add them. |
 | `modules/ca-detect-<target>/` | One binary per open detection module. |
 | `conformance/` | The conformance kit: reference cases and the runner. |
 | `models/` | The model manifest: source, licence and sha256 of every model. |
@@ -40,12 +40,12 @@ The workspace includes `crates/*` and `modules/*` by glob, so a new crate there 
 ## Conventions
 
 - **Workspace settings.** A crate inherits the shared package fields and lints (`lints.workspace = true`). Every dependency is declared once in `[workspace.dependencies]` of the root `Cargo.toml`, and a crate uses it with `dep = { workspace = true }`.
-- **No `unsafe`.** `unsafe_code` is forbidden in every crate, except a crate that wraps a C library. Such a crate is named `*-sys` or is a hardware module, sets its own lints, and says in its README why it needs `unsafe`.
+- **No `unsafe`.** `unsafe_code` is forbidden in every crate, except a crate that wraps a C library. Such a crate is named `*-sys` or is a detection module, sets its own lints, and says in its README why it needs `unsafe`.
 - **Warnings fail CI.** Fix the cause.
 - **Tests come with the change**, next to the code they test. A bug fix comes with a test that fails without the fix.
 - **Error handling and logging.** The crates for these are not chosen yet. The plan step of your issue decides; do not pick one on your own.
 - **No secrets in logs.** Log lines, errors and API answers never contain camera passwords, tokens or stream addresses with credentials in them.
-- **Dependency licences.** A new external dependency must be under Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, Zlib or Unicode-3.0, and come from crates.io. Crates of this workspace depend on each other by path. Models must be Apache-2.0 or MIT and have an entry in `models/models.toml`. FFmpeg is only used as an LGPL build. Closed vendor runtimes never enter this repository.
+- **Dependency licences.** A new external dependency must be under Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, Zlib or Unicode-3.0, and come from crates.io. MPL-2.0 is allowed for a dependency that is used unmodified. The one git dependency is Retina, the RTSP client, pinned to a commit. Crates of this workspace depend on each other by path. Models must be Apache-2.0 or MIT and have an entry in `models/models.toml`. FFmpeg is only used as an LGPL build. Closed vendor runtimes never enter this repository.
 
 ## What not to do
 
