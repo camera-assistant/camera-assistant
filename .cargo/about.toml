@@ -22,5 +22,5 @@ targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
 
-# Our own `publish = false` crates are rocko, MIT OR Apache-2.0, not third parties.
+# Our own `publish = false` crates are this workspace's, Apache-2.0, not third parties.
 private = { ignore = true }

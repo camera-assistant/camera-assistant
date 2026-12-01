@@ -3,10 +3,19 @@ name = "ca-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 repository.workspace = true
 
 [dependencies]
 clap = { workspace = true }
 
-[lints]
-workspace = true
+# The lighter gate of the crates Camera Assistant adds (AGENTS.md, "Two levels of gates"): no
+# `unsafe`, and clippy's default lints with warnings as errors. The workspace table holds the
+# strict set of the media crates.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# clippy.toml's `disallowed-methods` are the media crates' design rules, with `rocko_core`
+# replacements this crate does not use.
+disallowed_methods = "allow"

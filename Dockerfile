@@ -4,7 +4,7 @@
 #
 #   COPY --from=ghcr.io/<owner>/rocko:<version>@sha256:<digest> /rocko /bin/rocko
 #
-# Or it runs as it is, rootless, read-only and without a capability (README.md, "Running in a
+# Or it runs as it is, rootless, read-only and without a capability (docs/media-daemon.md, "Running in a
 # container", has the same as a Podman Quadlet unit, and says why no host network is needed):
 #
 #   podman run -d --name rocko --read-only --cap-drop=all --security-opt=no-new-privileges \
@@ -20,7 +20,7 @@
 # ROCKO_USER and ROCKO_GROUP, the same 65532.
 #
 # A /data volume of the 0.0.1 image (root's, its clients directory 65534's) suits neither start:
-# give it to 65532 once (README.md, "Running in a container"):
+# give it to 65532 once (docs/media-daemon.md, "Running in a container"):
 #
 #   podman run --rm -v rocko-data:/data mirror.gcr.io/library/busybox:1.37.0 chown -R 65532:65532 /data
 #
@@ -38,7 +38,7 @@ LABEL org.opencontainers.image.title="rocko" \
       org.opencontainers.image.description="Memory-safe media daemon for IP cameras." \
       org.opencontainers.image.url="https://github.com/edenhaus/rocko" \
       org.opencontainers.image.source="https://github.com/edenhaus/rocko" \
-      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0"
 ARG TARGETARCH
 # Root's, so the account the daemon runs as cannot change it.
 COPY --chmod=0755 target/image/${TARGETARCH}/rocko /rocko

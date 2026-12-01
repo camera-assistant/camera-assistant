@@ -1,17 +1,17 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "fuzz"]
+members = ["crates/*", "modules/*", "fuzz"]
 # A bare `cargo build`/`cargo test` leaves the fuzz targets out; `--workspace` (clippy, hack)
 # checks them too. They are built for fuzzing only by `cargo fuzz build` (scripts/fuzz.sh, CI).
-default-members = ["crates/*"]
+default-members = ["crates/*", "modules/*"]
 
 [workspace.package]
 version = "0.0.0-dev"
 edition = "2024"
-license = "MIT OR Apache-2.0" # see README, License
+license = "Apache-2.0"
 publish = false
 rust-version = "1.99"
-repository = "https://github.com/edenhaus/rocko"
+repository = "https://github.com/camera-assistant/camera-assistant"
 readme = "README.md"
 keywords = ["media-server", "webrtc", "rtsp", "camera", "streaming"]
 categories = ["multimedia::video", "network-programming"]
@@ -64,7 +64,8 @@ nix = { version = "0.32", default-features = false }
 # Syscall numbers for the seccomp allowlists, and the worker's DSCP control message (`cmsghdr`,
 # `IP_TOS`, `IPV6_TCLASS`), which rustix cannot send; everything else goes through rustix.
 libc = { version = "0.2", default-features = false }
-# The command line of the one binary: subcommands, flags and `ROCKO_*` environment variables.
+# The command lines of the binaries: `rocko`'s subcommands, flags and `ROCKO_*` environment
+# variables, and `ca-server`'s.
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 # The standalone TOML configuration file, below flags and environment in precedence.
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
