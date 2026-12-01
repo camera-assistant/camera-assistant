@@ -1,0 +1,304 @@
+[package]
+name = "rocko-fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "cargo-fuzz targets, one per untrusted input: a member of the root workspace, built for fuzzing by `cargo fuzz build` on the pinned nightly"
+
+[package.metadata]
+cargo-fuzz = true
+
+# No `[lints] workspace = true` yet: the targets are harness code that predates the workspace
+# lints (a panic is how a target reports a finding; the harnesses drive real sockets on real
+# time), so clippy skips this crate (.pre-commit-config.yaml) and the fuzz-check hook type-checks it.
+
+# The workspace's dependencies, with the features the targets drive besides.
+[dependencies]
+bytes.workspace = true
+libfuzzer-sys.workspace = true
+mp4-atom.workspace = true
+rocko-api.workspace = true
+rocko-api-types.workspace = true
+rocko-codec = { workspace = true, features = ["test-util"] }
+rocko-core = { workspace = true, features = ["test-util"] }
+rocko-hls.workspace = true
+rocko-http.workspace = true
+rocko-ipc.workspace = true
+rocko-mux.workspace = true
+rocko-rtsp.workspace = true
+rocko-supervisor.workspace = true
+rocko-testing.workspace = true
+rocko-webrtc.workspace = true
+rocko-worker.workspace = true
+serde_json.workspace = true
+str0m.workspace = true
+tokio = { workspace = true, features = ["net", "time", "io-util", "macros"] }
+tokio-util.workspace = true
+url.workspace = true
+
+[[bin]]
+name = "ipc_message"
+path = "fuzz_targets/ipc_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h264_normalize"
+path = "fuzz_targets/h264_normalize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h264_sps"
+path = "fuzz_targets/h264_sps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h265_normalize"
+path = "fuzz_targets/h265_normalize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h265_ptl"
+path = "fuzz_targets/h265_ptl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "annexb_normalize"
+path = "fuzz_targets/annexb_normalize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stun_message"
+path = "fuzz_targets/stun_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "turn_message"
+path = "fuzz_targets/turn_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_framer"
+path = "fuzz_targets/relay_framer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aac_config"
+path = "fuzz_targets/aac_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aac_depacketize"
+path = "fuzz_targets/aac_depacketize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aac_decode"
+path = "fuzz_targets/aac_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sdp_offer"
+path = "fuzz_targets/sdp_offer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "api_json"
+path = "fuzz_targets/api_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clock_sync"
+path = "fuzz_targets/clock_sync.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtsp_session"
+path = "fuzz_targets/rtsp_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webrtc_session"
+path = "fuzz_targets/webrtc_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aac_transcode"
+path = "fuzz_targets/aac_transcode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtp_demux"
+path = "fuzz_targets/rtp_demux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ice_tcp_accept"
+path = "fuzz_targets/ice_tcp_accept.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_message"
+path = "fuzz_targets/ws_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_pins"
+path = "fuzz_targets/client_pins.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metrics_accept"
+path = "fuzz_targets/metrics_accept.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pair_request"
+path = "fuzz_targets/pair_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "talkback_depacketize"
+path = "fuzz_targets/talkback_depacketize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hls_playlist"
+path = "fuzz_targets/hls_playlist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aac_adts"
+path = "fuzz_targets/aac_adts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ts_demux"
+path = "fuzz_targets/ts_demux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fmp4_segment"
+path = "fuzz_targets/fmp4_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fmp4_mux"
+path = "fuzz_targets/fmp4_mux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hls_session"
+path = "fuzz_targets/hls_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recording_audio"
+path = "fuzz_targets/recording_audio.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webrtc_ingest"
+path = "fuzz_targets/webrtc_ingest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fmp4_live"
+path = "fuzz_targets/fmp4_live.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hls_request"
+path = "fuzz_targets/hls_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hls_route"
+path = "fuzz_targets/hls_route.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "live_path"
+path = "fuzz_targets/live_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "live_records"
+path = "fuzz_targets/live_records.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,286 @@
+# Contributor tooling and tasks. `mise install`, then `mise tasks` for the list.
+# Checks live in .pre-commit-config.yaml; `mise run check` runs all of them.
+#
+# mise.lock records every downloaded tool's URL and SHA-256 for linux-x64, linux-arm64 and
+# macos-arm64, and `mise install` checks each download against it (CI installs `--locked`). After
+# changing a tool, run `mise lock` and commit both files; Renovate does the same for its updates.
+
+# The release that wrote mise.lock (lockfile revision 2) and that CI pins (jdx/mise-action `version`).
+min_version = "2026.11.0"
+
+[settings]
+# Rust comes from rust-toolchain.toml, so the version is pinned in one place.
+idiomatic_version_file_enable_tools = ["rust"]
+# `cargo:` tools build from crates.io source with `cargo install --locked` (the registry checks
+# each crate's SHA-256), never a cargo-binstall download, which mise.lock could not check.
+cargo.binstall = false
+
+[tools]
+prek = "0.5.10"
+cargo-deny = "0.20.2"
+shellcheck = "0.11.0" # actionlint checks workflow scripts with it when it is on PATH, as on the CI runners
+zizmor = "1.32.0" # the workflows' security audit: the prek hook offline, CI's Zizmor job online (one pin for both)
+grype = "0.121.3" # the release image's vulnerability scan (scripts/scan-image.sh: CI's Rootless Podman job, release.yml)
+"github:nextest-rs/nextest" = { version = "0.9.152", version_prefix = "cargo-nextest-" }
+"github:rust-cross/cargo-zigbuild" = "0.24.1"
+"github:rust-secure-code/cargo-auditable" = "0.7.7" # the release binary's dependency list, embedded for scanners and `cargo audit bin`
+zig = "0.17.1" # C compiler and linker for every musl build, tests included (see .cargo/config.toml)
+cmake = "4.5.0" # builds the bundled libopus (`opusic-sys`, behind the `opus` crate) on every host
+"github:taiki-e/cargo-llvm-cov" = "0.9.1" # line coverage gate
+"cargo:cargo-mutants" = "27.1.0" # mutation testing gate (no aarch64-darwin release asset, so built from source)
+"github:taiki-e/cargo-hack" = "0.6.46" # checks every feature combination builds
+"github:boshen/cargo-shear" = "v1.14.1" # fails on unused dependencies
+"github:EmbarkStudios/cargo-about" = "0.9.3" # THIRD_PARTY_LICENSES.md of a release (`mise run licenses`)
+"github:CycloneDX/cyclonedx-rust-cargo" = { version = "0.5.10", version_prefix = "cargo-cyclonedx-" } # the CycloneDX SBOM of a release (`mise run sbom`)
+uv = "0.13.8" # the browser test's Python, Selenium and pytest, and its checks (tests/browser/uv.lock)
+
+# The camera of the browser and interop tests: ffmpeg encodes and publishes, MediaMTX serves RTSP
+# and HLS; ffmpeg alone serves raw MPEG-TS over HTTP.
+# Third-party tools on purpose, so the stream is not our own reading of the specs.
+"github:bluenviron/mediamtx" = "v1.21.4"
+# The scraper of the metrics test (`mise run interop`, the ignored `prometheus_` test): a real
+# Prometheus scraping the daemon over mutual TLS, so the exposition and Go's TLS path (the server
+# certificate's DNS name, `server_name`, the client certificate) are a third party's reading.
+"github:prometheus/prometheus" = "3.16.0"
+# FFmpeg 9.0.2, static GPL builds (libx264, libopus; the native aac and pcm_mulaw encoders). Linux:
+# BtbN/FFmpeg-Builds, the build ffmpeg.org links, a month-end autobuild (kept for years, the daily
+# ones only for weeks) from the release/9.0 branch. macOS arm64 (the Safari browser test): Martin
+# Riedl's static release build; evermeet.cx, the one ffmpeg.org links, is Intel-only.
+"github:BtbN/FFmpeg-Builds" = { version = "autobuild-2026-09-30-13-08", version_prefix = "", os = ["linux"], strip_components = 1, bin_path = "bin", platforms = { linux-x64 = { asset_pattern = "ffmpeg-n9.0.2-17-g2a571b6068-linux64-gpl-9.0.tar.xz", checksum = "sha256:68ee646831adaae2495618346f3bba94ff207ff83bbd34d643e7004730d66269" }, linux-arm64 = { asset_pattern = "ffmpeg-n9.0.2-17-g2a571b6068-linuxarm64-gpl-9.0.tar.xz", checksum = "sha256:91afcd7695d4bbbb9e0057aa10baaf9875ec4e1a97303f9059ec971336a2ab46" } } }
+"http:ffmpeg" = { version = "9.0.2", os = ["macos/arm64"], url = "https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip", checksum = "sha256:c8ed4c4e6978a03c485edbfe4e0a5dc2380f8a30bba5150531b31b094492d924" }
+# go2rtc, the server the browser test is compared with (`mise run compare`, report only): the
+# release its common deployment pins, observed 2026-10-07. Its release binaries are UPX-packed;
+# they run as they are.
+"github:AlexxIT/go2rtc" = { version = "v1.9.15", bin = "go2rtc", os = ["linux"], platforms = { linux-x64 = { asset_pattern = "go2rtc_linux_amd64", checksum = "sha256:32d616af226bd731678ffde328b94cfb94e30339bfefc469cfb76323144615a6" }, linux-arm64 = { asset_pattern = "go2rtc_linux_arm64", checksum = "sha256:359fabade8a7a51e81a55fe6df6b0ef81764a5e1d63179577534eaaa71904b50" } } }
+
+# Git hooks are installed on every `mise install`, so nobody has to remember.
+[hooks]
+postinstall = "prek install"
+
+[tasks.check]
+description = "Every check: all prek hooks on all files (CI's Check job); the tests are CI jobs"
+run = "prek run --all-files --stage manual --show-diff-on-failure"
+
+[tasks.test]
+description = "The tests, as CI runs them (Linux only): nextest on the host target, then the doctests"
+run = [
+  "scripts/nextest.sh --no-tests=warn",
+  "cargo test --workspace --all-features --locked --doc",
+]
+
+[tasks.test-musl]
+description = "The tests on the host's static musl target (Linux only); from $ROCKO_NEXTEST_ARCHIVE when set (CI)"
+run = 'ROCKO_NEXTEST_TARGET="$(uname -m)-unknown-linux-musl" scripts/nextest.sh --no-tests=warn'
+
+[tasks.test-archive]
+description = "The tests of the host's musl target, built and archived for other machines (CI's Build job), then the doctests"
+run = [
+  'cargo nextest archive --workspace --all-features --locked --target "$(uname -m)-unknown-linux-musl" --archive-file target/nextest-archive.tar.zst',
+  'cargo test --workspace --all-features --locked --doc --target "$(uname -m)-unknown-linux-musl"',
+]
+
+[tasks.test-browser]
+description = "The browser test's unit tests (no browser): its checks and its harness"
+dir = "tests/browser"
+run = "uv run --locked pytest -q"
+
+[tasks.audit]
+description = "Advisories (RustSec database) for the workspace, the fuzz targets included; needs the network"
+run = "cargo deny --all-features check advisories"
+
+[tasks.coverage]
+description = "Line-coverage gate as CI's Tests jobs run it: the instrumented musl tests built (coverage-archive), then run and gated (coverage-musl); Linux only"
+depends = ["coverage-archive"]
+run = "mise run coverage-musl"
+
+# The tests embed the path of the `rocko` they start at compile time (`env!("CARGO_BIN_EXE_rocko")`),
+# and an archive unpacks its target directory as `target/` under the directory it is extracted to.
+# So the archive is built in target/cov/target and coverage-musl extracts it to target/cov: the
+# binaries land where they were built, as on every GitHub runner, whose checkout path is the same.
+[tasks.coverage-archive]
+description = "The host's musl tests built with coverage instrumentation and archived for other machines (CI's Coverage build job)"
+env = { CARGO_LLVM_COV_TARGET_DIR = "target/cov/target" }
+run = 'cargo llvm-cov nextest-archive --workspace --all-features --locked --target "$(uname -m)-unknown-linux-musl" --archive-file target/cov/nextest-archive.tar.zst'
+
+[tasks.coverage-musl]
+description = "Line-coverage gate on the host's musl target, run from coverage-archive's archive (CI's Tests jobs); writes target/cov/lcov.info"
+env = { CARGO_LLVM_COV_TARGET_DIR = "target/cov" }
+run = [
+  # `CARGO_TARGET_TMPDIR`, compiled in like the binary's path, which cargo creates when it builds
+  # and an archive does not carry; the tests' coverage wrapper for workers writes there.
+  'mkdir -p "target/cov/target/$(uname -m)-unknown-linux-musl/tmp"',
+  "cargo llvm-cov nextest --archive-file target/cov/nextest-archive.tar.zst --no-report --no-tests=warn --extract-overwrite",
+  # The report for Codecov first, so a run that misses the gate still uploads what it missed. lcov,
+  # not Codecov's own format: that one marks a line with an unrun region as partial, which Codecov
+  # counts as missed, so its line coverage would not be this gate's.
+  "cargo llvm-cov report --nextest-archive-file target/cov/nextest-archive.tar.zst --ignore-filename-regex 'crates/rocko-testing/' --lcov --output-path target/cov/lcov.info",
+  "cargo llvm-cov report --nextest-archive-file target/cov/nextest-archive.tar.zst --ignore-filename-regex 'crates/rocko-testing/' --fail-under-lines 100 --show-missing-lines",
+]
+
+[tasks.mutants]
+description = "Mutation-testing gate on the lines changed against a base ref (default origin/main), or on the whole workspace"
+usage = '''
+arg "[base]" help="git ref to diff against" default="origin/main"
+flag "--all" help="every mutant of the workspace, not only the changed lines; base is ignored (CI's nightly Mutants jobs)"
+flag "--shard <shard>" help="only this slice of the mutants, k/n with k from 0 (CI's Mutants jobs)"
+flag "--in-place" help="mutate the checked-out tree, not a copy, so its target/ builds (CI's throwaway checkout; an interrupted run can leave a mutation behind)"
+flag "--skip-baseline" help="no test run of the unmutated tree first; the tests' 240 s timeout is set instead of 5x the baseline's (CI, whose Mutants jobs test a tree its Tests jobs passed: a PR's in the same run, main's nightly in the run of its push)"
+'''
+run = """
+set --
+if [ "${usage_all:-false}" != true ]; then
+  diff="$(mktemp)"
+  git diff "${usage_base}...HEAD" > "$diff"
+  set -- --in-diff "$diff"
+fi
+[ -z "${usage_shard:-}" ] || set -- "$@" --shard "$usage_shard"
+[ "${usage_in_place:-false}" != true ] || set -- "$@" --in-place
+# 240 s: nextest ends a hung test after 180 s (.config/nextest.toml), with room for the run around it.
+[ "${usage_skip_baseline:-false}" != true ] || set -- "$@" --baseline=skip --timeout 240
+cargo mutants --workspace --all-features --test-tool nextest "$@"
+"""
+
+[tasks.mutants-cache]
+description = "The Mutants jobs' build: each package's tests built alone, as cargo-mutants builds a mutant (CI's Mutants cache job)"
+# A dependency's features depend on which packages a build selects, so a workspace build would
+# leave other variants of tokio, serde_json and the like than the ones a mutant's build needs.
+# rocko-testing has no mutants (.cargo/mutants.toml), so it is never built alone.
+run = """
+for manifest in crates/*/Cargo.toml; do
+  case "$manifest" in crates/rocko-testing/*) continue ;; esac
+  cargo nextest run --no-run --all-features --manifest-path "$manifest"
+done
+"""
+
+[tasks.bench]
+description = "The divan microbenchmarks of the media path (benches/ of rocko-codec, rocko-http and rocko-supervisor), in the release profile; a report, not a gate. Arguments go to divan: a filter, --sample-count N, --help"
+# `--bench '*'`: the bench targets only; `--benches` would also run every library's unit tests
+# under libtest's bench harness, which rejects divan's flags. `--all-features`: the codec benches
+# build their input from its `test-util` fixtures. mise appends the task's arguments after `--`.
+run = "cargo bench --workspace --all-features --locked --bench '*' --"
+
+[tasks.turn-e2e]
+description = "The TURN client against a real coturn in Docker (UDP and TCP, long-term and REST credentials); needs docker and curl"
+run = "scripts/turn-e2e.sh"
+
+[tasks.interop]
+description = "The daemon against MediaMTX with ffmpeg publishing: RTSP over TCP and UDP, video only and with AAC, PCMU and Opus; HLS with MPEG-TS and fMP4 segments, low-latency and over HTTPS with a pinned certificate; and ffmpeg's raw MPEG-TS over HTTP (the ignored `mediamtx_` and `ffmpeg_` tests); event recordings of MediaMTX's stream (H.264 with AAC, Opus, PCMU and G.722, H.265, a publisher restart inside a recording) checked by ffprobe, which decodes every frame (the ignored `mediamtx_iso14496_12_recording_` tests); an LL-HLS session read by ffmpeg as plain HLS, H.264 with AAC and with Opus, and decoded by ffprobe (the ignored `mediamtx_hls_ll_` tests); and ffprobe reading the recording muxer's fixtures (the ignored `ffprobe_` tests); and a real Prometheus scraping `GET /v0/metrics` over mutual TLS with an openssl-made P-256 client certificate, in OpenMetrics and in the Prometheus text format, a certificate never enrolled refused (the ignored `prometheus_` test)"
+run = "scripts/nextest.sh -E 'binary_id(rocko::interop) | binary_id(rocko::metrics) | binary_id(rocko-mux::fixtures)' --run-ignored only --no-tests=fail mediamtx_ ffmpeg_ ffprobe_ prometheus_"
+
+[tasks.load]
+description = "The load generator: N fake cameras x M headless viewers against a release daemon; report in target/load-report.json"
+usage = '''
+arg "[cameras]" help="fake cameras, one stream each" default="2"
+arg "[viewers]" help="viewers per stream (at most 16, the daemon's per-stream limit)" default="5"
+arg "[duration]" help="how long the viewers play (60s, 5m)" default="60s"
+'''
+run = 'scripts/load.sh --cameras "$usage_cameras" --viewers "$usage_viewers" --duration "$usage_duration" --report target/load-report.json'
+
+[tasks.soak]
+description = "The soak: cycles of viewers joining and leaving and cameras hanging up, checked for memory, task and descriptor growth; report in target/soak-report.json"
+usage = '''
+arg "[duration]" help="how long it runs (30m, 5h, 72h)" default="1h"
+arg "[cycle]" help="one cycle of viewers and a camera hang-up; over a minute, after which the daemon's reconnect backoff starts over" default="5m"
+'''
+run = 'scripts/load.sh --cameras 4 --viewers 2 --duration "$usage_duration" --cycle "$usage_cycle" --drop --sample 10s --report target/soak-report.json'
+
+[tasks.browser]
+description = "The browser test: Selenium has Chrome, Firefox or Safari play ffmpeg's stream from MediaMTX through a release daemon, one pytest test for all, per case (PCMU and AAC after join, after a PLI, a camera reconnect and a worker crash; live fMP4 through MSE beside WebRTC with AAC, PCMU and Opus, and LL-HLS through hls.js with AAC and Opus, their latency reported); report and logs in target/browser-<engine>/<case>/"
+usage = '''
+arg "[engine]" help="chrome, firefox or safari" default="chrome"
+arg "[play]" help="how long each window plays (20s); a case with a disruption plays one before it and one after" default="20s"
+arg "[case]" help="join, aac, pli, reconnect, crash, mse, mse-pcmu, mse-opus, llhls, llhls-opus or all" default="all"
+'''
+run = 'scripts/browser.sh "$usage_engine" "$usage_play" --case "$usage_case"'
+
+[tasks.compare]
+description = "The go2rtc comparison: the browser test through rocko and through go2rtc as its common deployment configures it, alternating, N runs each, reported side by side (fails only on rocko's own checks); report in target/compare-<engine>/"
+usage = '''
+arg "[engine]" help="chrome, firefox or safari" default="chrome"
+arg "[runs]" help="plays through each server" default="5"
+arg "[play]" help="how long each play lasts after the first frame (20s)" default="20s"
+'''
+run = 'scripts/compare.sh "$usage_engine" "$usage_runs" "$usage_play"'
+
+[tasks.fuzz]
+description = "Run one cargo-fuzz target for N seconds on the pinned nightly (installed if missing); needs cargo-fuzz (`cargo install cargo-fuzz --locked`), the one nightly use"
+usage = '''
+arg "<target>" help="a target under fuzz/fuzz_targets"
+arg "[secs]" help="seconds to run" default="60"
+'''
+# The nightly is pinned by date, the same one as CI's Fuzz build (Renovate bumps both). cargo-fuzz
+# has no `--locked`: the fetch fails on a stale Cargo.lock, and the build then resolves
+# nothing new. scripts/fuzz.sh holds libFuzzer's time and memory limits, for CI too.
+# The release profile without the daemon's fat LTO, single codegen unit and stripped symbols, as
+# CI's Fuzz build sets it: a faster build, and the sanitizer's stack traces keep their names.
+env = { NIGHTLY = "nightly-2026-11-13", CARGO_PROFILE_RELEASE_LTO = "false", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16", CARGO_PROFILE_RELEASE_STRIP = "none" }
+run = [
+  'rustup toolchain install "$NIGHTLY" --profile minimal',
+  'cargo "+$NIGHTLY" fetch --locked',
+  'scripts/fuzz.sh "$usage_target" "$usage_secs"',
+]
+
+[tasks.set-version]
+description = "Sets the workspace's version and its lockfile entries (a release: CI sets the tag's before building; the repository keeps 0.0.0-dev)"
+usage = 'arg "<version>" help="SemVer, without the v"'
+run = """
+sed -i.bak -E '/^\\[workspace\\.package\\]/,/^\\[/ s/^version = ".*"/version = "'"$usage_version"'"/' Cargo.toml
+rm Cargo.toml.bak
+cargo update --workspace
+"""
+
+[tasks.release-build]
+description = "Static musl binary with its dependency list embedded (cargo auditable; Linux only; CI builds each arch on its own runner); zig links (.cargo/config.toml)"
+usage = 'arg "[arch]" help="x86_64 or aarch64" default="x86_64"'
+run = """
+[ "$(uname -s)" = Linux ] || { echo "release-build runs on Linux; CI builds both arches (build.yml)" >&2; exit 1; }
+cargo auditable build --release --locked --bin rocko --target ${usage_arch}-unknown-linux-musl
+"""
+
+# The release steps that need no tag, so a release can be checked and reproduced off CI;
+# release.yml runs the same tasks.
+[tasks.sbom]
+description = "CycloneDX SBOMs of the binary, one per release target, in target/dist/ (scripts/sbom.py)"
+run = [
+  "python3 scripts/sbom.py x86_64-unknown-linux-musl target/dist/rocko-x86_64-unknown-linux-musl.cdx.json",
+  "python3 scripts/sbom.py aarch64-unknown-linux-musl target/dist/rocko-aarch64-unknown-linux-musl.cdx.json",
+]
+
+[tasks.licenses]
+description = "THIRD_PARTY_LICENSES.md of the crates the binary links, in target/dist/ (cargo about, .cargo/about.toml)"
+run = """
+mkdir -p target/dist
+cargo about generate --locked --fail --config .cargo/about.toml --manifest-path crates/rocko/Cargo.toml \
+  --output-file target/dist/THIRD_PARTY_LICENSES.md .cargo/about.hbs
+"""
+
+# Reproducible, as release.yml builds it: every timestamp is the commit's, so the same binary gives
+# the same image. Podman from 5.1 clamps the layers' timestamps to --source-date-epoch; before, its
+# --timestamp sets them all. Docker: BuildKit's rewrite-timestamp, and no provenance attestation,
+# which records the build's own time.
+[tasks.image]
+description = "The release image of the host's arch (Dockerfile), reproducibly, into the local Podman, or Docker without it, as rocko:dev (Linux only, as release-build)"
+run = """
+mise run release-build "$(uname -m)"
+install -D target/$(uname -m)-unknown-linux-musl/release/rocko target/image/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')/rocko
+epoch="$(git log -1 --format=%ct)"
+if ! command -v podman >/dev/null; then
+  SOURCE_DATE_EPOCH="$epoch" docker buildx build --file Dockerfile --provenance=false --sbom=false \
+    --output type=docker,name=rocko:dev,rewrite-timestamp=true .
+elif podman build --help | grep -q -- --rewrite-timestamp; then
+  podman build --file Dockerfile --source-date-epoch "$epoch" --rewrite-timestamp --tag rocko:dev .
+else
+  podman build --file Dockerfile --timestamp "$epoch" --tag rocko:dev .
+fi
+"""
+
+[tasks.rootless-podman]
+description = "The release image under rootless Podman, read-only and without capabilities, started as its user and as root (scripts/rootless-podman.sh, as CI's Rootless Podman job); Linux only, as an unprivileged user, after release-build"
+usage = '''
+arg "[binary]" help="The static release binary" default=""
+arg "[arch]" help="x86_64 or aarch64, the host's by default" default=""
+'''
+run = """
+arch="${usage_arch:-$(uname -m)}"
+scripts/rootless-podman.sh "${usage_binary:-target/$arch-unknown-linux-musl/release/rocko}" "$arch"
+"""

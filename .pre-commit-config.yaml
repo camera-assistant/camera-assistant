@@ -1,0 +1,134 @@
+# The single definition of every check. prek runs it:
+#   - on `git commit`:  everything below, on the changed files
+#   - `mise run check` and CI's Check job: all of it, on all files (`--stage manual`)
+# No test is a hook: the tests, the coverage and the mutation gates are CI jobs (ci.yml), on Linux.
+# Commit messages are not checked: PRs are squash-merged with their title, which pr-title.yml checks.
+# `mise install` installs the git hooks.
+default_stages: [pre-commit, manual]
+
+repos:
+  # prek implements these natively: no Python environment to download.
+  - repo: builtin
+    hooks:
+      - id: check-merge-conflict
+      - id: check-toml
+      - id: check-yaml
+      - id: end-of-file-fixer
+        exclude: ^LICENSE-
+        stages: [pre-commit, manual] # its manifest also lists pre-push
+      - id: trailing-whitespace
+        exclude: \.md$
+        stages: [pre-commit, manual]
+  - repo: https://github.com/codespell-project/codespell
+    rev: v2.4.3
+    hooks:
+      - id: codespell
+        args: ["--ignore-words-list=medias,unparseable,numer,stap,ue,fo,trun,wronly"] # SDP media sections; accepted spelling; str0m's `MediaTime::numer`; RFC 6184 STAP-A; Exp-Golomb `ue(v)`; RFC 4648 test vector; ISO/IEC 14496-12 `trun` box; open(2) `O_WRONLY`
+        exclude: ^(Cargo\.lock|tests/browser/uv\.lock)$
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.12
+    hooks:
+      - id: actionlint
+  # The browser test's lint and format (tests/browser/); its settings are in its pyproject.toml.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.5 # the ruff in tests/browser/pyproject.toml; Renovate updates both in one PR
+    hooks:
+      - id: ruff-check
+        files: ^tests/browser/
+      - id: ruff-format
+        files: ^tests/browser/
+  - repo: local
+    hooks:
+      # The workflows' security audit, by the zizmor mise.toml pins (CI's Zizmor job runs the same one
+      # online). Offline, so a commit's verdict depends on the commit alone: the online audits, an
+      # advisory against a pinned action among them, change without our code changing.
+      - id: zizmor
+        name: zizmor
+        entry: zizmor --persona=pedantic --offline --no-progress
+        language: system
+        # The inputs zizmor audits, as zizmor-pre-commit's own hook selects them.
+        files: (^|/)(\.github/(workflows/[^/]+|dependabot)\.ya?ml|action\.ya?ml|\.pre-commit-(config|hooks)\.ya?ml)$
+        require_serial: true
+      # The browser test (tests/browser/). uv installs the Python and the packages pinned in
+      # tests/browser/uv.lock on first use; the test itself needs a browser (`mise run browser`).
+      - id: browser-test-mypy
+        name: mypy --strict (browser test)
+        entry: sh -c 'cd tests/browser && uv run --locked mypy'
+        language: system
+        files: ^tests/browser/
+        pass_filenames: false
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all --
+        language: system
+        types: [rust]
+      - id: cargo-clippy
+        name: cargo clippy
+        # The fuzz targets are not under the workspace lints yet (fuzz/Cargo.toml); fuzz-check builds them.
+        entry: cargo clippy --workspace --exclude rocko-fuzz --all-targets --all-features --locked -- -D warnings
+        language: system
+        files: (\.rs|Cargo\.toml|Cargo\.lock|clippy\.toml)$
+        pass_filenames: false
+      - id: cargo-doc
+        name: cargo doc
+        entry: env RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --document-private-items --locked
+        language: system
+        files: (\.rs|Cargo\.toml|Cargo\.lock)$
+        pass_filenames: false
+      - id: cargo-hack
+        name: cargo hack (every feature combination builds)
+        # No `--no-dev-deps`: resolver 3 already keeps dev-dependency features out of normal builds,
+        # and the manifest rewrite it does would make `--locked` fail on every dev-dependency.
+        entry: cargo hack check --workspace --each-feature --locked
+        language: system
+        files: (\.rs|Cargo\.toml|Cargo\.lock)$
+        pass_filenames: false
+      - id: cargo-shear
+        name: cargo shear (no unused dependencies)
+        entry: cargo shear
+        language: system
+        files: (\.rs|Cargo\.toml|Cargo\.lock)$
+        pass_filenames: false
+      - id: fuzz-check
+        name: cargo check (fuzz targets build)
+        # The fuzz crate is outside clippy (fuzz/Cargo.toml): a change to a crate's API would break a
+        # target silently until the nightly fuzz run. Type-checking needs no nightly and no sanitizer.
+        entry: cargo check -p rocko-fuzz --all-targets --locked
+        language: system
+        files: ^(crates|fuzz)/|^Cargo\.(toml|lock)$
+        pass_filenames: false
+      - id: api-schema
+        name: api schema (schema/api.json matches the DTOs)
+        # The committed bundle is what the clients (rocko-clients) are generated from; regenerate it with
+        # `cargo run -p rocko-api-types --features schema --example schema > crates/rocko-api-types/schema/api.json`.
+        entry: sh -c 'cargo run -q -p rocko-api-types --features schema --example schema --locked | diff -u crates/rocko-api-types/schema/api.json -'
+        language: system
+        files: ^crates/rocko-api-types/
+        pass_filenames: false
+      - id: crate-layering
+        name: crate layering (.cargo/layering.toml)
+        entry: python3 scripts/check_crate_layering.py
+        language: system
+        files: (Cargo\.toml|Cargo\.lock|\.cargo/layering\.toml|scripts/check_crate_layering\.py)$
+        pass_filenames: false
+      - id: license-lists
+        name: license lists (.cargo/about.toml accepts what .cargo/deny.toml allows)
+        entry: python3 scripts/check_license_lists.py
+        language: system
+        files: (\.cargo/deny\.toml|\.cargo/about\.toml|scripts/check_license_lists\.py)$
+        pass_filenames: false
+      - id: fuzz-select
+        name: fuzz select (scripts/fuzz-select.sh picks the targets a change reaches)
+        # CI's Fuzz build job runs only the targets the script picks on a PR, so a target it misses
+        # goes unfuzzed: its cases in a throwaway git repository.
+        entry: scripts/fuzz-select-test.sh
+        language: system
+        files: ^scripts/fuzz-select
+        pass_filenames: false
+      - id: cargo-deny
+        name: cargo deny
+        # advisories need the network and change without our code changing: CI's Security audit job
+        entry: cargo deny --all-features check bans licenses sources
+        language: system
+        files: (Cargo\.toml|Cargo\.lock|\.cargo/deny\.toml)$
+        pass_filenames: false

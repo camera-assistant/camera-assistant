@@ -1,15 +1,355 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "modules/*"]
+members = ["crates/*", "fuzz"]
+# A bare `cargo build`/`cargo test` leaves the fuzz targets out; `--workspace` (clippy, hack)
+# checks them too. They are built for fuzzing only by `cargo fuzz build` (scripts/fuzz.sh, CI).
+default-members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.0-dev"
 edition = "2024"
-license = "Apache-2.0"
-repository = "https://github.com/camera-assistant/camera-assistant"
-
-[workspace.lints.rust]
-unsafe_code = "forbid"
+license = "MIT OR Apache-2.0" # see README, License
+publish = false
+rust-version = "1.99"
+repository = "https://github.com/edenhaus/rocko"
+readme = "README.md"
+keywords = ["media-server", "webrtc", "rtsp", "camera", "streaming"]
+categories = ["multimedia::video", "network-programming"]
 
 [workspace.dependencies]
-clap = { version = "4.6.10", features = ["derive"] }
+# Every dependency, internal crates included, is declared here once and used by crates with
+# `{ workspace = true }`. External crates set `default-features = false` and carry a comment
+# saying why they exist. Dependency direction is strictly downward and enforced by `[bans] deny`
+# in .cargo/deny.toml.
+# `cargo shear` fails on entries nothing uses, so this table only ever lists real edges.
+
+# Runtime: tasks are spawned only through `rocko_core::task`.
+tokio = { version = "1", default-features = false, features = ["rt"] }
+# Typed errors in every library crate; `anyhow` stays in `main` (AGENTS.md).
+thiserror = { version = "2", default-features = false, features = ["std"] }
+# Structured logs and spans; every event carries its stream, session and task.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# The callsite, metadata and event types `tracing` builds its macros on: the RTSP source writes
+# retina's events as events of its own, with static metadata, to the layer that writes the lines.
+# Already in the tree under `tracing`.
+tracing-core = { version = "0.1", default-features = false, features = ["std"] }
+# RFC 3986 parsing of source URLs, so credentials are split off and redacted at the type level.
+url = { version = "2", default-features = false, features = ["std"] }
+# Percent-decoding of the userinfo in source URLs (RFC 3986 §3.2.1); already in the tree via `url`.
+percent-encoding = { version = "2", default-features = false, features = ["std"] }
+# Reference-counted byte buffers: RTP payloads are slices of the receive buffer, and fan-out
+# costs a refcount per subscriber, never a copy.
+bytes = { version = "1", default-features = false }
+# Lock-free snapshots read on the media path: GOP cache, codec descriptors, later stats.
+arc-swap = { version = "1", default-features = false }
+# `CancellationToken`: the cancellation path every task and source run has.
+tokio-util = { version = "0.7", default-features = false }
+# Untyped JSON for per-scheme source options until a factory validates them into its own type.
+serde_json = { version = "1", default-features = false, features = ["std"] }
+# Typed messages on every boundary: IPC (postcard) and the control API (JSON).
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+# Compact, typed supervisor↔worker messages.
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+# Safe syscall wrappers: socketpairs, `sendmsg`/`recvmsg` with `SCM_RIGHTS`, later prctl, pidfd,
+# memfd and rlimits.
+rustix = { version = "1", default-features = false, features = ["std"] }
+# Landlock filesystem and TCP-connect rules per process kind, Linux only.
+landlock = { version = "0.4", default-features = false }
+# seccomp-bpf allowlists per process kind, Linux only.
+seccompiler = { version = "0.5", default-features = false }
+# The supervisor's interface enumeration (`getifaddrs(3)`) for the host candidates, and the DSCP a
+# datagram arrived with in rocko-testing on Linux only: `recvmsg` with the `IP_TOS` and
+# `IPV6_TCLASS` control messages. Neither rustix nor socket2 has either without `unsafe`.
+nix = { version = "0.32", default-features = false }
+# Syscall numbers for the seccomp allowlists, and the worker's DSCP control message (`cmsghdr`,
+# `IP_TOS`, `IPV6_TCLASS`), which rustix cannot send; everything else goes through rustix.
+libc = { version = "0.2", default-features = false }
+# The command line of the one binary: subcommands, flags and `ROCKO_*` environment variables.
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
+# The standalone TOML configuration file, below flags and environment in precedence.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# JSON (or text) log lines on stderr with `RUST_LOG` filtering.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "env-filter", "std"] }
+# The `log` facade that crates below rocko still log through (dimpl, sctp-proto, mpeg2ts-reader,
+# symphonia, tungstenite): the binary installs the logger that bridges it.
+log = { version = "0.4", default-features = false, features = ["std"] }
+# Forwards those `log` records to the `tracing` subscriber with their target, module, file and line,
+# so the same filter and output apply to them.
+tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
+# Ergonomic error context at the top level only: `anyhow` never leaves `main` (AGENTS.md).
+anyhow = { version = "1", default-features = false, features = ["std"] }
+# JSON Schema 2020-12 for every control API message, generated from the DTOs and committed; behind
+# rocko-api-types' `schema` feature, so the daemon, which serves the committed bundle, links none of it.
+schemars = { version = "1", default-features = false, features = ["std", "derive"] }
+# The control API server: HTTP/1.1 with the WebSocket upgrade on the Unix socket; also the dev
+# viewer's pages and relay in `rocko-testing`.
+axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio"] }
+# The control API's HTTP/1.1 connection, configured directly because `axum::serve` exposes no
+# limits: upgrade headers <= 16 KiB and a header count. Already axum's engine; no new code. The
+# HTTP source adds the `client` feature for its HTTP/1.1 connections (`client::conn::http1`).
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+# Tokio IO for hyper and the tower-to-hyper service adapter of the control API's accept loop; the
+# same crate and features axum uses.
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "service"] }
+# The HTTP source's request and response bodies: an empty GET body, frame-by-frame reads and the
+# `Limited` cap on a whole playlist or segment; already in the tree via axum.
+http-body-util = { version = "0.1", default-features = false }
+# Basic (RFC 7617) and Digest (RFC 7616) answers to the HTTP source's `WWW-Authenticate`
+# challenges; already in the tree via retina, which uses it for RTSP.
+http-auth = { version = "0.1", default-features = false, features = ["basic-scheme", "digest-scheme"] }
+# `Stream`/`Sink` adapters for the WebSocket halves; the WebSocket types come from axum.
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# The RTSP client with the camera quirk history the design chose; packets are taken as RTP, so its
+# depacketizers are not used. Pinned to the `unstable-0.5.x-prototype` branch of scottlamb/retina
+# plus four commits awaiting upstream review (an `rtsps` URL accepted by the sans-I/O core; a UDP
+# `SETUP` answer without `server_port`; a UDP port learned only from a datagram that validates; a
+# single `server_port` and whitespace around `Transport` parameters accepted, RFC 2326 §12.39, §4),
+# until a crates.io release carries the ONVIF backchannel and the receiver reports. Without its
+# `tokio` feature: rocko drives the sans-I/O core itself. `unstable-sans-io`: `client::SessionCore`
+# and `client::TeardownCore`, which the source drives on its own connections to the camera and
+# its UDP pairs; `unstable-send`: the backchannel's `rtp::Sender` and `SessionCore::queue_rtp`; `h264`, `h265`: `Stream::parameters`, the parameter sets
+# of an H.264 (RFC 6184 §8.1 `sprop-parameter-sets`) or H.265 (RFC 7798 §7.1 `sprop-vps`,
+# `sprop-sps`, `sprop-pps`) camera's SDP, which retina reads only with the codec's feature.
+retina = { git = "https://github.com/edenhaus/retina", rev = "13a0114e9b16271b5796dac5343076d5bf0bfb37", default-features = false, features = ["unstable-sans-io", "unstable-send", "h264", "h265"] }
+# The HLS playlist parser of the HTTP source (RFC 8216 §4); only the parser feature, whose nom 7
+# is already in the tree via rtsp-types; chrono comes with it, for `EXT-X-PROGRAM-DATE-TIME`.
+m3u8-rs = { version = "6", default-features = false, features = ["parser"] }
+# The MPEG-TS demultiplexer of the HTTP source (ISO/IEC 13818-1): PAT/PMT with CRC and version
+# handling, the per-PID continuity check and PES headers; push-based and without `unsafe`. It has
+# no features: encoding_rs (for descriptor text), fixedbitset and the SMPTE-RA format identifiers
+# come with it; its `log` warnings reach the log through the binary's throttled bridge.
+mpeg2ts-reader = { version = "0.18", default-features = false }
+# The ISO base media file format boxes of the HTTP source's fragmented MP4 (ISO/IEC 14496-12): the
+# init segment's moov (stsd with avcC, hvcC and esds) and each media segment's moof (tfhd, tfdt,
+# trun); bounded `Vec`s for untrusted counts, no `unsafe` in the decoding. Also the encoder of the
+# event recordings' fragmented MP4 (rocko-mux): the same boxes, with `mp4a`/`Opus` sample entries. Its
+# optional features (bytes, serde, tokio) are off; num, derive_more, pastey and thiserror 1 come
+# with it. Pinned: the fmp4 reader's box walk mirrors how 0.17.1 reads boxes, labels and
+# descriptors (which it reads by their type, from where, what it reads on the stack), so every
+# bump re-audits those internals, and what it counts unchecked or allocates from a count.
+mp4-atom = { version = "=0.17.1", default-features = false }
+# RTSP message parsing and serialization for the fake camera of the tests.
+rtsp-types = { version = "0.1", default-features = false }
+# SDP media descriptions in `rocko-rtsp`: the payload type and `a=ptime` of a camera's backchannel
+# media; the version retina parses with, already in the tree.
+sdp-types = { version = "0.2", default-features = false }
+# H.264 bitstream syntax (SPS profile, level and dimensions, SEI) on the side branch; the packet
+# layer parses only NAL headers itself.
+h264-reader = { version = "0.9", default-features = false }
+# Transaction ids of the STUN client (RFC 8489 §5: 96 bits, unpredictable); the random SSRC,
+# sequence number and timestamp a camera's backchannel stream starts at (RFC 3550 §5.1, §8.1); the
+# OS entropy source. 0.3 as the rand 0.9 of sctp-proto and tungstenite; dimpl's rand 0.10 brings
+# 0.4 beside it.
+getrandom = { version = "0.4", default-features = false }
+# STUN MESSAGE-INTEGRITY (RFC 8489 §14.5) in the supervisor's demux and in str0m's crypto provider,
+# and SHA-1 of a remote's DTLS certificate fingerprint (RFC 8122 §5) there; hmac as dimpl's. HMAC
+# 0.13 takes digest 0.11, so sha1 0.11 sits beside the 0.10 of axum and tungstenite (the WebSocket
+# accept key) until they move.
+hmac = { version = "0.13", default-features = false }
+sha1 = { version = "0.11", default-features = false }
+# The TURN client's long-term credential key for the MD5 password algorithm (RFC 8489 §9.2.2,
+# §18.5.1.1), which every TURN server still offers; on digest 0.11 like sha1 and sha2. md-5 0.10
+# stays in the tree through retina's Digest auth (http-auth), on digest 0.10.
+md-5 = { version = "0.11", default-features = false }
+# Socket options the standard library lacks: dual-stack, buffer sizes, DSCP, and `sendmsg` with a
+# control message for the audio track's DSCP.
+socket2 = { version = "0.6", default-features = false, features = ["all"] }
+# The supervisor's receive thread: batched `recvmmsg` with GRO, and each datagram's destination
+# address (`IP_PKTINFO`, `IPV6_PKTINFO`) without `unsafe` of ours.
+quinn-udp = { version = "0.6", default-features = false }
+# The WebRTC engine, sans-IO, without a crypto feature: rocko-webrtc's own provider supplies it,
+# because str0m's `rust-crypto` feature turns on dimpl's `rcgen` feature and with it aws-lc-rs.
+str0m = { version = "0.25", default-features = false }
+# DTLS 1.2/1.3 of the crypto provider on its RustCrypto backend only, so neither aws-lc nor OpenSSL
+# is linked; already in the tree via str0m.
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }
+# SRTP ciphers of the crypto provider: AES-CM (RFC 3711 §4.1.1) and AEAD AES-GCM (RFC 7714);
+# already in the tree via dimpl.
+aes = { version = "0.9", default-features = false }
+ctr = { version = "0.10", default-features = false }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
+# TLS of the sources (rocko-tls), `rtsps://` cameras first, and the control API's TLS listener,
+# with the `ring` provider so the static musl build carries no OpenSSL or aws-lc of its own; TLS 1.2
+# stays on because cameras often speak nothing newer (the control listener offers TLS 1.3 only).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# rustls over tokio streams: the client half of rocko-tls, the server half for the control API's
+# TLS listener and the fake camera.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# Mozilla's root certificates, embedded: the worker has no filesystem to read a CA bundle from.
+webpki-roots = { version = "1", default-features = false }
+# SHA-256 of a certificate pin (a camera's `tls` pin, the control listener's), of the DTLS certificate
+# fingerprint (RFC 8122 §5) in str0m's crypto provider, and the TURN client's SHA-256 password
+# algorithm, USERHASH and MESSAGE-INTEGRITY-SHA256 (RFC 8489 §18.5.1.2, §14.4, §14.6); already in
+# the tree via dimpl. retina's Digest auth (http-auth) keeps 0.10 beside it until it moves.
+sha2 = { version = "0.11", default-features = false }
+# Constant-time comparison of the control listener's pairing secret; already in the tree via the
+# RustCrypto ciphers.
+subtle = { version = "2", default-features = false }
+# Self-signed certificates with the `ring` backend (already linked for rustls): the DTLS certificate of
+# every WebRTC session, the control API's server certificate and the fake camera's TLS certificate;
+# `pem` writes the control API's identity file.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+# The Prometheus project's Rust client (prometheus/client_rust): its OpenMetrics 1.0 and Prometheus
+# text 0.0.4 encoders render `GET /v0/metrics` from the `metrics/get` snapshot through a `Collector`
+# made per scrape. No protobuf.
+prometheus-client = { version = "0.26", default-features = false }
+# The media ranges of the metrics' `Accept` header (RFC 9110 §12.5.1 grammar, quoted strings
+# included), which picks the exposition format; the selection over them is rocko's (exporter.rs).
+mediatype = { version = "0.23", default-features = false }
+# PEM (RFC 7468) of the control identity's certificate alone, which `rocko identity --certificate`
+# prints for a client that trusts it as its CA file; already in the tree via rcgen's `pem`.
+pem = { version = "4", default-features = false }
+# X.509 parsing of the control identity's certificate: whether it names the DNS name a client
+# verifies it by (RFC 6125 §6.4, as Go's verifier requires); already in the tree via rustls.
+rustls-webpki = { version = "0.103", default-features = false }
+# The allocation-counting tests of the hot paths: a global allocator counting the calling thread's
+# allocations, linked only into the test binaries that use it.
+allocation-counter = { version = "0.8", default-features = false }
+# The microbenchmarks of the media path (`benches/` of rocko-codec, rocko-http and rocko-supervisor,
+# `mise run bench`): wall-clock timing with throughput counters; dev-only, never linked into the
+# binary. Its `wrap_help` default only formats `--help`.
+divan = { version = "0.1", default-features = false }
+# The WebSocket client of `rocko ctl` over the Unix socket; the same engine axum uses.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+
+# The Opus encoder of the AAC-LC → Opus transcoder, later the talk-back decoder: safe bindings to
+# libopus, bundled and built statically by cmake.
+opus = { version = "0.4", default-features = false }
+# The AAC-LC decoder at the head of the AAC-LC → Opus transcoder: pure Rust, LC only, fed the camera's
+# raw AAC frames in workers.
+symphonia-codec-aac = { version = "0.6", default-features = false }
+symphonia-core = { version = "0.6", default-features = false }
+# The ADTS header reader (ISO/IEC 13818-7 §6.2) of the HTTP source's AAC, which MPEG-TS carries as
+# ADTS; its one dependency, mpeg4-audio-const, is in the tree already via h264-reader. No features.
+adts-reader = { version = "0.4", default-features = false }
+# The resampler of the transcoder, AAC rates to Opus's 48 kHz: pure Rust windowed-sinc, without the
+# FFT resampler.
+rubato = { version = "5", default-features = false }
+# The ITU-T G.722 decoder of the recordings' G.722 → Opus transcode: pure Rust without `unsafe` of its
+# own (its QMF's SIMD goes through `wide`), infallible on any octet, and bit-exact with the ITU-T
+# reference decoder (the G.191 STL's `g722demo`, mode 1) and ffmpeg 9.0.2's. No features;
+# nanoaudio-core (no dependencies) and `wide` (bytemuck, in the tree already, and on x86
+# safe_arch) come with it.
+nanoaudio-g722 = { version = "0.1.1", default-features = false }
+# libFuzzer and its `fuzz_target!` harness, for the fuzz targets (fuzz/) only, never a release
+# build; `link_libfuzzer` builds libFuzzer's C++ and links its `main`.
+libfuzzer-sys = { version = "0.4", default-features = false, features = ["link_libfuzzer"] }
+
+# Workspace crates; the allowed edges are in .cargo/layering.toml.
+rocko-api = { path = "crates/rocko-api" }
+rocko-api-types = { path = "crates/rocko-api-types" }
+rocko-codec = { path = "crates/rocko-codec" }
+rocko-core = { path = "crates/rocko-core" }
+rocko-hls = { path = "crates/rocko-hls" }
+rocko-http = { path = "crates/rocko-http" }
+rocko-ipc = { path = "crates/rocko-ipc" }
+rocko-mux = { path = "crates/rocko-mux" }
+rocko-rtsp = { path = "crates/rocko-rtsp" }
+rocko-sandbox = { path = "crates/rocko-sandbox" }
+rocko-supervisor = { path = "crates/rocko-supervisor" }
+rocko-testing = { path = "crates/rocko-testing" }
+rocko-tls = { path = "crates/rocko-tls" }
+rocko-webrtc = { path = "crates/rocko-webrtc" }
+rocko-worker = { path = "crates/rocko-worker" }
+
+# Lint policy. Clippy runs with `-D warnings`, so every `warn` below fails the build. Suppress a
+# lint only with `#[expect(lint, reason = "...")]`; blanket relaxations for test modules are an
+# inner `#![allow(...)]` (AGENTS.md).
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn" # every type can be logged with `?`; secrets redact in their own impl
+unreachable_pub = "warn"
+unnameable_types = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_must_use = "deny"
+unused_qualifications = "warn"
+unused_lifetimes = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+# `coverage` is set by cargo-llvm-cov (the coverage gate) and opens to sandboxed processes what
+# the profiler runtime does when it writes its profile.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+missing_docs_in_private_items = "warn" # missing_docs only covers the public API; we document everything
+# `nursery` is not enabled as a group: its lints are unstable and `redundant_pub_crate` contradicts
+# `unreachable_pub`. The ones we want are listed one by one.
+branches_sharing_code = "warn"
+cognitive_complexity = "warn"
+collection_is_never_read = "warn"
+debug_assert_with_mut_call = "warn"
+derive_partial_eq_without_eq = "warn"
+equatable_if_let = "warn"
+fallible_impl_from = "warn"
+future_not_send = "warn"
+iter_on_empty_collections = "warn"
+iter_on_single_items = "warn"
+large_stack_frames = "warn"
+mutex_integer = "warn"
+needless_collect = "warn"
+needless_pass_by_ref_mut = "warn"
+non_send_fields_in_send_ty = "warn"
+or_fun_call = "warn"
+path_buf_push_overwrite = "warn"
+read_zero_byte_vec = "warn"
+redundant_clone = "warn"
+set_contains_or_insert = "warn"
+significant_drop_in_scrutinee = "warn"
+significant_drop_tightening = "warn"
+string_lit_as_bytes = "warn"
+suboptimal_flops = "warn"
+trivial_regex = "warn"
+tuple_array_conversions = "warn"
+uninhabited_references = "warn"
+unnecessary_struct_initialization = "warn"
+unused_peekable = "warn"
+use_self = "warn"
+useless_let_if_seq = "warn"
+# hard errors on the things that turn into 3 a.m. pages
+unwrap_used = "deny"
+expect_used = "deny"                 # allowed in tests via clippy.toml
+panic = "deny"
+unreachable = "deny"                 # invariants live in the type system or return `internal_error`
+indexing_slicing = "deny"            # parsers use get()/split_at_checked()
+arithmetic_side_effects = "deny"     # wrapping_/checked_/saturating_ explicit on the media path
+unimplemented = "deny"
+todo = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"                # logs go to stderr; the one exception is `rocko ctl` output, in one module with a scoped expect
+print_stderr = "deny"                # use tracing
+exit = "deny"                        # `process::exit` skips destructors; `main` returns `ExitCode`
+mem_forget = "deny"                  # leaks fds and buffers
+let_underscore_must_use = "deny"     # `let _ = fallible()` would silently bypass `unused_must_use`
+allow_attributes = "deny"            # `#[expect]` fails once the lint no longer fires, so suppressions cannot rot
+allow_attributes_without_reason = "deny"
+large_futures = "warn"
+# lints whose policy lives elsewhere
+multiple_crate_versions = "allow"    # cargo-deny `[bans] multiple-versions` owns this
+# pedantic lints we consciously relax
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+
+# Profiles. Every process uses panic = "abort".
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+
+[profile.profiling] # perf / flamegraphs
+inherits = "release"
+strip = false
+debug = "line-tables-only"
