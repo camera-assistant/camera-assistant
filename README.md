@@ -18,23 +18,29 @@ The plan and the open tasks are in the [backlog](https://github.com/camera-assis
 |---|---|
 | `crates/ca-server/` | The server binary. |
 | `crates/ca-<part>/` | One library crate per part of the [architecture](https://github.com/camera-assistant/backlog/blob/main/docs/architecture.md), added by later plans. |
+| `crates/rocko*/` | The media crates and the media daemon's binary. |
+| `fuzz/` | The fuzz targets of the media crates. |
 | `modules/` | The open detection modules, one binary each. |
 | `conformance/` | The conformance kit that every detection module must pass. |
 | `models/` | The manifest of every model, with its licence and checksum. |
 
+## Media layer
+
+The server's media layer is built on the code of [rocko](https://github.com/edenhaus/rocko). Its crates keep rocko's names for now. [docs/media-daemon.md](docs/media-daemon.md) describes the media daemon they make up and how to try it.
+
 ## Build
 
-You need [rustup](https://rustup.rs/). It installs the Rust version pinned in `rust-toolchain.toml` on first use.
+You need Linux and [mise](https://mise.jdx.dev/). `mise install` installs the pinned tools, and Rust in the version pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo build --release --workspace --locked
+cargo clippy --workspace --exclude rocko-fuzz --all-targets --all-features --locked -- -D warnings
+mise run test-musl
+cargo build --release --locked --bin rocko --bin ca-server
 ```
 
-The server binary is then in `target/release/ca-server`.
+The server binary is then in `target/release/ca-server`. [AGENTS.md](AGENTS.md) lists the other checks.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
