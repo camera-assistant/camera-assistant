@@ -21,8 +21,8 @@ def settings_for(engine: str, *, headless: bool = True) -> Settings:
     return Settings(
         engine=engine,
         play_s=20.0,
-        rocko=Path("rocko"),
-        rocko_browser=Path("rocko-browser"),
+        ca_server=Path("ca-server"),
+        ca_browser=Path("ca-browser"),
         camera=None,
         out=Path("out"),
         headless=headless,

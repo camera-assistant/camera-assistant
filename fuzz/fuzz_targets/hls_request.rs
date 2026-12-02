@@ -16,11 +16,11 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use libfuzzer_sys::fuzz_target;
-use rocko_hls::{
+use ca_hls::{
     Blocking, Config, Fragment, Lookup, MSN_DIRECTIVE, PART_DIRECTIVE, Resource, Window,
     decimal_integer,
 };
+use libfuzzer_sys::fuzz_target;
 
 /// The window's byte cap: small, so the script reaches it.
 const MAX_BYTES: usize = 64 * 1024;

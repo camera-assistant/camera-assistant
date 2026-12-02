@@ -5,8 +5,8 @@
 
 #![no_main]
 
+use ca_api::pairing::parse_request;
 use libfuzzer_sys::fuzz_target;
-use rocko_api::pairing::parse_request;
 
 fuzz_target!(|data: &[u8]| {
     if let Some(secret) = parse_request(data) {

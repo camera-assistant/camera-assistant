@@ -1,5 +1,5 @@
 [package]
-name = "rocko-fuzz"
+name = "ca-fuzz"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,19 +18,19 @@ cargo-fuzz = true
 bytes.workspace = true
 libfuzzer-sys.workspace = true
 mp4-atom.workspace = true
-rocko-api.workspace = true
-rocko-api-types.workspace = true
-rocko-codec = { workspace = true, features = ["test-util"] }
-rocko-core = { workspace = true, features = ["test-util"] }
-rocko-hls.workspace = true
-rocko-http.workspace = true
-rocko-ipc.workspace = true
-rocko-mux.workspace = true
-rocko-rtsp.workspace = true
-rocko-supervisor.workspace = true
-rocko-testing.workspace = true
-rocko-webrtc.workspace = true
-rocko-worker.workspace = true
+ca-api.workspace = true
+ca-api-types.workspace = true
+ca-codec = { workspace = true, features = ["test-util"] }
+ca-core = { workspace = true, features = ["test-util"] }
+ca-hls.workspace = true
+ca-http.workspace = true
+ca-ipc.workspace = true
+ca-mux.workspace = true
+ca-rtsp.workspace = true
+ca-supervisor.workspace = true
+ca-testing.workspace = true
+ca-webrtc.workspace = true
+ca-worker.workspace = true
 serde_json.workspace = true
 str0m.workspace = true
 tokio = { workspace = true, features = ["net", "time", "io-util", "macros"] }

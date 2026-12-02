@@ -4,8 +4,8 @@
 
 #![no_main]
 
+use ca_ipc::{ToSupervisor, ToWorker, decode, encode};
 use libfuzzer_sys::fuzz_target;
-use rocko_ipc::{ToSupervisor, ToWorker, decode, encode};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(message) = decode::<ToSupervisor>(data) {

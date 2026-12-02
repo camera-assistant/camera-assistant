@@ -16,9 +16,8 @@ The plan and the open tasks are in the [backlog](https://github.com/camera-assis
 
 | Path | What it holds |
 |---|---|
-| `crates/ca-server/` | The server binary. |
-| `crates/ca-<part>/` | One library crate per part of the [architecture](https://github.com/camera-assistant/backlog/blob/main/docs/architecture.md), added by later plans. |
-| `crates/rocko*/` | The media crates and the media daemon's binary. |
+| `crates/ca-server/` | The server binary, today the media daemon. |
+| `crates/ca-<part>/` | The library crates: the media crates, such as `ca-core`, `ca-rtsp` and `ca-mux`, and one crate per part of the [architecture](https://github.com/camera-assistant/backlog/blob/main/docs/architecture.md), added by later plans. |
 | `fuzz/` | The fuzz targets of the media crates. |
 | `modules/` | The open detection modules, one binary each. |
 | `conformance/` | The conformance kit that every detection module must pass. |
@@ -26,7 +25,7 @@ The plan and the open tasks are in the [backlog](https://github.com/camera-assis
 
 ## Media layer
 
-The server's media layer is built on the code of [rocko](https://github.com/edenhaus/rocko). Its crates keep rocko's names for now. [docs/media-daemon.md](docs/media-daemon.md) describes the media daemon they make up and how to try it.
+The server's media layer is built on the code of [rocko](https://github.com/edenhaus/rocko). [docs/media-daemon.md](docs/media-daemon.md) describes the media daemon that its crates make up and how to try it.
 
 ## Build
 
@@ -34,9 +33,9 @@ You need Linux and [mise](https://mise.jdx.dev/). `mise install` installs the pi
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --exclude rocko-fuzz --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --exclude ca-fuzz --all-targets --all-features --locked -- -D warnings
 mise run test-musl
-cargo build --release --locked --bin rocko --bin ca-server
+cargo build --release --locked --bin ca-server
 ```
 
 The server binary is then in `target/release/ca-server`. [AGENTS.md](AGENTS.md) lists the other checks.

@@ -4,8 +4,8 @@
 
 #![no_main]
 
+use ca_codec::h264::{has_recovery_point, parse_sps};
 use libfuzzer_sys::fuzz_target;
-use rocko_codec::h264::{has_recovery_point, parse_sps};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(info) = parse_sps(data) {

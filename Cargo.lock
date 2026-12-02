@@ -315,10 +315,373 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "ca-api"
+version = "0.0.0-dev"
+dependencies = [
+ "axum",
+ "ca-api-types",
+ "ca-core",
+ "ca-hls",
+ "ca-testing",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "mediatype",
+ "pem",
+ "prometheus-client",
+ "rcgen",
+ "rustix",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ca-api-types"
+version = "0.0.0-dev"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ca-codec"
+version = "0.0.0-dev"
+dependencies = [
+ "adts-reader",
+ "bytes",
+ "ca-core",
+ "divan",
+ "h264-reader",
+ "nanoaudio-g722",
+ "opus",
+ "rubato",
+ "symphonia-codec-aac",
+ "symphonia-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "ca-core"
+version = "0.0.0-dev"
+dependencies = [
+ "allocation-counter",
+ "arc-swap",
+ "bytes",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "ca-fuzz"
+version = "0.0.0-dev"
+dependencies = [
+ "bytes",
+ "ca-api",
+ "ca-api-types",
+ "ca-codec",
+ "ca-core",
+ "ca-hls",
+ "ca-http",
+ "ca-ipc",
+ "ca-mux",
+ "ca-rtsp",
+ "ca-supervisor",
+ "ca-testing",
+ "ca-webrtc",
+ "ca-worker",
+ "libfuzzer-sys",
+ "mp4-atom",
+ "serde_json",
+ "str0m",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "ca-hls"
+version = "0.0.0-dev"
+dependencies = [
+ "bytes",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ca-http"
+version = "0.0.0-dev"
+dependencies = [
+ "bytes",
+ "ca-api-types",
+ "ca-codec",
+ "ca-core",
+ "ca-testing",
+ "ca-tls",
+ "divan",
+ "http-auth",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "m3u8-rs",
+ "mp4-atom",
+ "mpeg2ts-reader",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "ca-ipc"
+version = "0.0.0-dev"
+dependencies = [
+ "bytes",
+ "postcard",
+ "rustix",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ca-mux"
+version = "0.0.0-dev"
+dependencies = [
+ "bytes",
+ "ca-codec",
+ "ca-core",
+ "mp4-atom",
+ "serde_json",
+]
+
+[[package]]
+name = "ca-rtsp"
+version = "0.0.0-dev"
+dependencies = [
+ "bytes",
+ "ca-api-types",
+ "ca-codec",
+ "ca-core",
+ "ca-testing",
+ "ca-tls",
+ "futures-util",
+ "retina",
+ "sdp-types",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "ca-sandbox"
+version = "0.0.0-dev"
+dependencies = [
+ "landlock",
+ "libc",
+ "rustix",
+ "seccompiler",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ca-server"
 version = "0.0.0-dev"
 dependencies = [
+ "anyhow",
+ "ca-api-types",
+ "ca-codec",
+ "ca-core",
+ "ca-http",
+ "ca-ipc",
+ "ca-mux",
+ "ca-rtsp",
+ "ca-sandbox",
+ "ca-supervisor",
+ "ca-testing",
+ "ca-webrtc",
+ "ca-worker",
  "clap",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "log",
+ "mp4-atom",
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-log",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ca-supervisor"
+version = "0.0.0-dev"
+dependencies = [
+ "allocation-counter",
+ "ca-api",
+ "ca-api-types",
+ "ca-core",
+ "ca-hls",
+ "ca-ipc",
+ "ca-testing",
+ "ca-tls",
+ "divan",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hmac",
+ "md-5 0.11.0",
+ "nix",
+ "quinn-udp",
+ "rustix",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ca-testing"
+version = "0.0.0-dev"
+dependencies = [
+ "axum",
+ "bytes",
+ "ca-api-types",
+ "ca-codec",
+ "ca-core",
+ "ca-hls",
+ "ca-webrtc",
+ "futures-util",
+ "hmac",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "md-5 0.11.0",
+ "nix",
+ "rcgen",
+ "rtsp-types",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
+ "str0m",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "ca-tls"
+version = "0.0.0-dev"
+dependencies = [
+ "ca-api-types",
+ "ca-core",
+ "ca-testing",
+ "rustls",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots",
+]
+
+[[package]]
+name = "ca-webrtc"
+version = "0.0.0-dev"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "allocation-counter",
+ "bytes",
+ "ca-api-types",
+ "ca-codec",
+ "ca-core",
+ "ca-testing",
+ "ctr",
+ "dimpl",
+ "hmac",
+ "rcgen",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
+ "str0m",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ca-worker"
+version = "0.0.0-dev"
+dependencies = [
+ "allocation-counter",
+ "bytes",
+ "ca-codec",
+ "ca-core",
+ "ca-ipc",
+ "ca-testing",
+ "libc",
+ "rustix",
+ "serde_json",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2316,376 +2679,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rocko"
-version = "0.0.0-dev"
-dependencies = [
- "anyhow",
- "clap",
- "futures-util",
- "http-body-util",
- "hyper",
- "hyper-util",
- "log",
- "mp4-atom",
- "rocko-api-types",
- "rocko-codec",
- "rocko-core",
- "rocko-http",
- "rocko-ipc",
- "rocko-mux",
- "rocko-rtsp",
- "rocko-sandbox",
- "rocko-supervisor",
- "rocko-testing",
- "rocko-webrtc",
- "rocko-worker",
- "rustix",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "toml",
- "tracing",
- "tracing-log",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rocko-api"
-version = "0.0.0-dev"
-dependencies = [
- "axum",
- "futures-util",
- "hyper",
- "hyper-util",
- "mediatype",
- "pem",
- "prometheus-client",
- "rcgen",
- "rocko-api-types",
- "rocko-core",
- "rocko-hls",
- "rocko-testing",
- "rustix",
- "rustls",
- "rustls-webpki",
- "serde",
- "serde_json",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rocko-api-types"
-version = "0.0.0-dev"
-dependencies = [
- "schemars",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rocko-codec"
-version = "0.0.0-dev"
-dependencies = [
- "adts-reader",
- "bytes",
- "divan",
- "h264-reader",
- "nanoaudio-g722",
- "opus",
- "rocko-core",
- "rubato",
- "symphonia-codec-aac",
- "symphonia-core",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "rocko-core"
-version = "0.0.0-dev"
-dependencies = [
- "allocation-counter",
- "arc-swap",
- "bytes",
- "percent-encoding",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "rocko-fuzz"
-version = "0.0.0-dev"
-dependencies = [
- "bytes",
- "libfuzzer-sys",
- "mp4-atom",
- "rocko-api",
- "rocko-api-types",
- "rocko-codec",
- "rocko-core",
- "rocko-hls",
- "rocko-http",
- "rocko-ipc",
- "rocko-mux",
- "rocko-rtsp",
- "rocko-supervisor",
- "rocko-testing",
- "rocko-webrtc",
- "rocko-worker",
- "serde_json",
- "str0m",
- "tokio",
- "tokio-util",
- "url",
-]
-
-[[package]]
-name = "rocko-hls"
-version = "0.0.0-dev"
-dependencies = [
- "bytes",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rocko-http"
-version = "0.0.0-dev"
-dependencies = [
- "bytes",
- "divan",
- "http-auth",
- "http-body-util",
- "hyper",
- "hyper-util",
- "m3u8-rs",
- "mp4-atom",
- "mpeg2ts-reader",
- "rocko-api-types",
- "rocko-codec",
- "rocko-core",
- "rocko-testing",
- "rocko-tls",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "rocko-ipc"
-version = "0.0.0-dev"
-dependencies = [
- "bytes",
- "postcard",
- "rustix",
- "serde",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "rocko-mux"
-version = "0.0.0-dev"
-dependencies = [
- "bytes",
- "mp4-atom",
- "rocko-codec",
- "rocko-core",
- "serde_json",
-]
-
-[[package]]
-name = "rocko-rtsp"
-version = "0.0.0-dev"
-dependencies = [
- "bytes",
- "futures-util",
- "retina",
- "rocko-api-types",
- "rocko-codec",
- "rocko-core",
- "rocko-testing",
- "rocko-tls",
- "sdp-types",
- "serde",
- "serde_json",
- "socket2",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-core",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "rocko-sandbox"
-version = "0.0.0-dev"
-dependencies = [
- "landlock",
- "libc",
- "rustix",
- "seccompiler",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rocko-supervisor"
-version = "0.0.0-dev"
-dependencies = [
- "allocation-counter",
- "divan",
- "futures-util",
- "getrandom 0.4.3",
- "hmac",
- "md-5 0.11.0",
- "nix",
- "quinn-udp",
- "rocko-api",
- "rocko-api-types",
- "rocko-core",
- "rocko-hls",
- "rocko-ipc",
- "rocko-testing",
- "rocko-tls",
- "rustix",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.1",
- "socket2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rocko-testing"
-version = "0.0.0-dev"
-dependencies = [
- "axum",
- "bytes",
- "futures-util",
- "hmac",
- "hyper",
- "hyper-util",
- "libc",
- "md-5 0.11.0",
- "nix",
- "rcgen",
- "rocko-api-types",
- "rocko-codec",
- "rocko-core",
- "rocko-hls",
- "rocko-webrtc",
- "rtsp-types",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.1",
- "str0m",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "tokio-util",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "rocko-tls"
-version = "0.0.0-dev"
-dependencies = [
- "rocko-api-types",
- "rocko-core",
- "rocko-testing",
- "rustls",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "webpki-roots",
-]
-
-[[package]]
-name = "rocko-webrtc"
-version = "0.0.0-dev"
-dependencies = [
- "aes",
- "aes-gcm",
- "allocation-counter",
- "bytes",
- "ctr",
- "dimpl",
- "hmac",
- "rcgen",
- "rocko-api-types",
- "rocko-codec",
- "rocko-core",
- "rocko-testing",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.1",
- "str0m",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rocko-worker"
-version = "0.0.0-dev"
-dependencies = [
- "allocation-counter",
- "bytes",
- "libc",
- "rocko-codec",
- "rocko-core",
- "rocko-ipc",
- "rocko-testing",
- "rustix",
- "serde_json",
- "socket2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]

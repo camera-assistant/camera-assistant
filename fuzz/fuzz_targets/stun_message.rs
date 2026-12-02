@@ -7,8 +7,8 @@
 
 #![no_main]
 
+use ca_supervisor::net::stun::{Builder, Class, METHOD_BINDING, is_stun, parse};
 use libfuzzer_sys::fuzz_target;
-use rocko_supervisor::net::stun::{Builder, Class, METHOD_BINDING, is_stun, parse};
 
 fuzz_target!(|data: &[u8]| {
     let _ = is_stun(data);

@@ -9,8 +9,8 @@
 
 #![no_main]
 
+use ca_codec::{h264, h265};
 use libfuzzer_sys::fuzz_target;
-use rocko_codec::{h264, h265};
 
 /// The packet target: small, so short inputs reach fragmentation.
 const MAX_PAYLOAD: usize = 64;

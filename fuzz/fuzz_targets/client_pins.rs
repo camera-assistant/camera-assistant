@@ -6,8 +6,8 @@
 
 #![no_main]
 
+use ca_api::{parse_pins, render_pins};
 use libfuzzer_sys::fuzz_target;
-use rocko_api::{parse_pins, render_pins};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {

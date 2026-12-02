@@ -51,7 +51,7 @@ jobs:
         with:
           shared-key: lint
       # The fuzz targets are not under the workspace lints (fuzz/Cargo.toml).
-      - run: cargo clippy --workspace --exclude rocko-fuzz --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy --workspace --exclude ca-fuzz --all-targets --all-features --locked -- -D warnings
 
   # The tests of the static musl target: the media daemon ships as a static musl binary, and some
   # sandbox tests run only there. Without debuginfo, which would make the cache several GB.
@@ -101,4 +101,4 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-${{ matrix.target }}
-      - run: cargo build --release --locked --target "$TARGET" --bin rocko --bin ca-server
+      - run: cargo build --release --locked --target "$TARGET" --bin ca-server

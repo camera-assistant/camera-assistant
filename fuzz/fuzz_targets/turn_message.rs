@@ -14,17 +14,17 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use libfuzzer_sys::fuzz_target;
-use rocko_core::secret::Secret;
-use rocko_supervisor::net::allocation::{Allocation, AllocationConfig, Event, Transport};
-use rocko_supervisor::net::credential::{
+use ca_core::secret::Secret;
+use ca_supervisor::net::allocation::{Allocation, AllocationConfig, Event, Transport};
+use ca_supervisor::net::credential::{
     Authenticator, Challenge, Credentials, password_algorithms, security_features,
 };
-use rocko_supervisor::net::stun::{Builder, Class, parse};
-use rocko_supervisor::net::turn::{
+use ca_supervisor::net::stun::{Builder, Class, parse};
+use ca_supervisor::net::turn::{
     CHANNEL_DATA_HEADER_LEN, Kind, METHOD_REFRESH, channel_number, data_indication,
     frame_channel_data, kind, lifetime, parse_channel_data, relayed_address, stream_frame_len,
 };
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     // ChannelData from a UDP datagram.
