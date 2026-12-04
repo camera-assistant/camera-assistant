@@ -8,7 +8,7 @@ The server of Camera Assistant (a working title): a local recorder for the camer
 
 Read the [architecture](https://github.com/camera-assistant/backlog/blob/main/docs/architecture.md) first. It names the parts of the server and how they fit together.
 
-The media crates come from [rocko](https://github.com/edenhaus/rocko), a media daemon for cameras: `crates/rocko-*`, the daemon's binary in `crates/rocko` and the fuzz targets in `fuzz/`. They carry rocko's names for the time being. A later step of the server foundation plan gives them the `ca-` prefix. [docs/media-daemon.md](docs/media-daemon.md) describes the daemon.
+The media crates come from [rocko](https://github.com/edenhaus/rocko), a media daemon for cameras: the `ca-*` library crates of the daemon, its binary in `crates/ca-server` and the fuzz targets in `fuzz/`. [docs/media-daemon.md](docs/media-daemon.md) describes the daemon.
 
 ## Plans
 
@@ -24,10 +24,10 @@ CI (`.github/workflows/ci.yml`) runs exactly these commands. Run them before you
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --exclude rocko-fuzz --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --exclude ca-fuzz --all-targets --all-features --locked -- -D warnings
 mise run test-musl
 cargo test --workspace --all-features --locked --doc --target "$(uname -m)-unknown-linux-musl"
-cargo build --release --locked --bin rocko --bin ca-server
+cargo build --release --locked --bin ca-server
 ```
 
 - Clippy skips the fuzz crate, which is not under the workspace lints.
@@ -61,11 +61,9 @@ These hooks and the other gates of the media crates are not in CI yet: 100 % lin
 
 | Path | What it holds |
 |---|---|
-| `crates/ca-server/` | The server binary: configuration, startup, supervision of the parts. |
-| `crates/ca-<name>/` | The library crates that Camera Assistant adds, named after the parts of the architecture, such as `ca-recorder`. Later plans add them. |
-| `crates/rocko/` | The media daemon's binary. It only parses the command line and hands over to `rocko-supervisor` or `rocko-worker`. |
-| `crates/rocko-<name>/` | The media crates, such as `rocko-core`, `rocko-rtsp` and `rocko-mux`. They become `ca-core`, `ca-rtsp`, `ca-mux` and so on. |
-| `fuzz/` | The fuzz targets (`rocko-fuzz`): a workspace member outside `default-members`, built for fuzzing by `cargo fuzz build`. |
+| `crates/ca-server/` | The server binary: configuration, startup, supervision of the parts. Today it is the media daemon's binary, which only parses the command line and hands over to `ca-supervisor` or `ca-worker`. |
+| `crates/ca-<name>/` | The library crates: the media crates, such as `ca-core`, `ca-rtsp` and `ca-mux`, and the crates that Camera Assistant adds, named after the parts of the architecture, such as `ca-recorder`. Later plans add those. |
+| `fuzz/` | The fuzz targets (`ca-fuzz`): a workspace member outside `default-members`, built for fuzzing by `cargo fuzz build`. |
 | `modules/ca-detect-<target>/` | One binary per open detection module. |
 | `conformance/` | The conformance kit: reference cases and the runner. |
 | `models/` | The model manifest: source, licence and sha256 of every model. |
@@ -74,7 +72,7 @@ These hooks and the other gates of the media crates are not in CI yet: 100 % lin
 
 The workspace includes `crates/*` and `modules/*` by glob, so a new crate there needs no change to the root `Cargo.toml`. Every folder in `crates/` and `modules/` must hold a `Cargo.toml`.
 
-Dependencies between crates only point downward; `rocko-core` knows nothing about RTSP, WebRTC, HTTP or processes. The allowed edges, and the crates that may use a restricted external crate, are listed in `.cargo/layering.toml` and checked by a hook. A new edge means editing that file in the same pull request. `cargo shear` fails on a declared dependency that nothing uses, so never add a dependency ahead of the code that uses it.
+Dependencies between crates only point downward; `ca-core` knows nothing about RTSP, WebRTC, HTTP or processes. The allowed edges, and the crates that may use a restricted external crate, are listed in `.cargo/layering.toml` and checked by a hook. A new edge means editing that file in the same pull request. `cargo shear` fails on a declared dependency that nothing uses, so never add a dependency ahead of the code that uses it.
 
 ## Conventions
 
@@ -88,20 +86,20 @@ Dependencies between crates only point downward; `rocko-core` knows nothing abou
 
 ### Two levels of gates
 
-The media crates keep rocko's strict gate. The crates that Camera Assistant adds and the detection modules keep a lighter one.
+The media crates keep the strict gate they came with. The crates that Camera Assistant adds and the detection modules keep a lighter one.
 
-**The lighter gate:** format, lint with warnings as errors, and tests. Such a crate writes its own `[lints]` table with `unsafe_code = "forbid"` (unless it wraps a C library) and does not take the workspace lints. The `disallowed-methods` in `clippy.toml` are the media crates' design rules, so it allows `clippy::disallowed_methods` there, as `crates/ca-server/Cargo.toml` does.
+**The lighter gate:** format, lint with warnings as errors, and tests. Such a crate writes its own `[lints]` table with `unsafe_code = "forbid"` (unless it wraps a C library) and does not take the workspace lints. The `disallowed-methods` in `clippy.toml` are the media crates' design rules, so it allows `clippy::disallowed_methods` in its own `[lints.clippy]` table.
 
 **The strict gate of the media crates:**
 
 - Lints live in the root `Cargo.toml` (`[workspace.lints]`) and `clippy.toml`, and every media crate opts in with `[lints] workspace = true`. Do not relax them per crate. Suppress a lint only with `#[expect(lint, reason = "...")]`; `#[allow]` on an item is itself a lint error, because an `expect` fails once the lint no longer fires.
 - Test modules relax the production-only lints with one inner attribute as the first line of `mod tests` (or of an integration test file): `#![allow(clippy::arithmetic_side_effects, clippy::missing_docs_in_private_items, reason = "test code")]`. Unwrap, expect, panic, indexing and printing are already allowed in tests by `clippy.toml`.
 - No `unwrap`, `expect`, `panic`, `unreachable`, indexing or unchecked arithmetic outside tests. Parsers use `get()` and `split_at_checked()`; arithmetic is explicitly `checked_`, `wrapping_` or `saturating_`. `assert!` in production code is a panic: use `debug_assert!` or return an error.
-- `clippy.toml` enforces design rules: tasks are spawned through `rocko_core::task::spawn_named` (never `tokio::spawn`), time comes from the injected clock (never `Instant::now`), configuration is read once in the binary (never `std::env::var`), and only the supervisor spawns processes. The one implementation of each carries a scoped `expect`.
+- `clippy.toml` enforces design rules: tasks are spawned through `ca_core::task::spawn_named` (never `tokio::spawn`), time comes from the injected clock (never `Instant::now`), configuration is read once in the binary (never `std::env::var`), and only the supervisor spawns processes. The one implementation of each carries a scoped `expect`.
 - Every item has rustdoc, private ones included: what it is for and the invariants it keeps. Every crate root states its purpose, the process it runs in, what it must not depend on, and the standards it implements.
 - Protocol code cites the specification and section it implements, spec-derived constants cite their clause, and tests carry the clause in their name. A knowing deviation is tagged `SPEC-DEVIATION` with its reason. Behaviour of clients, browsers and third-party software is cited as observed behaviour, with a version and a date.
-- No untested code: every behaviour, error paths included, has a test that asserts it. The code is held to 100 % line coverage on each architecture (`mise run coverage`) and to `cargo mutants` on the changed lines (`mise run mutants`); an equivalent mutant is excluded in `.cargo/mutants.toml` with its reason. Fakes for a crate's own types live behind its `test-util` feature; `rocko-testing` is a dev-dependency of everything except `rocko-core`.
-- An API change flows from the Rust DTOs to the committed JSON Schema bundle in one commit: `cargo run -p rocko-api-types --features schema --example schema > crates/rocko-api-types/schema/api.json`. The `api-schema` hook fails on a stale bundle.
+- No untested code: every behaviour, error paths included, has a test that asserts it. The code is held to 100 % line coverage on each architecture (`mise run coverage`) and to `cargo mutants` on the changed lines (`mise run mutants`); an equivalent mutant is excluded in `.cargo/mutants.toml` with its reason. Fakes for a crate's own types live behind its `test-util` feature; `ca-testing` is a dev-dependency of everything except `ca-core`.
+- An API change flows from the Rust DTOs to the committed JSON Schema bundle in one commit: `cargo run -p ca-api-types --features schema --example schema > crates/ca-api-types/schema/api.json`. The `api-schema` hook fails on a stale bundle.
 
 ## Gotchas
 

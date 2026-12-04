@@ -6,8 +6,8 @@
 
 #![no_main]
 
+use ca_api::exporter::{Format, negotiate_accept};
 use libfuzzer_sys::fuzz_target;
-use rocko_api::exporter::{Format, negotiate_accept};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {

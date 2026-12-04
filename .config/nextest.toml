@@ -4,29 +4,29 @@
 
 [profile.default]
 # A hung test is reported after a minute and killed after three, with its
-# whole process group: the `rocko serve` and workers it started go with it.
+# whole process group: the `ca-server serve` and workers it started go with it.
 # The slowest test takes about 10 s (2026-10-09), so this only fires on a hang.
 slow-timeout = { period = "60s", terminate-after = 3 }
 
-# `rocko ctl`'s tests bound each client by 60 s (`ctl::tests::bounded`), which a client spinning
+# `ca-server ctl`'s tests bound each client by 60 s (`ctl::tests::bounded`), which a client spinning
 # without ever yielding cannot reach on the current-thread runtime: a mutant of `Printer::write`
 # that returns at once spins the print loop. nextest ends such a test at the same 60 s instead
 # of after three minutes.
 [[profile.default.overrides]]
-filter = 'package(rocko) & test(/^ctl::tests::/)'
+filter = 'package(ca-server) & test(/^ctl::tests::/)'
 slow-timeout = { period = "20s", terminate-after = 3 }
 
-# The live outputs' tests (rocko-worker `live::tests`) take under a second each and run on the
+# The live outputs' tests (ca-worker `live::tests`) take under a second each and run on the
 # current-thread runtime, where a mutant that loops without yielding (`Output::advance` with
 # `left >= 0`) keeps their own 10 s bound from firing. nextest ends them after 60 s instead of
 # three minutes.
 [[profile.default.overrides]]
-filter = 'package(rocko-worker) & test(/^live::tests::/)'
+filter = 'package(ca-worker) & test(/^live::tests::/)'
 slow-timeout = { period = "20s", terminate-after = 3 }
 
-# The live bodies' tests (rocko-api, `live` in their names) take under a second each. A mutant
+# The live bodies' tests (ca-api, `live` in their names) take under a second each. A mutant
 # whose body never ends (`next_chunk` always another empty chunk) keeps hyper polling it without
 # yielding, so the routing test's own 5 s bound cannot fire. nextest ends them after 60 s.
 [[profile.default.overrides]]
-filter = 'package(rocko-api) & test(/live/)'
+filter = 'package(ca-api) & test(/live/)'
 slow-timeout = { period = "20s", terminate-after = 3 }

@@ -5,8 +5,8 @@
 
 #![no_main]
 
+use ca_codec::aac::AacDepacketizer;
 use libfuzzer_sys::fuzz_target;
-use rocko_codec::aac::AacDepacketizer;
 
 fuzz_target!(|data: &[u8]| {
     // The input is a sequence of packets: [len:u8][ts_delta:u8][flags:u8][payload...].

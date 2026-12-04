@@ -10,8 +10,8 @@
 #![no_main]
 
 use bytes::Bytes;
+use ca_codec::h264::{Depacketizer, PacketNormalizer, ParameterSets};
 use libfuzzer_sys::fuzz_target;
-use rocko_codec::h264::{Depacketizer, PacketNormalizer, ParameterSets};
 
 /// The depacketizer's frame limit: one packet's payload (at most 255
 /// bytes) and its start code always fit, two packets can cross it, so
