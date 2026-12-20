@@ -221,11 +221,13 @@ impl Daemon {
     /// Sends `SIGTERM`, waits for the exit and returns the code with every
     /// line logged after the last `wait_for`.
     pub(crate) fn terminate(self) -> (Option<i32>, Vec<String>) {
-        rustix::process::kill_process(
-            rustix::process::Pid::from_child(&self.child),
-            rustix::process::Signal::TERM,
-        )
-        .expect("SIGTERM delivered");
+        self.stop(rustix::process::Signal::TERM)
+    }
+
+    /// Sends a shutdown signal and collects the exit code and remaining log lines.
+    pub(crate) fn stop(self, signal: rustix::process::Signal) -> (Option<i32>, Vec<String>) {
+        rustix::process::kill_process(rustix::process::Pid::from_child(&self.child), signal)
+            .expect("shutdown signal delivered");
         self.exit()
     }
 

@@ -52,13 +52,19 @@ def metadata():
     return {pkg["name"]: pkg for pkg in json.loads(out)["packages"]}
 
 
-def main():
-    config = parse(CONFIG.read_text())
+def violations(config, members):
+    """Check every declared edge, including optional and build dependencies."""
+    detection = config["detection"]
+    prefixes = tuple(detection["prefixes"])
+    contracts = detection["contracts"]
+
+    def implementation(name):
+        return name.startswith(prefixes) and name not in contracts
+
     dependents = config.get("dependents", {})
     dev_only = set(config.get("dev-only", {}).get("crates", []))
     harness = set(config.get("harness", {}).get("crates", []))
     external = config.get("external", {})
-    members = metadata()
     errors = []
     for name, pkg in sorted(members.items()):
         for dep in pkg["dependencies"]:
@@ -67,6 +73,11 @@ def main():
                 errors.append(f"{name} -> {target} ({kind}): {target} is a harness, nothing may depend on it")
                 continue
             if name in harness:
+                continue
+            if implementation(target) and not implementation(name):
+                errors.append(
+                    f"{name} -> {target} ({kind}): use the detection contract instead"
+                )
                 continue
             if target in members:
                 if name not in dependents.get(target, []):
@@ -79,6 +90,11 @@ def main():
                 errors.append(f"{name} -> {target} ({kind}): only {owners} may depend on {target} directly")
             if target in dev_only and kind != "dev":
                 errors.append(f"{name} -> {target} ({kind}): {target} may only be a dev-dependency")
+    return errors
+
+
+def main():
+    errors = violations(parse(CONFIG.read_text()), metadata())
     for error in errors:
         print(f"layering: {error}")
     return 1 if errors else 0

@@ -111,6 +111,12 @@ repos:
         language: system
         files: (Cargo\.toml|Cargo\.lock|\.cargo/layering\.toml|scripts/check_crate_layering\.py)$
         pass_filenames: false
+      - id: crate-layering-tests
+        name: crate layering tests
+        entry: python3 -B scripts/test_crate_layering.py
+        language: system
+        files: (\.cargo/layering\.toml|scripts/(check|test)_crate_layering\.py)$
+        pass_filenames: false
       - id: license-lists
         name: license lists (.cargo/about.toml accepts what .cargo/deny.toml allows)
         entry: python3 scripts/check_license_lists.py

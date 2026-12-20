@@ -17,6 +17,9 @@ The plan and the open tasks are in the [backlog](https://github.com/camera-assis
 | Path | What it holds |
 |---|---|
 | `crates/ca-server/` | The server binary, today the media daemon. |
+| `crates/ca-registry/` | Camera registry skeleton. |
+| `crates/ca-recorder/` | Recording and playback skeleton. |
+| `crates/ca-storage/` | Storage location skeleton. |
 | `crates/ca-<part>/` | The library crates: the media crates, such as `ca-core`, `ca-rtsp` and `ca-mux`, and one crate per part of the [architecture](https://github.com/camera-assistant/backlog/blob/main/docs/architecture.md), added by later plans. |
 | `fuzz/` | The fuzz targets of the media crates. |
 | `modules/` | The open detection modules, one binary each. |
@@ -26,6 +29,8 @@ The plan and the open tasks are in the [backlog](https://github.com/camera-assis
 ## Media layer
 
 The server's media layer is built on the code of [rocko](https://github.com/edenhaus/rocko). [docs/media-daemon.md](docs/media-daemon.md) describes the media daemon that its crates make up and how to try it.
+
+For the authenticated control listener, pass `--control-listen IP:PORT` and `--data-dir PATH` to `ca-server serve`, or set `CA_CONTROL_LISTEN` and `CA_DATA_DIR`. The data directory holds the listener’s identity. See the [media daemon guide](docs/media-daemon.md) for client pins and socket setup. Both SIGTERM and SIGINT request a graceful shutdown.
 
 ## Build
 
