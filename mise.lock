@@ -374,6 +374,22 @@ specifiers = ["9.0.2"]
 checksum = "sha256:c8ed4c4e6978a03c485edbfe4e0a5dc2380f8a30bba5150531b31b094492d924"
 url = "https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip"
 
+[[tools."http:ffmpeg-lgpl"]]
+version = "9.0.2"
+backend = "http:ffmpeg-lgpl"
+specifiers = ["9.0.2"]
+
+[tools."http:ffmpeg-lgpl".options]
+strip_components = "1"
+
+[tools."http:ffmpeg-lgpl"."platforms.linux-arm64"]
+checksum = "sha256:b8cc09200780d37801179c803f597c22440b0b06c556addd2e6a07b27475ce37"
+url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n9.0.2-17-g2a571b6068-linuxarm64-lgpl-9.0.tar.xz"
+
+[tools."http:ffmpeg-lgpl"."platforms.linux-x64"]
+checksum = "sha256:2d41cbea0ca1a15029b638330740f78d6f5aeb062355bf425433fc938705350a"
+url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n9.0.2-17-g2a571b6068-linux64-lgpl-9.0.tar.xz"
+
 [[tools.prek]]
 version = "0.5.10"
 backend = "aqua:j178/prek"

@@ -42,6 +42,9 @@ uv = "0.13.8" # the browser test's Python, Selenium and pytest, and its checks (
 # Prometheus scraping the daemon over mutual TLS, so the exposition and Go's TLS path (the server
 # certificate's DNS name, `server_name`, the client certificate) are a third party's reading.
 "github:prometheus/prometheus" = "3.16.0"
+# The RTSP samples use the LGPL build with OpenH264 and Kvazaar. Keep its bin/
+# out of PATH so it does not replace the existing interop encoders.
+"http:ffmpeg-lgpl" = { version = "9.0.2", os = ["linux"], strip_components = 1, bin_path = ".", platforms = { linux-x64 = { url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n9.0.2-17-g2a571b6068-linux64-lgpl-9.0.tar.xz", checksum = "sha256:2d41cbea0ca1a15029b638330740f78d6f5aeb062355bf425433fc938705350a" }, linux-arm64 = { url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n9.0.2-17-g2a571b6068-linuxarm64-lgpl-9.0.tar.xz", checksum = "sha256:b8cc09200780d37801179c803f597c22440b0b06c556addd2e6a07b27475ce37" } } }
 # FFmpeg 9.0.2, static GPL builds (libx264, libopus; the native aac and pcm_mulaw encoders). Linux:
 # BtbN/FFmpeg-Builds, the build ffmpeg.org links, a month-end autobuild (kept for years, the daily
 # ones only for weeks) from the release/9.0 branch. macOS arm64 (the Safari browser test): Martin
@@ -162,6 +165,10 @@ run = "cargo bench --workspace --all-features --locked --bench '*' --"
 [tasks.turn-e2e]
 description = "The TURN client against a real coturn in Docker (UDP and TCP, long-term and REST credentials); needs docker and curl"
 run = "scripts/turn-e2e.sh"
+
+[tasks.rtsp-samples]
+description = "Serve the looped RTSP recordings on localhost, or verify them with --check"
+run = "python3 tests/rtsp/serve.py"
 
 [tasks.interop]
 description = "The daemon against MediaMTX with ffmpeg publishing: RTSP over TCP and UDP, video only and with AAC, PCMU and Opus; HLS with MPEG-TS and fMP4 segments, low-latency and over HTTPS with a pinned certificate; and ffmpeg's raw MPEG-TS over HTTP (the ignored `mediamtx_` and `ffmpeg_` tests); event recordings of MediaMTX's stream (H.264 with AAC, Opus, PCMU and G.722, H.265, a publisher restart inside a recording) checked by ffprobe, which decodes every frame (the ignored `mediamtx_iso14496_12_recording_` tests); an LL-HLS session read by ffmpeg as plain HLS, H.264 with AAC and with Opus, and decoded by ffprobe (the ignored `mediamtx_hls_ll_` tests); and ffprobe reading the recording muxer's fixtures (the ignored `ffprobe_` tests); and a real Prometheus scraping `GET /v0/metrics` over mutual TLS with an openssl-made P-256 client certificate, in OpenMetrics and in the Prometheus text format, a certificate never enrolled refused (the ignored `prometheus_` test)"

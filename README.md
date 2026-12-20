@@ -25,6 +25,7 @@ The plan and the open tasks are in the [backlog](https://github.com/camera-assis
 | `modules/` | The open detection modules, one binary each. |
 | `conformance/` | The conformance kit that every detection module must pass. |
 | `models/` | The manifest of every model, with its licence and checksum. |
+| `tests/rtsp/` | [Looped RTSP sample cameras](tests/rtsp/README.md) for development and CI. |
 
 ## Media layer
 
