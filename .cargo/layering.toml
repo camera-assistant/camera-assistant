@@ -1,4 +1,4 @@
-# Crate layering, enforced by scripts/check_crate_layering.py (a prek hook) against `cargo metadata`.
+# Crate layering, enforced by scripts/check_crate_layering.py (CI and prek) against `cargo metadata`.
 # This is the crate dependency graph written down ahead of the code: every direct dependency
 # edge between workspace crates must be listed under [dependents], a restricted external crate
 # may only be a direct dependency of its owners under [external], and a [dev-only] crate may never
@@ -12,7 +12,12 @@ ca-codec = ["ca-rtsp", "ca-http", "ca-mux", "ca-webrtc", "ca-snapshot", "ca-work
 ca-ipc = ["ca-supervisor", "ca-worker", "ca-snapshot", "ca-server"] # ca-server: dev-only, the talk-back tone test's in-process worker
 ca-sandbox = ["ca-server"]
 ca-api-types = ["ca-tls", "ca-rtsp", "ca-http", "ca-webrtc", "ca-api", "ca-supervisor", "ca-server", "ca-testing"] # ca-tls, ca-rtsp, ca-http, ca-webrtc: the `stream/put` source fields, declared once there and parsed by the factories; ca-testing: the load generator reads `metrics/get`
+# The supervisor still hosts the control API. Remove this sole exception when
+# the core services move out in https://github.com/camera-assistant/backlog/issues/28.
 ca-api = ["ca-supervisor"]
+ca-registry = []
+ca-recorder = []
+ca-storage = []
 ca-tls = ["ca-rtsp", "ca-http", "ca-supervisor"] # the sources' TLS client trust; the supervisor's TURN allocations over TLS (`turns:`)
 ca-rtsp = ["ca-server"]
 ca-http = ["ca-server"] # M6, the factory behind `source-http`
@@ -25,6 +30,12 @@ ca-worker = ["ca-server"]
 # Never of ca-core: it depends on core itself, and a dev-dependency cycle compiles two copies of
 # core whose types do not unify. Core's own fakes live behind its `test-util` feature.
 ca-testing = ["ca-codec", "ca-tls", "ca-rtsp", "ca-http", "ca-webrtc", "ca-snapshot", "ca-api", "ca-api-types", "ca-supervisor", "ca-worker", "ca-server"]
+
+# Even an allowed edge cannot link detection implementations into the server.
+# The contract itself must also stay independent of those implementations.
+[detection]
+prefixes = ["ca-detect-"]
+contracts = ["ca-detect-contract"]
 
 [harness]
 # ca-fuzz: the fuzz targets reach into every crate they fuzz, fakes (ca-testing) included, as

@@ -481,6 +481,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ca-recorder"
+version = "0.0.0-dev"
+
+[[package]]
+name = "ca-registry"
+version = "0.0.0-dev"
+
+[[package]]
 name = "ca-rtsp"
 version = "0.0.0-dev"
 dependencies = [
@@ -555,6 +563,10 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "ca-storage"
+version = "0.0.0-dev"
 
 [[package]]
 name = "ca-supervisor"

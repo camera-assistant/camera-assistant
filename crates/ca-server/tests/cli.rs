@@ -1,7 +1,7 @@
 //! Runs the built `ca-server` binary as a subprocess, the only way to cover
 //! `main`: usage errors, configuration precedence, the `ready` event, and a
-//! clean stop on `SIGTERM`. Coverage of the child is collected because the
-//! binary is instrumented too.
+//! clean stop on `SIGTERM` and `SIGINT`. Coverage of the child is collected
+//! because the binary is instrumented too.
 
 #![allow(
     clippy::missing_docs_in_private_items,
@@ -340,6 +340,40 @@ fn the_control_tls_listener_starts_with_its_identity_and_identity_prints_its_pin
     daemon.wait_for("\"event\":\"ready\"");
     let (code, rest) = daemon.terminate();
     assert_eq!(code, Some(0), "clean exit\n{}", rest.join("\n"));
+
+    // Restart with the flag and environment roles reversed. The same data
+    // directory must yield the same identity on the new listener.
+    let mut restarted = Daemon::start(
+        &[
+            "--webrtc-udp-listen",
+            "127.0.0.1:0",
+            "--webrtc-tcp-listen",
+            "off",
+            "--socket",
+            socket.to_str().expect("utf-8 path"),
+            "--sandbox",
+            "off",
+            "--data-dir",
+            data,
+        ],
+        &[
+            ("CA_CONTROL_CLIENTS", client),
+            ("CA_CONTROL_LISTEN", "127.0.0.1:0"),
+        ],
+    );
+    let listener = json(&restarted.wait_for("control TLS listener bound"));
+    assert_eq!(listener["server_pin"], bound["server_pin"]);
+    let addr: std::net::SocketAddr = listener["addr"].as_str().unwrap().parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    assert_ne!(addr.port(), 0);
+    restarted.wait_for("\"event\":\"ready\"");
+    let (code, rest) = restarted.stop(rustix::process::Signal::INT);
+    assert_eq!(code, Some(0), "clean exit\n{}", rest.join("\n"));
+    assert!(
+        rest.iter()
+            .any(|line| line.contains("shutting down") && json(line)["reason"] == "sigint")
+    );
+    assert!(rest.iter().any(|line| line.contains("ca-server exited")));
 
     // The drop target, as `serve` takes it, changes nothing for a start
     // that is not root.
