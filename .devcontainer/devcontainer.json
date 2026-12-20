@@ -4,7 +4,7 @@
     "dockerfile": "Dockerfile"
   },
   "remoteUser": "vscode",
-  "postCreateCommand": "mise trust && mise install --locked",
+  "postCreateCommand": "mise trust && mise install --locked && mise use -g uv@$(mise current uv)",
   "waitFor": "postCreateCommand",
   "customizations": {
     "vscode": {
