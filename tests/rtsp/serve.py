@@ -1,0 +1,124 @@
+"""Publish the sample recordings on loopback, optionally checking the RTSP output."""
+
+import argparse
+import json
+import signal
+import socket
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
+
+HERE = Path(__file__).resolve().parent
+CONFIG = HERE.parents[1] / "crates/ca-testing/mediamtx.yml"
+BIN = Path(subprocess.check_output(["mise", "where", "http:ffmpeg-lgpl"], text=True).strip()) / "bin"
+SAMPLES = {
+    "aac.mkv": ["h264", "aac"],
+    "opus.mkv": ["hevc", "opus"],
+    "pcmu.mkv": ["h264", "pcm_mulaw"],
+    "long-gop.mkv": ["h264"],
+    "resize.mpegts": ["h264"],
+}
+
+
+def url(file):
+    return f"rtsp://127.0.0.1:8554/{Path(file).stem}"
+
+
+def wait_ready(processes, names):
+    """Wait for our server to start, then for all the publisher tracks."""
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        for process in processes:
+            if process.poll() is not None:
+                raise RuntimeError(f"{process.args[0]} exited with {process.returncode}")
+        try:
+            with urlopen("http://127.0.0.1:9997/v3/paths/list", timeout=1) as response:
+                paths = json.load(response)["items"]
+            if names <= {p["name"] for p in paths if p["ready"]}:
+                return
+        except (URLError, TimeoutError):
+            pass
+        time.sleep(0.1)
+    raise RuntimeError(f"MediaMTX timed out waiting for {names}")
+
+
+def check(file):
+    """Decode beyond one loop and check the tracks seen by an RTSP client."""
+    seconds = 22 if file == "long-gop.mkv" else 9
+    output = subprocess.check_output([
+        BIN / "ffprobe", "-v", "error", "-rtsp_transport", "tcp",
+        "-read_intervals", f"%+{seconds}", "-show_entries",
+        "stream=codec_name:frame=width,height,key_frame,pts_time,nb_samples", "-of", "json", url(file),
+    ], timeout=40)
+    result = json.loads(output)
+    codecs = [s["codec_name"] for s in result["streams"]]
+    frames = [f for f in result["frames"] if "width" in f]
+    if codecs != SAMPLES[file] or len(frames) < 20:
+        raise RuntimeError(f"{file}: got {codecs} and {len(frames)} video frames")
+    if len(codecs) == 2 and not any(f.get("nb_samples", 0) for f in result["frames"]):
+        raise RuntimeError(f"{file}: no audio decoded")
+    if file == "long-gop.mkv":
+        keys = [float(f["pts_time"]) for f in frames if f["key_frame"]]
+        if len(keys) < 2 or any(abs(b - a - 10) > 0.1 for a, b in zip(keys, keys[1:])):
+            raise RuntimeError(f"unexpected keyframe times: {keys}")
+    if file == "resize.mpegts":
+        sizes = [(f["width"], f["height"]) for f in frames]
+        changes = sum(a != b for a, b in zip(sizes, sizes[1:]))
+        if set(sizes) != {(160, 96), (320, 192)} or changes < 2:
+            raise RuntimeError(f"unexpected resolutions: {sizes}")
+    print(f"Verified {file}: {codecs}, {len(frames)} frames")
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="probe every stream and exit")
+    args = parser.parse_args()
+    # Never publish into a MediaMTX instance already running on the default ports.
+    for port in (8554, 9997):
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", port))
+    with ExitStack() as stack:
+        server = subprocess.Popen(["mediamtx", CONFIG])
+        stack.callback(stop, server)
+        processes = [server]
+        wait_ready(processes, set())
+        for file in SAMPLES:
+            publisher = subprocess.Popen([
+                BIN / "ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-stream_loop", "-1",
+                "-i", HERE / file, "-c", "copy", "-f", "rtsp", "-rtsp_transport", "tcp", url(file),
+            ])
+            stack.callback(stop, publisher)
+            processes.append(publisher)
+        wait_ready(processes, {Path(f).stem for f in SAMPLES})
+        for file in SAMPLES:
+            print(url(file), flush=True)
+        if args.check:
+            with ThreadPoolExecutor(max_workers=len(SAMPLES)) as pool:
+                list(pool.map(check, SAMPLES))
+        else:
+            while all(p.poll() is None for p in processes):
+                time.sleep(1)
+            raise RuntimeError("MediaMTX or a publisher exited unexpectedly")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
