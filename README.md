@@ -29,7 +29,9 @@ The server's media layer is built on the code of [rocko](https://github.com/eden
 
 ## Build
 
-You need Linux and [mise](https://mise.jdx.dev/). `mise install` installs the pinned tools, and Rust in the version pinned in `rust-toolchain.toml`.
+Open the repository in VS Code and run **Dev Containers: Reopen in Container**. The Linux container runs `mise install --locked` on creation to install the pinned tools and Git hooks. The first setup can take several minutes.
+
+To build outside the container, you need Linux and [mise](https://mise.jdx.dev/). `mise install` installs the pinned tools, and Rust in the version pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo fmt --all --check
