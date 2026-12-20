@@ -59,12 +59,15 @@ def check_keyframes(frames):
 def check(file):
     """Decode beyond one loop and check the tracks seen by an RTSP client."""
     seconds = 32 if file == "long-gop.mkv" else 9
-    output = subprocess.check_output([
+    probe = subprocess.run([
         BIN / "ffprobe", "-v", "error", "-rtsp_transport", "tcp",
         "-read_intervals", f"%+{seconds}", "-show_entries",
         "stream=codec_name:frame=width,height,key_frame,pts_time,nb_samples", "-of", "json", url(file),
-    ], timeout=50)
-    result = json.loads(output)
+    ], timeout=50, capture_output=True, text=True)
+    # With -v error, even a successful exit can carry decoder failures.
+    if probe.returncode or probe.stderr.strip():
+        raise RuntimeError(f"{file}: ffprobe exited with {probe.returncode}: {probe.stderr.strip()}")
+    result = json.loads(probe.stdout)
     codecs = [s["codec_name"] for s in result["streams"]]
     frames = [f for f in result["frames"] if "width" in f]
     if codecs != SAMPLES[file] or len(frames) < 20:
