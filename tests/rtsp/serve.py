@@ -46,14 +46,24 @@ def wait_ready(processes, names):
     raise RuntimeError(f"MediaMTX timed out waiting for {names}")
 
 
+def check_keyframes(frames):
+    # An RTSP join can leave the first decoded frame without a PTS.
+    # Probe three loops so two timed keyframes remain even after a late join.
+    if "pts_time" not in frames[0]:
+        frames = frames[1:]
+    keys = [float(f["pts_time"]) for f in frames if f["key_frame"]]
+    if len(keys) < 2 or any(abs(b - a - 10) > 0.1 for a, b in zip(keys, keys[1:])):
+        raise RuntimeError(f"unexpected keyframe times: {keys}")
+
+
 def check(file):
     """Decode beyond one loop and check the tracks seen by an RTSP client."""
-    seconds = 22 if file == "long-gop.mkv" else 9
+    seconds = 32 if file == "long-gop.mkv" else 9
     output = subprocess.check_output([
         BIN / "ffprobe", "-v", "error", "-rtsp_transport", "tcp",
         "-read_intervals", f"%+{seconds}", "-show_entries",
         "stream=codec_name:frame=width,height,key_frame,pts_time,nb_samples", "-of", "json", url(file),
-    ], timeout=40)
+    ], timeout=50)
     result = json.loads(output)
     codecs = [s["codec_name"] for s in result["streams"]]
     frames = [f for f in result["frames"] if "width" in f]
@@ -62,9 +72,7 @@ def check(file):
     if len(codecs) == 2 and not any(f.get("nb_samples", 0) for f in result["frames"]):
         raise RuntimeError(f"{file}: no audio decoded")
     if file == "long-gop.mkv":
-        keys = [float(f["pts_time"]) for f in frames if f["key_frame"]]
-        if len(keys) < 2 or any(abs(b - a - 10) > 0.1 for a, b in zip(keys, keys[1:])):
-            raise RuntimeError(f"unexpected keyframe times: {keys}")
+        check_keyframes(frames)
     if file == "resize.mpegts":
         sizes = [(f["width"], f["height"]) for f in frames]
         changes = sum(a != b for a, b in zip(sizes, sizes[1:]))
