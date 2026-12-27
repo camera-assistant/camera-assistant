@@ -96,6 +96,10 @@ async fn a_short_soak_passes_every_check_against_a_real_daemon() {
     let names: Vec<&str> = leaks.processes.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names.len(), 3, "{names:?}");
     assert_eq!(names[0], "supervisor");
+    for drift in &leaks.processes {
+        assert!(drift.fds_early.is_some_and(|n| n > 0), "{drift:?}");
+        assert!(drift.fds_late.is_some_and(|n| n > 0), "{drift:?}");
+    }
     assert!(report.streams.get("load-0").is_some(), "{}", report.streams);
     // Under load, quiet after each cycle, and the samples in between.
     assert!(report.samples.len() >= 3 * 2, "{}", report.samples.len());

@@ -4,8 +4,8 @@
 //!
 //! On Linux from `/proc` (proc(5)): `/proc/<pid>/stat` is readable for
 //! every process of the user, a sandboxed (non-dumpable) worker included;
-//! `/proc/<pid>/fd` only for a dumpable one, so a sandboxed daemon reports
-//! no descriptor counts. Elsewhere (macOS, development only) CPU time and
+//! the size of `/proc/<pid>/fd` gives its open descriptor count even when
+//! listing the directory is forbidden. Elsewhere (macOS, development only) CPU time and
 //! RSS come from `ps(1)`, the one portable way to another process's
 //! figures without `unsafe`; there are no descriptor counts.
 
@@ -97,9 +97,13 @@ mod platform {
         let cpu = std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
             .and_then(|stat| parse_proc_stat(&stat, rustix::param::clock_ticks_per_second()));
-        let fds = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        // proc_pid_fd(5): stat the directory without opening it. Older
+        // kernels return zero for its size. The daemon always has open
+        // sockets, so zero cannot be a usable sample.
+        let fds = std::fs::metadata(format!("/proc/{pid}/fd"))
             .ok()
-            .map(|entries| u64::try_from(entries.count()).unwrap_or(u64::MAX));
+            .map(|metadata| metadata.len())
+            .filter(|count| *count > 0);
         Figures {
             cpu,
             rss_bytes: None,
