@@ -321,6 +321,26 @@ fn landlock_step(err: landlock::RulesetError) -> SandboxError {
     }
 }
 
+/// A container may permit the ABI probe but deny `landlock_restrict_self(2)`.
+/// Only a denied installation leaves this layer unavailable. Other errors
+/// (including failure to set `no_new_privs`) still abort startup.
+fn installation_status(
+    result: Result<landlock::RestrictionStatus, landlock::RulesetError>,
+    layer: &str,
+    notes: &mut Vec<String>,
+) -> Result<LayerStatus, SandboxError> {
+    match result {
+        Ok(status) => Ok(layer_status(&status.ruleset, layer, notes)),
+        Err(landlock::RulesetError::RestrictSelf(
+            landlock::RestrictSelfError::RestrictSelfCall { source, .. },
+        )) if source.kind() == io::ErrorKind::PermissionDenied => {
+            notes.push(format!("{layer}: installation denied: {source}"));
+            Ok(LayerStatus::Unavailable)
+        }
+        Err(err) => Err(landlock_step(err)),
+    }
+}
+
 /// The status of an applied ruleset.
 fn layer_status(status: &RulesetStatus, layer: &str, notes: &mut Vec<String>) -> LayerStatus {
     match *status {
@@ -373,11 +393,7 @@ fn apply_landlock(
             Err(err) => notes.push(format!("landlock: {path} not granted: {err}")),
         }
     }
-    let fs = layer_status(
-        &fs_ruleset.restrict_self().map_err(landlock_step)?.ruleset,
-        "landlock.fs",
-        notes,
-    );
+    let fs = installation_status(fs_ruleset.restrict_self(), "landlock.fs", notes)?;
 
     let net = if abi >= 4 {
         let mut net_ruleset = Ruleset::default()
@@ -391,11 +407,7 @@ fn apply_landlock(
                 .add_rule(NetPort::new(port, access))
                 .map_err(landlock_step)?;
         }
-        layer_status(
-            &net_ruleset.restrict_self().map_err(landlock_step)?.ruleset,
-            "landlock.net",
-            notes,
-        )
+        installation_status(net_ruleset.restrict_self(), "landlock.net", notes)?
     } else {
         notes.push(format!(
             "landlock.net: TCP rules need ABI 4 (Linux 6.7); this kernel has ABI {abi}"
@@ -1071,6 +1083,61 @@ mod tests {
                 "landlock.net: not enforced by this kernel",
             ]
         );
+    }
+
+    /// Simulate a container that permits the probe but blocks installation.
+    fn deny_landlock_installation(errno: i32) {
+        let arch = seccompiler::TargetArch::try_from(std::env::consts::ARCH).unwrap();
+        let rules =
+            std::collections::BTreeMap::from([(libc::SYS_landlock_restrict_self, Vec::new())]);
+        let refuse: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
+            rules,
+            seccompiler::SeccompAction::Allow,
+            seccompiler::SeccompAction::Errno(u32::try_from(errno).unwrap()),
+            arch,
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        seccompiler::apply_filter(&refuse).unwrap();
+    }
+
+    #[test]
+    fn landlock7_denied_installation_reports_each_layer_and_continues() {
+        deny_landlock_installation(libc::EPERM);
+        let abi = probe_abi();
+        assert!(abi > 0);
+        let mut notes = Vec::new();
+        let report = apply_landlock(
+            &Profile::Decoder,
+            open_rules(&Profile::Decoder),
+            abi,
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(report.fs, LayerStatus::Unavailable);
+        assert_eq!(report.net, LayerStatus::Unavailable);
+        assert!(notes[0].starts_with("landlock.fs: installation denied"));
+        if abi >= 4 {
+            assert!(notes[1].starts_with("landlock.net: installation denied"));
+        }
+    }
+
+    #[test]
+    fn landlock7_other_installation_errors_are_fatal() {
+        deny_landlock_installation(libc::EINVAL);
+        assert!(matches!(
+            apply_landlock(
+                &Profile::Decoder,
+                open_rules(&Profile::Decoder),
+                probe_abi(),
+                &mut Vec::new()
+            ),
+            Err(SandboxError::Step {
+                step: "landlock",
+                ..
+            })
+        ));
     }
 
     #[test]
