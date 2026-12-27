@@ -133,7 +133,7 @@ pub(crate) const COMMAND_QUEUE: usize = 256;
 /// A worker that sent nothing for this long is killed: it sends its
 /// counters once a second from the moment it runs its source, so ten
 /// missed in a row is a worker that hangs, not one that is busy.
-pub(crate) const WORKER_SILENCE_LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const WORKER_SILENCE_LIMIT: Duration = crate::watchdog::SILENCE_LIMIT;
 
 /// What is left of a recording's `duration_ms` once its start waited `waited`
 /// for a worker: the API counts it from `recording/create` ("how long the

@@ -59,6 +59,7 @@ mod registry;
 mod resolve;
 mod session;
 mod signaling;
+pub mod watchdog;
 pub mod worker;
 mod worker_text;
 
