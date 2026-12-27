@@ -75,6 +75,7 @@ async fn a_worker_runs_the_fake_source_and_stops_within_the_budget() {
         panic!("ready expected");
     };
     assert_eq!(ready, pid);
+    common::assert_thp_disabled(pid);
     // The worker's `smaps_rollup` where there is a `/proc`.
     assert_eq!(memory.is_some(), cfg!(target_os = "linux"));
     worker.run_source(&spec("null")).await.expect("run source");
