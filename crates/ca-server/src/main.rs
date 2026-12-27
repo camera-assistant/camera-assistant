@@ -53,6 +53,15 @@ fn main() -> ExitCode {
     }
 }
 
+/// Opts this process out of transparent huge pages (`PR_SET_THP_DISABLE(2)`)
+/// before the worker's seccomp filter restricts prctl to thread names.
+/// A kernel or container that lacks the option can still run the server.
+fn disable_transparent_huge_pages(set_disabled: fn(bool) -> rustix::io::Result<()>) {
+    if let Err(error) = set_disabled(true) {
+        tracing::warn!(%error, "could not disable transparent huge pages");
+    }
+}
+
 /// Runs the chosen subcommand.
 fn dispatch(cli: &Cli, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
     match &cli.command {
@@ -165,6 +174,7 @@ fn worker(args: &WorkerArgs) -> anyhow::Result<()> {
     let _process =
         tracing::info_span!("process", kind = "worker", pid = std::process::id()).entered();
     logging::install_panic_hook();
+    disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "worker starting");
     let sandbox = SandboxConfig {
         mode: args.sandbox,
@@ -245,6 +255,7 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
     let _process =
         tracing::info_span!("process", kind = "supervisor", pid = std::process::id()).entered();
     logging::install_panic_hook();
+    disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "ca-server starting");
     config::log_effective(&provenance, &settings.log);
 
@@ -330,6 +341,29 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn pr_set_thp_disable_only_warns_on_failure() {
+        let success = logging::capture_logs(|| {
+            disable_transparent_huge_pages(|disabled| {
+                assert!(disabled);
+                Ok(())
+            });
+        });
+        assert!(success.is_empty(), "{success}");
+
+        let logs = logging::capture_logs(|| {
+            disable_transparent_huge_pages(|disabled| {
+                assert!(disabled);
+                Err(rustix::io::Errno::PERM)
+            });
+        });
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(
+            logs.contains("could not disable transparent huge pages"),
+            "{logs}"
+        );
+    }
 
     #[test]
     fn the_sandbox_report_maps_onto_the_api_shape() {

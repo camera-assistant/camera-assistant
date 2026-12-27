@@ -25,6 +25,28 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
+/// Check the child independently of its logs. Probe support by reapplying
+/// the test process's current setting, leaving its policy unchanged.
+pub(crate) fn assert_thp_disabled(pid: u32) {
+    let Ok(current) = rustix::thread::transparent_huge_pages_are_disabled() else {
+        return;
+    };
+    if rustix::thread::disable_transparent_huge_pages(current).is_err() {
+        return;
+    }
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    if let Some(value) = status
+        .lines()
+        .find_map(|line| line.strip_prefix("THP_enabled:"))
+    {
+        assert_eq!(
+            value.trim(),
+            "0",
+            "transparent huge pages enabled for {pid}"
+        );
+    }
+}
+
 /// How long the daemon may stay silent between two log lines while a test
 /// waits for one.
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(20);

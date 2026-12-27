@@ -35,7 +35,7 @@ http-body-util = { workspace = true } # `ca-server ctl recording create`: the em
 hyper = { workspace = true, features = ["client"] } # `ca-server ctl recording create`: the GET of the recording's body over the control socket (`client::conn::http1`), which tells a whole chunked body from a cut one
 hyper-util = { workspace = true } # `TokioIo` between the Unix stream of that request and hyper
 log = { workspace = true } # the logger that bridges the `log` records of the crates below
-rustix = { workspace = true, features = ["process"] } # the starting uid, the default of `allow_uid`
+rustix = { workspace = true, features = ["process", "thread"] } # per-process transparent huge pages and the starting uid, the default of `allow_uid`
 serde = { workspace = true }
 serde_json = { workspace = true } # `ca-server ctl` frames
 thiserror = { workspace = true }

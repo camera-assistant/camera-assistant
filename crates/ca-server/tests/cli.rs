@@ -74,7 +74,8 @@ fn serve_logs_its_config_reports_ready_and_stops_on_sigterm() {
     let starting = json(&daemon.wait_for("ca-server starting"));
     assert_eq!(starting["level"], "INFO");
     assert_eq!(starting["spans"][0]["kind"], "supervisor");
-    assert!(starting["spans"][0]["pid"].is_number());
+    let pid = starting["spans"][0]["pid"].as_u64().unwrap();
+    common::assert_thp_disabled(u32::try_from(pid).unwrap());
 
     let line = daemon.wait_for("\"setting\":\"sandbox\"");
     let setting = json(&line);
