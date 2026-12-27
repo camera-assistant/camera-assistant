@@ -1,6 +1,6 @@
 //! `ca-server`: a small, fast, memory-safe media daemon.
 //!
-//! One binary, three process kinds (`serve`, `worker`, `decode`) plus the
+//! One binary for main, supervisor, core services, workers and decoders, plus the
 //! `ctl` client and the `identity` and `pair` tools, dispatched from the
 //! command line. The binary is the only
 //! place that names concrete sources, outputs and transcoders: it registers
@@ -69,7 +69,47 @@ fn dispatch(cli: &Cli, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
             let serve_matches = matches
                 .subcommand_matches("serve")
                 .context("serve arguments")?;
-            serve(args, serve_matches)?;
+            if let Some(parent) = args.supervisor_parent {
+                follow_parent(parent)?;
+            }
+            if let Err(error) = serve(args, serve_matches) {
+                if args.supervisor_parent.is_some() {
+                    logging::ensure_fallback();
+                    tracing::error!(error = format!("{error:#}"), "supervisor startup failed");
+                    return Ok(ExitCode::from(ca_supervisor::tree::STARTUP_REFUSED));
+                }
+                return Err(error);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::CoreServices {
+            parent,
+            uid,
+            gid,
+            format,
+            level,
+        } => {
+            follow_parent(*parent)?;
+            let config = SandboxConfig {
+                uid: *uid,
+                gid: *gid,
+                ..SandboxConfig::default()
+            };
+            let ids = ca_sandbox::drop_privileges(&config)?;
+            follow_parent(*parent)?;
+            logging::init(*format, level, Arc::new(SystemClock))?;
+            let _span =
+                tracing::info_span!("process", kind = "core", pid = std::process::id()).entered();
+            logging::install_panic_hook();
+            disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
+            tracing::info!(
+                uid = ids.0,
+                gid = ids.1,
+                target_uid = config.uid,
+                target_gid = config.gid,
+                "core credentials applied"
+            );
+            ca_supervisor::tree::run_core()?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Worker(args) => {
@@ -243,16 +283,83 @@ fn recording_settings(args: &WorkerArgs) -> ca_worker::RecordingSettings {
     }
 }
 
+/// Linux clears the parent-death signal on credential changes. Re-arm it
+/// and check for reparenting before entering either runtime.
+fn follow_parent(parent: i32) -> anyhow::Result<()> {
+    anyhow::ensure!(parent > 0, "invalid parent PID");
+    let pid = rustix::process::Pid::from_raw(parent).context("invalid parent PID")?;
+    ca_supervisor::watchdog::end_with_parent(pid)?;
+    Ok(())
+}
+
+/// Preserve the original configuration across restarts without exposing it
+/// in argv or allowing either child to modify the next child's input.
+fn snapshot(text: &str) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{MemfdFlags, memfd_create};
+    let flags = MemfdFlags::CLOEXEC.union(MemfdFlags::ALLOW_SEALING);
+    seal_snapshot(text, memfd_create("ca-config", flags))
+}
+
+/// Never pass an incomplete or writable snapshot to a child. Propagate
+/// allocation, write and sealing failures to the initial caller.
+fn seal_snapshot(
+    text: &str,
+    descriptor: rustix::io::Result<std::os::fd::OwnedFd>,
+) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{SealFlags, fcntl_add_seals};
+    use std::io::Write as _;
+    let mut file = std::fs::File::from(descriptor?);
+    file.write_all(text.as_bytes())?;
+    fcntl_add_seals(
+        &file,
+        SealFlags::WRITE
+            .union(SealFlags::GROW)
+            .union(SealFlags::SHRINK)
+            .union(SealFlags::SEAL),
+    )?;
+    Ok(file)
+}
+
+/// Only main keeps the launching credentials for future privileged binds.
+/// It never opens a listener or starts a runtime.
+fn start_tree(settings: &config::Settings, text: Option<&str>) -> anyhow::Result<()> {
+    let parent = std::process::id().to_string();
+    let supervisor = [
+        "serve".into(),
+        "--supervisor-parent".into(),
+        parent.clone().into(),
+    ]
+    .into_iter()
+    .chain(std::env::args_os().skip(2))
+    .collect::<Vec<_>>();
+    let core = [
+        "core-services".into(),
+        parent.into(),
+        settings.sandbox.uid.to_string().into(),
+        settings.sandbox.gid.to_string().into(),
+        settings.log.format.name().into(),
+        settings.log.level.clone().into(),
+    ];
+    ca_supervisor::tree::run(&supervisor, &core, text.map(snapshot).transpose()?.as_ref())?;
+    Ok(())
+}
+
 /// The supervisor process, in the documented startup order: configuration,
 /// logging, panic hook, the control socket, sandbox, runtime.
 fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
-    let (settings, provenance) = config::load(args, matches).context("configuration")?;
+    let (settings, provenance, text) = config::load(args, matches).context("configuration")?;
     logging::init(
         settings.log.format,
         &settings.log.level,
         Arc::new(SystemClock),
     )
     .context("logging")?;
+    let Some(parent) = args.supervisor_parent else {
+        logging::install_panic_hook();
+        disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
+        return start_tree(&settings, text.as_deref());
+    };
+    drop(text);
     let _process =
         tracing::info_span!("process", kind = "supervisor", pid = std::process::id()).entered();
     logging::install_panic_hook();
@@ -282,6 +389,7 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
     };
     let report = ca_sandbox::apply(&profile, &settings.sandbox).context("sandbox")?;
     drop(profile);
+    follow_parent(parent)?;
 
     let limits = &settings.supervisor.limits;
     let environment = Environment {
@@ -309,8 +417,8 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
             sandbox: sandbox_info(&report),
         },
     };
-    let reason =
-        ca_supervisor::run(&settings.supervisor, listeners, environment).context("supervisor")?;
+    let reason = ca_supervisor::run_supervised(&settings.supervisor, listeners, environment)
+        .context("supervisor")?;
     tracing::info!(reason = reason.name(), "ca-server exited");
     Ok(())
 }
@@ -348,6 +456,37 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn a_missing_or_unsealable_snapshot_stops_startup() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        let error = seal_snapshot("settings", Err(rustix::io::Errno::MFILE)).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(rustix::io::Errno::MFILE.raw_os_error())
+        );
+        let sealed = memfd_create("test", MemfdFlags::CLOEXEC);
+        assert_eq!(
+            seal_snapshot("settings", sealed).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let read_only = std::fs::File::open("/dev/null").unwrap();
+        assert!(seal_snapshot("settings", Ok(read_only.into())).is_err());
+    }
+
+    #[test]
+    fn a_supervisor_cannot_modify_the_next_launch_configuration() {
+        use std::io::{Read as _, Seek as _, Write as _};
+        let mut file = snapshot("socket = 'original'").unwrap();
+        assert!(file.set_len(0).is_err());
+        assert!(file.write_all(b"extra").is_err());
+        file.rewind().unwrap();
+        assert!(file.write_all(b"replace").is_err());
+        file.rewind().unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "socket = 'original'");
+    }
 
     #[test]
     fn pr_set_thp_disable_only_warns_on_failure() {

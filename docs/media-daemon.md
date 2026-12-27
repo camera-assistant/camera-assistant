@@ -40,9 +40,10 @@ is designed with.
   is glass-to-glass p50 under 300 ms on LAN.
 - **Isolated.** One sandboxed worker process per camera connection. A
   crash costs that camera's viewers, never the other cameras.
-- **Least privilege by default.** Started as root, it binds its sockets
-  and drops to an unprivileged uid; its container image starts as one and
-  needs no capability. The supervisor and workers apply every available sandbox
+- **Least privilege by default.** The container image starts unprivileged
+  and needs no capability. On a root launch only main keeps root so a new
+  supervisor can bind the same sockets. Both children drop privileges before
+  their runtimes start. The supervisor and workers apply every available sandbox
   layer and report missing protections at startup. C code that decodes camera bytes is to
   run in a throwaway decoder process with no network and no files; none
   exists yet, as nothing decodes camera bytes in C: the one C library,
@@ -382,9 +383,11 @@ with the same settings (`read_only`, `cap_drop: [ALL]`,
 ports, the environment, `pids_limit`, `mem_limit`); Docker's tmpfs takes
 `uid=65532,gid=65532` in place of `U`.
 
-Started as root instead (`--user 0`), the daemon binds and drops to
-`CA_USER` and `CA_GROUP`, which the image sets to 65532 too. It then
-needs CAP_SETUID and CAP_SETGID, and its socket and data directories may
+Started as root instead (`--user 0`), main keeps its launching credentials.
+The supervisor binds its sockets before dropping to `CA_USER` and `CA_GROUP`.
+Core services drop to the same ids. The image sets both to 65532. This mode
+needs CAP_SETUID and CAP_SETGID for the drop and CAP_KILL for main to signal
+its children after the drop, and its socket and data directories may
 belong to root or to 65532: reaching 65532's as root takes
 CAP_DAC_OVERRIDE, and making the enrolled clients' directory for 65532
 takes CAP_CHOWN. The start as 65532 needs none of them.

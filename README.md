@@ -31,7 +31,9 @@ The plan and the open tasks are in the [backlog](https://github.com/camera-assis
 
 The server's media layer is built on the code of [rocko](https://github.com/edenhaus/rocko). [docs/media-daemon.md](docs/media-daemon.md) describes the media daemon that its crates make up and how to try it.
 
-For the authenticated control listener, pass `--control-listen IP:PORT` and `--data-dir PATH` to `ca-server serve`, or set `CA_CONTROL_LISTEN` and `CA_DATA_DIR`. The data directory holds the listener’s identity. See the [media daemon guide](docs/media-daemon.md) for client pins and socket setup. Both SIGTERM and SIGINT request a graceful shutdown.
+For the authenticated control listener, pass `--control-listen IP:PORT` and `--data-dir PATH` to `ca-server serve`, or set `CA_CONTROL_LISTEN` and `CA_DATA_DIR`. The data directory holds the listener’s identity. See the [media daemon guide](docs/media-daemon.md) for client pins and socket setup. Send SIGTERM or SIGINT to the main process for a graceful shutdown.
+
+`serve` runs a synchronous main process with no listeners. It starts the sandboxed media supervisor and a separate core services runtime. Each sends a heartbeat every second. After ten seconds of silence, main kills the silent child and restarts it with backoff. A restart uses the settings read at launch. Stop and start the server to change them. Main stops core services first, then the supervisor and its workers. On root launches only main retains root for privileged restarts.
 
 ## Build
 

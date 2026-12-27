@@ -63,6 +63,13 @@ pub(crate) fn ca_server() -> Command {
     command.env_clear();
     if let Some(profile) = profile_file() {
         command.env("LLVM_PROFILE_FILE", profile);
+        // Each process writes its own counters. Sharing the file would let
+        // main overwrite the supervisor and core profiles when it exits.
+        for name in ["CA_TEST_SUPERVISOR_PROFILE", "CA_TEST_CORE_PROFILE"] {
+            if let Some(child) = profile_file() {
+                command.env(name, child);
+            }
+        }
     }
     command
 }
@@ -211,6 +218,20 @@ impl Daemon {
             lines,
             seen: Vec::new(),
         }
+    }
+
+    /// Main's PID, separate from the control socket owner.
+    pub(crate) fn pid(&self) -> rustix::process::Pid {
+        rustix::process::Pid::from_child(&self.child)
+    }
+
+    /// Startup events from the two runtimes can arrive in either order.
+    pub(crate) fn first(&mut self, needle: &str) -> String {
+        self.seen
+            .iter()
+            .find(|line| line.contains(needle))
+            .cloned()
+            .unwrap_or_else(|| self.wait_for(needle))
     }
 
     /// Reads lines until one contains `needle`, or fails once the daemon

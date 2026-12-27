@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -451,16 +451,25 @@ struct LogFile {
 }
 
 impl FileConfig {
-    /// Reads and parses `path`.
-    fn read(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-            path: path.to_path_buf(),
+    /// Main reads the file once. Every supervisor reads its sealed copy.
+    fn read(args: &ServeArgs) -> Result<(Self, Option<String>), ConfigError> {
+        let Some(path) = &args.config else {
+            return Ok((Self::default(), None));
+        };
+        let text = if args.supervisor_parent.is_some() {
+            std::io::read_to_string(std::io::stdin().lock())
+        } else {
+            std::fs::read_to_string(path)
+        }
+        .map_err(|source| ConfigError::Read {
+            path: path.clone(),
             source,
         })?;
-        toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
+        let parsed = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: path.clone(),
             source,
-        })
+        })?;
+        Ok((parsed, Some(text)))
     }
 }
 
@@ -946,11 +955,8 @@ impl fmt::Display for DisplayPath {
 pub(crate) fn load(
     args: &ServeArgs,
     matches: &ArgMatches,
-) -> Result<(Settings, Vec<Provenance>), ConfigError> {
-    let file = match &args.config {
-        Some(path) => FileConfig::read(path)?,
-        None => FileConfig::default(),
-    };
+) -> Result<(Settings, Vec<Provenance>, Option<String>), ConfigError> {
+    let (file, snapshot) = FileConfig::read(args)?;
     let mut r = Resolver {
         matches,
         provenance: Vec::new(),
@@ -1048,7 +1054,7 @@ pub(crate) fn load(
             shutdown_budget: SHUTDOWN_BUDGET,
         },
     };
-    Ok((settings, r.provenance))
+    Ok((settings, r.provenance, snapshot))
 }
 
 /// Who owns what the daemon writes at runtime: the ids it drops to
@@ -1123,6 +1129,7 @@ mod tests {
         let matches = Cli::command().try_get_matches_from(command_line).unwrap();
         let serve = matches.subcommand_matches("serve").unwrap();
         load(&ServeArgs::from_arg_matches(serve).unwrap(), serve)
+            .map(|(settings, provenance, _)| (settings, provenance))
     }
 
     fn source_of(provenance: &[Provenance], name: &str) -> (String, Source) {
