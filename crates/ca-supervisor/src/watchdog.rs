@@ -79,7 +79,7 @@ impl ChildHandle {
     }
 
     /// Check exit first so a closed pipe never hides the actual exit status.
-    fn check(&mut self, now: Instant) -> io::Result<Option<Reason>> {
+    fn check(&mut self, now: Instant, role: &'static str) -> io::Result<Option<Reason>> {
         if let Some(status) = self.child.try_wait()? {
             return Ok(Some(if self.timed_out {
                 Reason::Silent
@@ -101,6 +101,12 @@ impl ChildHandle {
         if now.saturating_duration_since(self.last) >= SILENCE_LIMIT {
             self.child.kill()?;
             self.timed_out = true;
+            tracing::warn!(
+                %role,
+                pid = self.child.id(),
+                silence = ?now.saturating_duration_since(self.last),
+                "heartbeat timeout, sent SIGKILL"
+            );
         }
         Ok(None)
     }
@@ -161,7 +167,7 @@ impl Watchdog {
     ) -> io::Result<Option<Change>> {
         let now = clock.now();
         if let Some(running) = &mut self.running {
-            let Some(reason) = running.check(now)? else {
+            let Some(reason) = running.check(now, self.role)? else {
                 return Ok(None);
             };
             if now.saturating_duration_since(running.started) >= DEFAULT_STABLE_AFTER {
@@ -278,6 +284,8 @@ mod tests {
 
     #[test]
     fn a_heartbeat_extends_the_deadline_but_eof_does_not() {
+        let captured = crate::test_support::Captured::default();
+        let _logs = captured.install();
         let clock = FakeClock::from_system();
         let mut watch = Watchdog::new("test");
         let mut writer = None;
@@ -296,10 +304,16 @@ mod tests {
         clock.advance(Duration::from_secs(9));
         assert_eq!(watch.poll(&clock, &mut sleeper).unwrap(), None);
         assert!(!watch.running.as_ref().unwrap().timed_out);
+        assert_eq!(captured.lines("heartbeat timeout"), [""; 0]);
         clock.advance(Duration::from_secs(1));
         assert_eq!(watch.poll(&clock, &mut sleeper).unwrap(), None);
         let running = watch.running.as_mut().unwrap();
         assert!(running.timed_out);
+        // The child might never become waitable. Report the action now.
+        let warnings = captured.lines("heartbeat timeout");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(&format!("pid={}", running.child.id())));
+        assert!(warnings[0].contains("role=test"));
         assert_eq!(running.child.wait().unwrap().signal(), Some(9));
         assert_eq!(
             watch.poll(&clock, &mut sleeper).unwrap(),
