@@ -31,7 +31,7 @@ cargo build --release --locked --bin ca-server
 ```
 
 - Clippy skips the fuzz crate, which is not under the workspace lints.
-- The tests run with nextest (`scripts/nextest.sh`) on the static musl target, which zig compiles and links (`.cargo/config.toml`). The media daemon ships as a static musl binary, and some sandbox tests run only there. `mise run test` runs the same tests on the host's glibc target.
+- The tests run with nextest (`scripts/nextest.sh`) on the static musl target, which zig compiles and links (`.cargo/config.toml`). The media daemon ships as a static musl binary, and some sandbox tests run only there. `mise run test` runs on the host's glibc target except for server integration tests, which need a static musl worker under Landlock.
 - CI builds the binaries for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, each on a native runner.
 
 The other checks are prek hooks in `.pre-commit-config.yaml`. They run on `git commit` (only when matching files changed), and `mise run check` runs all of them on all files: rustdoc, cargo-hack, cargo-shear, cargo-deny, the fuzz crate's `cargo check`, the crate layering, the licence lists, the API schema, codespell, actionlint, zizmor and file hygiene. Add a new check there.
@@ -42,7 +42,7 @@ These hooks and the other gates of the media crates are not in CI yet: 100 % lin
 |---|---|
 | `mise run check` | every hook on all files |
 | `prek run <hook-id>` | one hook, such as `prek run cargo-clippy` |
-| `mise run test` | the tests and the doctests on the host's glibc target |
+| `mise run test` | host tests and doctests, with static musl for server integration tests |
 | `mise run coverage` | the 100 % line-coverage gate on the musl target |
 | `mise run mutants [base]` | `cargo mutants` on the lines changed against a base ref (default `origin/main`) |
 | `mise run fuzz <target> [secs]` | one fuzz target on the date-pinned nightly (needs `cargo install cargo-fuzz --locked`) |

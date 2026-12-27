@@ -61,8 +61,6 @@ async fn a_short_soak_passes_every_check_against_a_real_daemon() {
             "off",
             "--socket",
             socket.to_str().unwrap(),
-            "--sandbox",
-            "off",
             "--log-format",
             "json",
         ],

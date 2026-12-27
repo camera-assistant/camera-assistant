@@ -16,6 +16,9 @@ exclude_globs = [
 # Equivalent mutants: mutations that cannot change behavior, each with its reason.
 # Keep this list short and delete entries with the code they refer to.
 exclude_re = [
+    # The LLVM profile path exists only under cfg(coverage). Neither replacement is
+    # compiled in a mutation build. The line coverage gate checks the actual output.
+    "ca-server/src/config.rs:.*replace profile_file -> Option<PathBuf> with",
     # Test infrastructure, as in exclude_globs: the codecs' test data where it is a module of the
     # file it serves (h264/sps.rs's `test_data`, behind ca-codec's `test-util` feature).
     "ca-codec/src/.*: .* in test_data::",

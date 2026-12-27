@@ -85,8 +85,6 @@ pub struct WorkerConfig {
     pub log_format: String,
     /// `--log-level` for the worker.
     pub log_level: String,
-    /// `--sandbox` for the worker: `on`, `require` or `off`.
-    pub sandbox: String,
     /// `--worker-threads`.
     pub worker_threads: usize,
     /// `--worker-address-space`.
@@ -271,8 +269,6 @@ impl WorkerManager {
             .arg(&self.config.log_format)
             .arg("--log-level")
             .arg(&self.config.log_level)
-            .arg("--sandbox")
-            .arg(&self.config.sandbox)
             .arg("--worker-threads")
             .arg(self.config.worker_threads.to_string())
             .arg("--worker-address-space")
@@ -2027,7 +2023,6 @@ mod tests {
                 binary: PathBuf::from("/nonexistent/ca-server"),
                 log_format: "json".into(),
                 log_level: "info".into(),
-                sandbox: "off".into(),
                 worker_threads: 1,
                 worker_address_space: 1 << 30,
                 max_sessions: 256,

@@ -205,8 +205,6 @@ fn prometheus_scrapes_the_metrics_over_mutual_tls_with_an_openssl_p256_client_rf
             "off",
             "--socket",
             dir.join("ca-server.sock").to_str().unwrap(),
-            "--sandbox",
-            "off",
             "--control-listen",
             "127.0.0.1:0",
             "--data-dir",

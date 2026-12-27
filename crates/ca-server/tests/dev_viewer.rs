@@ -78,8 +78,6 @@ async fn the_dev_viewer_page_plays_a_camera_through_a_running_daemon() {
             "off",
             "--socket",
             socket.to_str().unwrap(),
-            "--sandbox",
-            "off",
             "--log-format",
             "json",
         ],

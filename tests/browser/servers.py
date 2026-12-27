@@ -190,8 +190,6 @@ def ca_server(settings: Settings, out: Path, audio: str = "pcmu") -> Iterator[Ru
                 "serve",
                 "--socket",
                 socket,
-                "--sandbox",
-                "off",
                 "--webrtc-udp-listen",
                 "127.0.0.1:0",
                 "--webrtc-tcp-listen",

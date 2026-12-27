@@ -2512,7 +2512,8 @@ pub(crate) mod tests {
         assert_eq!(info["codecs"]["video"], json!(["h264", "h265"]));
         assert_eq!(info["limits"]["max_streams"], 2);
         assert_eq!(info["limits"]["session_grace_ms"], 10_000);
-        assert_eq!(info["sandbox"]["mode"], "off");
+        assert!(info["sandbox"].get("mode").is_none());
+        assert_eq!(info["sandbox"]["seccomp"], "unavailable");
         let metrics = result(call(&s, r#"{"id":2,"type":"metrics/get"}"#).await);
         assert_eq!(metrics["worker_restarts"], 0);
         assert_eq!(metrics["supervisor"]["pid"], std::process::id());

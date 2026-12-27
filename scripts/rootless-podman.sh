@@ -6,7 +6,7 @@
 #
 # 1. starts it as it is, as 65532: read-only, without a capability, no_new_privs, the ports
 #    published, a tmpfs of its own on /run/camera-assistant, a volume on /data, the control TLS
-#    listener on and the sandbox required. It must go ready; `ca-server ctl info` through
+#    listener on. It must go ready; `ca-server ctl info` through
 #    `podman exec` must report every sandbox layer enforced as 65532; every daemon process must
 #    run as 65532 with no capability and a seccomp filter; a worker must start and reach its
 #    source's error; `ca-server identity` must read the identity the start made in the volume.
@@ -70,7 +70,7 @@ start() {
   # shellcheck disable=SC2086 # $limits is a list of options
   podman run --detach --name "$NAME" --read-only --security-opt=no-new-privileges \
     --publish 30415:30415/udp --publish 30415:30415/tcp --publish 18557:18557/tcp \
-    --env CA_SANDBOX=require --env CA_WEBRTC_ADVERTISE=192.0.2.10 \
+    --env CA_WEBRTC_ADVERTISE=192.0.2.10 \
     $limits "$@" "$IMAGE" >/dev/null
   i=0
   until podman logs "$NAME" 2>&1 | grep -q '"event":"ready"'; do
@@ -96,12 +96,12 @@ stop() {
   podman container rm "$NAME" >/dev/null
 }
 
-# `sandboxed <mode>`: `info.sandbox` reports every layer enforced, as $ID.
+# `sandboxed`: `info.sandbox` reports every layer enforced, as $ID.
 sandboxed() {
   sandbox="$(ctl info | jq -c .sandbox)"
   echo "sandbox: $sandbox"
   printf '%s' "$sandbox" | jq -e --argjson id "$ID" '
-    .mode == "require" and .uid == $id and .gid == $id and .no_new_privs == true
+    .uid == $id and .gid == $id and .no_new_privs == true
     and .seccomp == "enforced" and .landlock.fs == "enforced" and .landlock.net == "enforced"
     and ((.notes // []) | length == 0)' >/dev/null || fail "a sandbox layer is missing: $sandbox"
 }

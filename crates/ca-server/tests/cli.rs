@@ -28,7 +28,7 @@ fn help_and_version_print_and_exit_zero() {
         .expect("runs");
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("CA_SOCKET"), "{help}");
-    assert!(help.contains("--sandbox"), "{help}");
+    assert!(!help.contains("--sandbox"), "{help}");
     let output = ca_server().arg("--version").output().expect("runs");
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("ca-server "));
 }
@@ -64,8 +64,6 @@ fn serve_logs_its_config_reports_ready_and_stops_on_sigterm() {
             "127.0.0.1:0",
             "--socket",
             socket.to_str().expect("utf-8 path"),
-            "--sandbox",
-            "off",
             "--log-format",
             "json",
         ],
@@ -77,10 +75,6 @@ fn serve_logs_its_config_reports_ready_and_stops_on_sigterm() {
     let pid = starting["spans"][0]["pid"].as_u64().unwrap();
     common::assert_thp_disabled(u32::try_from(pid).unwrap());
 
-    let line = daemon.wait_for("\"setting\":\"sandbox\"");
-    let setting = json(&line);
-    assert_eq!(setting["value"], "off");
-    assert_eq!(setting["source"], "flag");
     let line = daemon.wait_for("\"setting\":\"limits.max_streams\"");
     assert_eq!(json(&line)["source"], "default");
 
@@ -113,7 +107,7 @@ fn environment_overrides_the_file_and_flags_override_the_environment() {
         format!(
             // Ephemeral listeners, so a daemon on the default port does not
             // fail the test.
-            "socket = \"{}\"\nsandbox = \"off\"\n[webrtc]\nudp_listen = \"127.0.0.1:0\"\ntcp_listen = \"127.0.0.1:0\"\n[stream]\nlinger_ms = 1234\n[limits]\nmax_streams = 3\nsession_grace_ms = 4321\n[log]\nformat = \"json\"\n",
+            "socket = \"{}\"\n[webrtc]\nudp_listen = \"127.0.0.1:0\"\ntcp_listen = \"127.0.0.1:0\"\n[stream]\nlinger_ms = 1234\n[limits]\nmax_streams = 3\nsession_grace_ms = 4321\n[log]\nformat = \"json\"\n",
             dir.join("ca-server.sock").display()
         ),
     )
@@ -181,8 +175,6 @@ fn text_logs_and_rust_log_override_the_level() {
             "127.0.0.1:0",
             "--socket",
             socket.to_str().expect("utf-8"),
-            "--sandbox",
-            "off",
             "--log-format",
             "text",
             "--log-level",
@@ -198,81 +190,9 @@ fn text_logs_and_rust_log_override_the_level() {
     assert_eq!(code, Some(0));
 }
 
-#[cfg(not(target_os = "linux"))]
-#[test]
-fn sandbox_require_refuses_to_start_off_linux() {
-    let dir = socket_dir("require");
-    let output = ca_server()
-        .args([
-            "serve",
-            "--webrtc-udp-listen",
-            "127.0.0.1:0",
-            "--webrtc-tcp-listen",
-            "127.0.0.1:0",
-            "--socket",
-            dir.join("ca-server.sock").to_str().expect("utf-8"),
-            "--sandbox",
-            "require",
-        ])
-        .output()
-        .expect("runs");
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("require"), "{stderr}");
-}
-
-/// `require` is the default: started with no sandbox setting, the daemon
-/// either enforces every layer or refuses to start, naming the layer it
-/// lacks and how to choose `on`. Which one depends on the host's kernel
-/// (and outside Linux it always refuses), so the test takes the branch the
-/// daemon took and checks it.
-#[test]
-fn sandbox_defaults_to_require_every_layer_or_no_start() {
-    let dir = socket_dir("default-sandbox");
-    let socket = dir.join("ca-server.sock");
-    let mut daemon = Daemon::start(
-        &[
-            "--webrtc-udp-listen",
-            "127.0.0.1:0",
-            "--webrtc-tcp-listen",
-            "127.0.0.1:0",
-            "--socket",
-            socket.to_str().expect("utf-8"),
-            "--log-format",
-            "json",
-        ],
-        &[],
-    );
-    let setting = json(&daemon.wait_for("\"setting\":\"sandbox\""));
-    assert_eq!(setting["value"], "require");
-    assert_eq!(setting["source"], "default");
-    let outcome = json(&daemon.wait_for_any(&["sandbox applied", "ca-server failed"]));
-    if outcome["message"] == "sandbox applied" {
-        for layer in ["seccomp", "landlock_fs", "landlock_net"] {
-            assert_eq!(outcome[layer], "enforced", "{layer}: {outcome}");
-        }
-        daemon.wait_for("\"event\":\"ready\"");
-        let (code, _) = daemon.terminate();
-        assert_eq!(code, Some(0));
-    } else {
-        let error = outcome["error"].as_str().unwrap_or_default();
-        assert!(error.starts_with("sandbox: sandbox layer "), "{outcome}");
-        assert!(
-            error.contains("is unavailable and the sandbox mode is `require`, the default"),
-            "{outcome}"
-        );
-        assert!(
-            error.contains("`--sandbox on`, `CA_SANDBOX=on`"),
-            "{outcome}"
-        );
-        let (code, _) = daemon.exit();
-        assert_eq!(code, Some(1));
-    }
-}
-
 #[cfg(target_os = "linux")]
 #[test]
-fn sandbox_on_lets_the_supervisor_run_under_its_profile() {
+fn the_supervisor_automatically_applies_its_profile() {
     let dir = socket_dir("sandboxed");
     let socket = dir.join("ca-server.sock");
     let mut daemon = Daemon::start(
@@ -283,10 +203,8 @@ fn sandbox_on_lets_the_supervisor_run_under_its_profile() {
             "127.0.0.1:0",
             "--socket",
             socket.to_str().expect("utf-8"),
-            "--sandbox",
-            "on",
         ],
-        &[],
+        &[("CA_SANDBOX", "off")],
     );
     let applied = json(&daemon.wait_for("sandbox applied"));
     assert!(applied["no_new_privs"].as_bool().unwrap_or(false));
@@ -327,8 +245,6 @@ fn the_control_tls_listener_starts_with_its_identity_and_identity_prints_its_pin
             "off",
             "--socket",
             socket.to_str().expect("utf-8 path"),
-            "--sandbox",
-            "off",
             "--control-listen",
             "127.0.0.1:0",
         ],
@@ -352,8 +268,6 @@ fn the_control_tls_listener_starts_with_its_identity_and_identity_prints_its_pin
             "off",
             "--socket",
             socket.to_str().expect("utf-8 path"),
-            "--sandbox",
-            "off",
             "--data-dir",
             data,
         ],
@@ -494,8 +408,6 @@ fn without_a_client_the_daemon_logs_a_first_code_and_pair_prints_a_new_one() {
             "off",
             "--socket",
             socket,
-            "--sandbox",
-            "off",
             "--control-listen",
             "127.0.0.1:0",
             "--data-dir",
@@ -539,8 +451,6 @@ fn pair_without_a_control_tls_listener_fails() {
             "off",
             "--socket",
             socket,
-            "--sandbox",
-            "off",
         ],
         &[],
     );
@@ -598,8 +508,6 @@ fn ctl_clients_lists_the_pins_adds_a_metrics_pin_and_removes_an_enrolled_one_for
             "off",
             "--socket",
             socket,
-            "--sandbox",
-            "off",
             "--control-listen",
             "127.0.0.1:0",
             "--data-dir",
@@ -684,8 +592,6 @@ fn a_pin_in_both_client_lists_stops_the_start() {
             "off",
             "--socket",
             socket.to_str().expect("utf-8 path"),
-            "--sandbox",
-            "off",
             "--control-listen",
             "127.0.0.1:0",
             "--data-dir",

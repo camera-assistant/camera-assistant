@@ -57,14 +57,13 @@ use seccompiler::{
 };
 
 use crate::report::LayerStatus;
-use crate::{Mode, Profile, SandboxError, WORKER_CONTROL_FD, WORKER_SHARED_UDP_FD};
+use crate::{Profile, SandboxError, WORKER_CONTROL_FD, WORKER_SHARED_UDP_FD};
 
 /// Builds and installs the profile's filters for the architecture named
 /// `arch` (`std::env::consts::ARCH`); seccompiler 0.5.0 has backends for
 /// `x86_64`, `aarch64` and `riscv64` only.
 pub(crate) fn apply(
     profile: &Profile,
-    mode: Mode,
     arch: &str,
     notes: &mut Vec<String>,
 ) -> Result<LayerStatus, SandboxError> {
@@ -72,12 +71,6 @@ pub(crate) fn apply(
         Ok(arch) => arch,
         Err(err) => {
             let reason = format!("seccomp: no allowlist for this architecture: {err}");
-            if mode == Mode::Require {
-                return Err(SandboxError::Required {
-                    layer: "seccomp",
-                    reason,
-                });
-            }
             notes.push(reason);
             return Ok(LayerStatus::Unavailable);
         }
@@ -91,12 +84,6 @@ pub(crate) fn apply(
         Ok(()) => Ok(LayerStatus::Enforced),
         Err(err) => {
             let reason = format!("seccomp: the kernel or container refused the filter: {err}");
-            if mode == Mode::Require {
-                return Err(SandboxError::Required {
-                    layer: "seccomp",
-                    reason,
-                });
-            }
             notes.push(reason);
             Ok(LayerStatus::Unavailable)
         }
@@ -1115,21 +1102,15 @@ mod tests {
     }
 
     #[test]
-    fn seccomp2_an_architecture_without_an_allowlist_is_reported_or_refused() {
+    fn seccomp2_an_architecture_without_an_allowlist_is_reported() {
         let mut notes = Vec::new();
-        let status = apply(&Profile::Decoder, Mode::On, "s390x", &mut notes).unwrap();
+        let status = apply(&Profile::Decoder, "s390x", &mut notes).unwrap();
         assert_eq!(status, LayerStatus::Unavailable);
         assert_eq!(notes.len(), 1);
         assert!(
             notes[0].starts_with("seccomp: no allowlist for this architecture: "),
             "{notes:?}"
         );
-        let err = apply(&Profile::Decoder, Mode::Require, "s390x", &mut notes).unwrap_err();
-        assert!(
-            matches!(&err, SandboxError::Required { layer: "seccomp", reason } if *reason == notes[0]),
-            "{err}"
-        );
-        assert_eq!(notes.len(), 1, "require reports through the error");
     }
 
     /// As a container's own seccomp profile can, a filter on this test's
@@ -1137,7 +1118,7 @@ mod tests {
     /// profile's filters is installed. Filters apply to the calling thread
     /// only (seccomp(2), without `SECCOMP_FILTER_FLAG_TSYNC`).
     #[test]
-    fn seccomp2_a_filter_the_kernel_refuses_is_reported_or_refused() {
+    fn seccomp2_a_filter_the_kernel_refuses_is_reported() {
         let arch = TargetArch::try_from(std::env::consts::ARCH).unwrap();
         let mut rules = BTreeMap::new();
         rules.insert(libc::SYS_seccomp, Vec::new());
@@ -1154,17 +1135,12 @@ mod tests {
             connect_ports: vec![554],
         };
         let mut notes = Vec::new();
-        let status = apply(&worker, Mode::On, std::env::consts::ARCH, &mut notes).unwrap();
+        let status = apply(&worker, std::env::consts::ARCH, &mut notes).unwrap();
         assert_eq!(status, LayerStatus::Unavailable);
         assert_eq!(notes.len(), 1);
         assert!(
             notes[0].starts_with("seccomp: the kernel or container refused the filter: "),
             "{notes:?}"
-        );
-        let err = apply(&worker, Mode::Require, std::env::consts::ARCH, &mut notes).unwrap_err();
-        assert!(
-            matches!(&err, SandboxError::Required { layer: "seccomp", reason } if *reason == notes[0]),
-            "{err}"
         );
     }
 
@@ -1178,12 +1154,7 @@ mod tests {
             state_dir: None,
         };
         let mut notes = Vec::new();
-        let status = apply(
-            &supervisor,
-            Mode::Require,
-            std::env::consts::ARCH,
-            &mut notes,
-        );
+        let status = apply(&supervisor, std::env::consts::ARCH, &mut notes);
         assert_eq!(status.unwrap(), LayerStatus::Enforced);
         assert!(notes.is_empty(), "{notes:?}");
     }

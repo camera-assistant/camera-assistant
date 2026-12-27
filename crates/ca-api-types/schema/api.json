@@ -2048,12 +2048,12 @@
           "type": "integer"
         },
         "fs": {
-          "description": "Filesystem rules: `enforced`, `unavailable` or `off`.",
-          "type": "string"
+          "$ref": "#/$defs/LayerStatus",
+          "description": "Filesystem rules."
         },
         "net": {
-          "description": "TCP rules: `enforced`, `unavailable` or `off`.",
-          "type": "string"
+          "$ref": "#/$defs/LayerStatus",
+          "description": "TCP rules."
         }
       },
       "required": [
@@ -2090,6 +2090,21 @@
         "at"
       ],
       "type": "object"
+    },
+    "LayerStatus": {
+      "description": "Whether this kernel and container enforce a sandbox layer.",
+      "oneOf": [
+        {
+          "const": "enforced",
+          "description": "The protection is active.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The host lacks the protection. The report includes the reason.",
+          "type": "string"
+        }
+      ]
     },
     "Limits": {
       "description": "The limits in force.",
@@ -2810,10 +2825,6 @@
           "$ref": "#/$defs/LandlockInfo",
           "description": "The Landlock layers."
         },
-        "mode": {
-          "description": "`on`, `require` or `off`.",
-          "type": "string"
-        },
         "no_new_privs": {
           "description": "`PR_SET_NO_NEW_PRIVS` is set.",
           "type": "boolean"
@@ -2826,8 +2837,8 @@
           "type": "array"
         },
         "seccomp": {
-          "description": "The seccomp allowlist: `enforced`, `unavailable` or `off`.",
-          "type": "string"
+          "$ref": "#/$defs/LayerStatus",
+          "description": "The seccomp allowlist."
         },
         "uid": {
           "description": "The real uid.",
@@ -2837,7 +2848,6 @@
         }
       },
       "required": [
-        "mode",
         "uid",
         "gid",
         "no_new_privs",

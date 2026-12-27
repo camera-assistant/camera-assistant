@@ -1689,7 +1689,6 @@ async fn rfc2326_10_7_a_worker_process_tears_the_backchannel_session_down_before
         Arc::new(ca_rtsp::RtspFactory),
         &camera.url(),
         &json!({ "backchannel": true }),
-        "off",
     )
     .await;
     let mut a = ApiPeer::offer(&api, "a").await;
@@ -1712,7 +1711,7 @@ async fn rfc2326_10_7_a_worker_process_tears_the_backchannel_session_down_before
 }
 
 /// The talk-back path under the worker's sandbox (Landlock and seccomp on
-/// Linux, as `ca-server serve --sandbox on` applies them): a real worker
+/// Linux, as `ca-server serve` applies them): a real worker
 /// process runs the RTSP source, a browser that offers only Opus talks
 /// the tone, and the worker decodes it, encodes it in the camera's μ-law
 /// (`ToG711`, RFC 6716 to G.711) and sends it on the backchannel's
@@ -1730,7 +1729,6 @@ async fn onvif_5_3_a_sandboxed_worker_process_transcodes_an_opus_tone_onto_the_r
         Arc::new(ca_rtsp::RtspFactory),
         &camera.url(),
         &json!({ "backchannel": true }),
-        "on",
     )
     .await;
     let opus = Peer::new(Some(
@@ -1833,18 +1831,13 @@ struct Api {
 impl Api {
     async fn start(options: &Value) -> Self {
         let factory = Arc::new(FakeSourceFactory::with_backchannel(&["fake"]));
-        Self::start_with(factory, "fake://127.0.0.1/", options, "off").await
+        Self::start_with(factory, "fake://127.0.0.1/", options).await
     }
 
     /// The supervisor and its demux, with stream `door` on `url` and
     /// `options`, its scheme validated by `factory` (the worker process
-    /// registers the binary's own), its workers in `sandbox` mode.
-    async fn start_with(
-        factory: Arc<dyn SourceFactory>,
-        url: &str,
-        options: &Value,
-        sandbox: &str,
-    ) -> Self {
+    /// registers the binary's own).
+    async fn start_with(factory: Arc<dyn SourceFactory>, url: &str, options: &Value) -> Self {
         let bound = bind_udp("127.0.0.1:0".parse().unwrap()).expect("the shared socket");
         let demux = Demux::start(
             Arc::clone(&bound.socket),
@@ -1890,7 +1883,6 @@ impl Api {
                 binary: PathBuf::from(env!("CARGO_BIN_EXE_ca-server")),
                 log_format: "json".into(),
                 log_level: "info".into(),
-                sandbox: sandbox.into(),
                 worker_threads: 1,
                 worker_address_space: 1 << 30,
                 max_sessions: 256,
@@ -1914,14 +1906,13 @@ impl Api {
                     rustc: "test".into(),
                 },
                 sandbox: SandboxInfo {
-                    mode: "off".into(),
                     uid: 0,
                     gid: 0,
                     no_new_privs: false,
-                    seccomp: "off".into(),
+                    seccomp: ca_api_types::info::LayerStatus::Unavailable,
                     landlock: LandlockInfo {
-                        fs: "off".into(),
-                        net: "off".into(),
+                        fs: ca_api_types::info::LayerStatus::Unavailable,
+                        net: ca_api_types::info::LayerStatus::Unavailable,
                         abi: 0,
                     },
                     notes: vec![],
@@ -2793,13 +2784,7 @@ async fn onvif_5_3_1_opting_in_and_out_leaves_the_video_alone_and_frees_the_talk
         json!({ "id": 2, "type": "stream/put", "stream_id": "door",
                 "sources": [ca_testing::source(&camera.url(), options)] })
     };
-    let mut api = Api::start_with(
-        Arc::new(ca_rtsp::RtspFactory),
-        &camera.url(),
-        &json!({}),
-        "off",
-    )
-    .await;
+    let mut api = Api::start_with(Arc::new(ca_rtsp::RtspFactory), &camera.url(), &json!({})).await;
     let mut v = ApiPeer::offer_silent(&api, "v").await;
     // Playing: past the first keyframe and a second of video.
     pump(&mut api, &mut [&mut v], |_, peers| {

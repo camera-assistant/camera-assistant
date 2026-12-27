@@ -6,13 +6,7 @@
 # --help-less usage line in crates/ca-testing/src/load/args.rs), stops the daemon with
 # SIGTERM and fails if `ca-load` failed or the daemon did not exit cleanly. `mise run load`
 # and `mise run soak` call it.
-#
-# The sandbox is off unless CA_LOAD_SANDBOX says otherwise: a sandboxed process is not
-# dumpable, which closes its /proc/<pid>/fd to the generator, and the soak counts descriptors.
-# The sandbox changes no media path; CI's Sandbox isolation job covers it.
 set -eu
-
-SANDBOX="${CA_LOAD_SANDBOX:-off}"
 
 [ "$(uname -s)" = Linux ] || { echo "the load generator and the soak run on Linux only" >&2; exit 2; }
 
@@ -28,7 +22,7 @@ chmod 0700 "$DIR"
 SOCKET="$DIR/ca-server.sock"
 LOG="$DIR/ca-server.log"
 
-"$CA_SERVER" serve --socket "$SOCKET" --sandbox "$SANDBOX" \
+"$CA_SERVER" serve --socket "$SOCKET" \
   --webrtc-udp-listen 127.0.0.1:0 --webrtc-tcp-listen off \
   --log-format json --log-level warn 2>"$LOG" &
 DAEMON=$!

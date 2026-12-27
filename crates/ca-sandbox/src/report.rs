@@ -3,8 +3,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Mode;
-
 /// The status of one layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -13,8 +11,6 @@ pub enum LayerStatus {
     Enforced,
     /// The kernel or platform does not offer it.
     Unavailable,
-    /// The sandbox mode is `off`.
-    Off,
 }
 
 impl LayerStatus {
@@ -23,7 +19,6 @@ impl LayerStatus {
         match self {
             Self::Enforced => "enforced",
             Self::Unavailable => "unavailable",
-            Self::Off => "off",
         }
     }
 }
@@ -42,8 +37,6 @@ pub struct LandlockReport {
 /// The whole report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxReport {
-    /// The `sandbox` setting.
-    pub mode: Mode,
     /// The real uid after the drop.
     pub uid: u32,
     /// The real gid after the drop.
@@ -61,23 +54,6 @@ pub struct SandboxReport {
 }
 
 impl SandboxReport {
-    /// The report of a process running with `sandbox = off`.
-    pub const fn off(uid: u32, gid: u32) -> Self {
-        Self {
-            mode: Mode::Off,
-            uid,
-            gid,
-            no_new_privs: false,
-            seccomp: LayerStatus::Off,
-            landlock: LandlockReport {
-                fs: LayerStatus::Off,
-                net: LayerStatus::Off,
-                abi: 0,
-            },
-            notes: Vec::new(),
-        }
-    }
-
     /// The layers that are unavailable, by API name.
     pub fn missing_layers(&self) -> Vec<&'static str> {
         [
@@ -104,8 +80,7 @@ mod tests {
 
     #[test]
     fn serializes_in_the_shape_of_info_sandbox() {
-        let report = SandboxReport {
-            mode: Mode::On,
+        let mut report = SandboxReport {
             uid: 65534,
             gid: 65534,
             no_new_privs: true,
@@ -121,7 +96,7 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({
-                "mode": "on", "uid": 65534, "gid": 65534, "no_new_privs": true,
+                "uid": 65534, "gid": 65534, "no_new_privs": true,
                 "seccomp": "enforced",
                 "landlock": { "fs": "enforced", "net": "unavailable", "abi": 3 }
             })
@@ -131,11 +106,7 @@ mod tests {
             report
         );
         assert_eq!(report.missing_layers(), ["landlock.net"]);
-        for status in [
-            LayerStatus::Enforced,
-            LayerStatus::Unavailable,
-            LayerStatus::Off,
-        ] {
+        for status in [LayerStatus::Enforced, LayerStatus::Unavailable] {
             assert_eq!(
                 serde_json::to_value(status).unwrap(),
                 serde_json::json!(status.name()),
@@ -144,12 +115,6 @@ mod tests {
         }
         assert_eq!(LayerStatus::Enforced.name(), "enforced");
         assert_eq!(LayerStatus::Unavailable.name(), "unavailable");
-        assert_eq!(LayerStatus::Off.name(), "off");
-    }
-
-    #[test]
-    fn notes_appear_only_when_present() {
-        let mut report = SandboxReport::off(1, 2);
         assert!(!serde_json::to_string(&report).unwrap().contains("notes"));
         report
             .notes

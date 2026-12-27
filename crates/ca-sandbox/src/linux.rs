@@ -8,7 +8,7 @@
 //! `PR_SET_DUMPABLE`, `PR_SET_PDEATHSIG` and `PR_SET_NO_NEW_PRIVS`, and
 //! landlock(7) filesystem rules (ABI 1) and TCP rules (ABI 4). Every
 //! Landlock ruleset is best effort: the kernel's ABI is probed first, and
-//! what it lacks is reported rather than fatal unless the mode is `require`.
+//! what it lacks is reported at startup.
 
 use std::io;
 use std::os::fd::AsFd;
@@ -23,7 +23,7 @@ use rustix::process::{DumpableBehavior, Gid, Resource, Rlimit, Signal, Uid};
 
 use crate::report::{LandlockReport, LayerStatus};
 use crate::{
-    DECODER_ADDRESS_SPACE, DECODER_CPU_SECONDS, Mode, Profile, SandboxConfig, SandboxError,
+    DECODER_ADDRESS_SPACE, DECODER_CPU_SECONDS, Profile, SandboxConfig, SandboxError,
     SandboxReport, WORKER_MAX_FILE_SIZE, WORKER_MAX_FILES, WORKER_MAX_NICE_RLIMIT,
     WORKER_NICE_INCREMENT, seccomp,
 };
@@ -40,9 +40,27 @@ pub(crate) fn apply(
     let mut notes = Vec::new();
     // Before the drop: the dropped uid may not reach a rule's path.
     let rules = open_rules(profile);
+    // The instrumented test binary writes its counters at exit. Grant
+    // only the existing profile inode, never the surrounding directory.
+    #[cfg(coverage)]
+    let rules = {
+        let mut rules = rules;
+        let profile = config
+            .profile_file
+            .as_ref()
+            .and_then(|path| std::fs::OpenOptions::new().write(true).open(path).ok());
+        if let Some(file) = profile {
+            rules.push((
+                "LLVM profile".into(),
+                Ok(Box::new(file)),
+                landlock::make_bitflags!(AccessFs::{WriteFile | Truncate}),
+            ));
+        }
+        rules
+    };
     let (uid, gid) = drop_privileges(config)?;
     apply_rlimits(profile, config, &mut notes)?;
-    apply_priority(profile)?;
+    apply_priority(profile, &mut notes);
     rustix::process::set_dumpable_behavior(DumpableBehavior::NotDumpable)
         .map_err(step("PR_SET_DUMPABLE"))?;
     if !matches!(profile, Profile::Supervisor { .. }) {
@@ -51,10 +69,9 @@ pub(crate) fn apply(
             .map_err(step("PR_SET_PDEATHSIG"))?;
     }
     rustix::thread::set_no_new_privs(true).map_err(step("PR_SET_NO_NEW_PRIVS"))?;
-    let landlock = apply_landlock(profile, rules, config.mode, probe_abi(), &mut notes)?;
-    let seccomp = seccomp::apply(profile, config.mode, std::env::consts::ARCH, &mut notes)?;
+    let landlock = apply_landlock(profile, rules, probe_abi(), &mut notes)?;
+    let seccomp = seccomp::apply(profile, std::env::consts::ARCH, &mut notes)?;
     Ok(SandboxReport {
-        mode: config.mode,
         uid,
         gid,
         no_new_privs: true,
@@ -74,7 +91,7 @@ fn step(step: &'static str) -> impl Fn(Errno) -> SandboxError {
 
 /// Drops to the configured uid and gid when running as root, clearing the
 /// supplementary groups first, and proves the drop stuck. Returns the
-/// real ids afterwards. Every mode runs it, `off` included.
+/// real ids afterwards.
 pub(crate) fn drop_privileges(config: &SandboxConfig) -> Result<(u32, u32), SandboxError> {
     drop_ids(&mut ThreadIds, config)
 }
@@ -239,26 +256,22 @@ fn stderr_is_a_regular_file() -> bool {
 /// inherited) nor the worker's seccomp allowlist, which has no call that
 /// changes a priority or a scheduling policy. The read (getpriority(2))
 /// and the write both run under the supervisor's inherited filter, which
-/// allows them on the calling thread only. A failure of either is fatal,
-/// as a refused rlimit is: a container whose seccomp profile refuses
-/// `setpriority` starts no worker (Docker's default profile allows it).
 ///
 /// No `SCHED_BATCH` (sched(7)): it changes only how the scheduler treats a
 /// thread that wakes up, not its CPU share, so it does nothing against a
 /// spinning thread and delays the media path's wakeups; rustix has no
 /// `sched_setscheduler(2)` either, and `unsafe` is not allowed.
-fn apply_priority(profile: &Profile) -> Result<(), SandboxError> {
+fn apply_priority(profile: &Profile, notes: &mut Vec<String>) {
     if let Profile::Worker { .. } = profile {
-        // getpriority(2) then setpriority(2) on the calling thread, clamped
-        // to the kernel's range.
-        let nice = rustix::process::nice(WORKER_NICE_INCREMENT).map_err(step("setpriority"))?;
-        tracing::info!(
-            nice,
-            increment = WORKER_NICE_INCREMENT,
-            "worker scheduling priority lowered"
-        );
+        match rustix::process::nice(WORKER_NICE_INCREMENT) {
+            Ok(nice) => tracing::info!(
+                nice,
+                increment = WORKER_NICE_INCREMENT,
+                "worker scheduling priority lowered"
+            ),
+            Err(error) => notes.push(format!("setpriority: {error}")),
+        }
     }
-    Ok(())
 }
 
 /// The highest Landlock ABI the kernel supports, up to [`WANTED_ABI`];
@@ -330,19 +343,12 @@ fn layer_status(status: &RulesetStatus, layer: &str, notes: &mut Vec<String>) ->
 fn apply_landlock(
     profile: &Profile,
     rules: Vec<OpenedRule<'_>>,
-    mode: Mode,
     abi: u32,
     notes: &mut Vec<String>,
 ) -> Result<LandlockReport, SandboxError> {
     if abi == 0 {
         let reason =
             "landlock: not supported or disabled by this kernel (needs Linux 5.13)".to_owned();
-        if mode == Mode::Require {
-            return Err(SandboxError::Required {
-                layer: "landlock.fs",
-                reason,
-            });
-        }
         notes.push(reason);
         return Ok(LandlockReport {
             fs: LayerStatus::Unavailable,
@@ -397,16 +403,6 @@ fn apply_landlock(
         LayerStatus::Unavailable
     };
 
-    if mode == Mode::Require {
-        for (layer, status) in [("landlock.fs", fs), ("landlock.net", net)] {
-            if status != LayerStatus::Enforced {
-                return Err(SandboxError::Required {
-                    layer,
-                    reason: notes.join("; "),
-                });
-            }
-        }
-    }
     Ok(LandlockReport { fs, net, abi })
 }
 
@@ -563,16 +559,6 @@ mod tests {
         output
     }
 
-    /// The default settings in `on` mode: a child that applies a whole
-    /// profile must pass on a host or container without every layer too,
-    /// where the default, `require`, would refuse.
-    fn best_effort() -> SandboxConfig {
-        SandboxConfig {
-            mode: Mode::On,
-            ..SandboxConfig::default()
-        }
-    }
-
     /// The soft and the hard limit of `resource`.
     fn limits(resource: Resource) -> (Option<u64>, Option<u64>) {
         let limit = rustix::process::getrlimit(resource);
@@ -608,7 +594,6 @@ mod tests {
         let profile = Profile::Worker {
             connect_ports: vec![554],
         };
-        // Through the crate's entry point, so this binary runs its `on` arm.
         let err = crate::apply(&profile, &config).unwrap_err();
         assert!(
             matches!(&err, SandboxError::Step { step: "RLIMIT_AS", source }
@@ -705,8 +690,9 @@ mod tests {
             binary: "/ca-server".into(),
             state_dir: None,
         };
-        apply_priority(&supervisor).unwrap();
-        apply_priority(&Profile::Decoder).unwrap();
+        let mut notes = Vec::new();
+        apply_priority(&supervisor, &mut notes);
+        apply_priority(&Profile::Decoder, &mut notes);
         assert_eq!(own_nice(), before, "only a worker lowers its priority");
 
         let subscriber = tracing_subscriber::fmt()
@@ -717,7 +703,8 @@ mod tests {
         let worker = Profile::Worker {
             connect_ports: vec![554],
         };
-        tracing::subscriber::with_default(subscriber, || apply_priority(&worker)).unwrap();
+        tracing::subscriber::with_default(subscriber, || apply_priority(&worker, &mut notes));
+        assert_eq!(notes, Vec::<String>::new());
         // setpriority(2): the kernel clamps the value at 19.
         let lowered = (before + WORKER_NICE_INCREMENT).min(19);
         assert_eq!(own_nice(), lowered);
@@ -730,11 +717,9 @@ mod tests {
 
     /// As a container's own seccomp profile can, a filter on this test's
     /// thread answers setpriority(2) with `EPERM` (seccomp(2): a filter
-    /// applies to the calling thread only, without
-    /// `SECCOMP_FILTER_FLAG_TSYNC`): the worker does not run on at the
-    /// priority it inherited.
+    /// applies to the calling thread only).
     #[test]
-    fn setpriority2_a_priority_the_kernel_refuses_is_a_setpriority_step_error() {
+    fn setpriority2_a_denied_priority_change_is_reported_and_startup_continues() {
         let arch = seccompiler::TargetArch::try_from(std::env::consts::ARCH).unwrap();
         let rules = std::collections::BTreeMap::from([(libc::SYS_setpriority, Vec::new())]);
         let eperm = u32::try_from(libc::EPERM).unwrap();
@@ -752,16 +737,9 @@ mod tests {
         let worker = Profile::Worker {
             connect_ports: vec![554],
         };
-        let err = apply_priority(&worker).unwrap_err();
-        assert!(
-            matches!(&err, SandboxError::Step { step: "setpriority", source }
-                if source.raw_os_error() == Some(libc::EPERM)),
-            "{err}"
-        );
-        assert_eq!(
-            err.to_string(),
-            "setpriority failed: Operation not permitted (os error 1)"
-        );
+        let mut notes = Vec::new();
+        apply_priority(&worker, &mut notes);
+        assert_eq!(notes, [format!("setpriority: {}", Errno::PERM)]);
         assert_eq!(own_nice(), before);
     }
 
@@ -812,7 +790,7 @@ mod tests {
         assert_eq!(limits(Resource::Nofile), (files, files));
         let address_space = Some(crate::DEFAULT_WORKER_ADDRESS_SPACE);
         assert_eq!(limits(Resource::As), (address_space, address_space));
-        apply_priority(&worker).unwrap();
+        apply_priority(&worker, &mut notes);
         let lowered = own_nice();
         let raised = rustix::process::setpriority_process(None, lowered - 1);
         let effective = rustix::thread::capabilities(None).unwrap().effective;
@@ -829,6 +807,9 @@ mod tests {
     fn setrlimit2_a_sandboxed_worker_logging_to_a_regular_file_keeps_logging() {
         let stderr =
             in_child_logging_to_a_file("linux::tests::setrlimit2_worker_logging_to_a_file_child");
+        assert!(stderr.contains("sandbox protection limited"), "{stderr}");
+        assert!(stderr.contains(STDERR_IS_A_FILE), "{stderr}");
+        assert!(stderr.contains("sandbox applied"), "{stderr}");
         assert!(
             stderr.contains("child: logged under the sandbox"),
             "{stderr}"
@@ -846,7 +827,13 @@ mod tests {
         let worker = Profile::Worker {
             connect_ports: vec![554],
         };
-        let report = crate::apply(&worker, &best_effort()).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(io::stderr)
+            .with_ansi(false)
+            .finish();
+        let report = tracing::subscriber::with_default(subscriber, || {
+            crate::apply(&worker, &SandboxConfig::default()).unwrap()
+        });
         let notes = report.notes;
         assert!(notes.contains(&STDERR_IS_A_FILE.to_owned()), "noted");
         assert_eq!(limits(Resource::Fsize), file_size);
@@ -874,7 +861,7 @@ mod tests {
             binary: std::env::current_exe().unwrap(),
             state_dir: None,
         };
-        let report = crate::apply(&supervisor, &best_effort()).unwrap();
+        let report = crate::apply(&supervisor, &SandboxConfig::default()).unwrap();
         assert_eq!(limits(Resource::Fsize), file_size);
         // Only workers and decoders die with their parent (prctl(2)
         // `PR_SET_PDEATHSIG`; their filter refuses `PR_GET_PDEATHSIG`): the
@@ -989,7 +976,6 @@ mod tests {
         let result = apply_landlock(
             &Profile::Decoder,
             open_rules(&Profile::Decoder),
-            Mode::On,
             1,
             &mut notes,
         );
@@ -1010,12 +996,11 @@ mod tests {
     }
 
     #[test]
-    fn landlock7_without_landlock_on_reports_it_and_require_refuses() {
+    fn landlock7_without_landlock_reports_both_layers() {
         let mut notes = Vec::new();
         let report = apply_landlock(
             &Profile::Decoder,
             open_rules(&Profile::Decoder),
-            Mode::On,
             0,
             &mut notes,
         )
@@ -1032,34 +1017,16 @@ mod tests {
             notes,
             ["landlock: not supported or disabled by this kernel (needs Linux 5.13)"]
         );
-        let err = apply_landlock(
-            &Profile::Decoder,
-            open_rules(&Profile::Decoder),
-            Mode::Require,
-            0,
-            &mut notes,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                SandboxError::Required { layer: "landlock.fs", reason }
-                    if reason == "landlock: not supported or disabled by this kernel (needs Linux 5.13)"
-            ),
-            "{err}"
-        );
-        assert_eq!(notes.len(), 1, "require reports through the error");
     }
 
     /// Restricts this test's thread (landlock(7): a domain applies to the
     /// calling thread), which touches no file afterwards.
     #[test]
-    fn landlock7_tcp_rules_need_abi_4_and_require_refuses_without_them() {
+    fn landlock7_tcp_rules_need_abi_4() {
         let mut notes = Vec::new();
         let report = apply_landlock(
             &Profile::Decoder,
             open_rules(&Profile::Decoder),
-            Mode::On,
             3,
             &mut notes,
         )
@@ -1067,23 +1034,6 @@ mod tests {
         assert_eq!((report.net, report.abi), (LayerStatus::Unavailable, 3));
         let tcp_note = "landlock.net: TCP rules need ABI 4 (Linux 6.7); this kernel has ABI 3";
         assert!(notes.iter().any(|note| note == tcp_note), "{notes:?}");
-        let mut notes = Vec::new();
-        let err = apply_landlock(
-            &Profile::Decoder,
-            open_rules(&Profile::Decoder),
-            Mode::Require,
-            3,
-            &mut notes,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                SandboxError::Required { layer: "landlock.fs" | "landlock.net", reason }
-                    if reason.contains(tcp_note)
-            ),
-            "{err}"
-        );
     }
 
     /// Restricts this test's thread, which touches no file afterwards.
@@ -1094,8 +1044,7 @@ mod tests {
             state_dir: None,
         };
         let mut notes = Vec::new();
-        let report =
-            apply_landlock(&profile, open_rules(&profile), Mode::On, 4, &mut notes).unwrap();
+        let report = apply_landlock(&profile, open_rules(&profile), 4, &mut notes).unwrap();
         assert_eq!(report.abi, 4);
         assert!(
             notes
@@ -1124,33 +1073,20 @@ mod tests {
         );
     }
 
-    /// `require` refuses exactly the layers this kernel does not enforce:
-    /// with ABI 4 or later (Linux 6.7) both are, and it passes; before it,
-    /// the TCP rules are missing. Restricts this test's thread, which
-    /// touches no file afterwards.
     #[test]
-    fn landlock7_require_refuses_exactly_the_layers_the_kernel_does_not_enforce() {
+    fn landlock7_applies_the_layers_the_kernel_supports() {
         let abi = probe_abi();
         assert!(abi > 0, "needs a kernel with Landlock");
         let mut notes = Vec::new();
         let applied = apply_landlock(
             &Profile::Decoder,
             open_rules(&Profile::Decoder),
-            Mode::Require,
             abi,
             &mut notes,
-        );
-        assert_eq!(applied.is_ok(), abi >= 4, "{applied:?}");
-        // Either both layers enforced, or the TCP layer refused.
-        let shown = format!("{applied:?}");
-        let allowed = [
-            "Ok(LandlockReport { fs: Enforced, net: Enforced,",
-            "Err(Required { layer: \"landlock.net\",",
-        ];
-        assert!(
-            allowed.iter().any(|start| shown.starts_with(start)),
-            "{shown}"
-        );
+        )
+        .unwrap();
+        assert_eq!(applied.fs, LayerStatus::Enforced);
+        assert_eq!(applied.net == LayerStatus::Enforced, abi >= 4);
     }
 
     /// Each probed ABI number maps onto the crate's ABI of that version,
