@@ -90,11 +90,17 @@ impl ChildHandle {
         if self.timed_out {
             return Ok(None);
         }
-        // Bound work per poll even for a child flooding the pipe. EOF alone
-        // leaves the deadline intact: a child can close its pipe and hang.
-        match self.pipe.read(&mut [0; 4096]) {
+        // EOF alone leaves the deadline intact: a child can close its pipe and hang.
+        match self.pipe.read(&mut [0]) {
             Ok(0) => {}
-            Ok(_) => self.last = now,
+            Ok(_) => {
+                // Count the whole backlog as one observation. Snapshot the
+                // remaining bytes (pipe(7), FIONREAD) so a continuous writer
+                // cannot keep this poll busy at the expense of siblings.
+                let queued = rustix::io::ioctl_fionread(&self.pipe)?;
+                io::copy(&mut self.pipe.by_ref().take(queued), &mut io::sink())?;
+                self.last = now;
+            }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
             Err(err) => return Err(err),
         }
@@ -298,8 +304,16 @@ mod tests {
         let mut pipe = writer.unwrap();
         assert_eq!(watch.poll(&clock, &mut sleeper).unwrap(), None);
         clock.advance(Duration::from_secs(9));
-        pipe.write_all(b".").unwrap();
+        // A burst must count as one observation, even across read buffers.
+        // A nonblocking write also works with a small kernel pipe capacity.
+        rustix::io::ioctl_fionbio(&pipe, true).unwrap();
+        let sent = pipe.write(&[b'.'; 8192]).unwrap();
+        assert!(sent > 1);
         assert_eq!(watch.poll(&clock, &mut sleeper).unwrap(), None);
+        assert_eq!(
+            rustix::io::ioctl_fionread(&watch.running.as_ref().unwrap().pipe).unwrap(),
+            0
+        );
         drop(pipe);
         clock.advance(Duration::from_secs(9));
         assert_eq!(watch.poll(&clock, &mut sleeper).unwrap(), None);
