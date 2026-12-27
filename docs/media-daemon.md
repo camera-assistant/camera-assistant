@@ -42,10 +42,8 @@ is designed with.
   crash costs that camera's viewers, never the other cameras.
 - **Least privilege by default.** Started as root, it binds its sockets
   and drops to an unprivileged uid; its container image starts as one and
-  needs no capability. Every process runs under
-  seccomp and Landlock, and by default (`--sandbox require`) refuses to
-  start on a kernel that lacks a layer; `--sandbox on` runs with the
-  layers it has and reports the rest. C code that decodes camera bytes is to
+  needs no capability. The supervisor and workers apply every available sandbox
+  layer and report missing protections at startup. C code that decodes camera bytes is to
   run in a throwaway decoder process with no network and no files; none
   exists yet, as nothing decodes camera bytes in C: the one C library,
   libopus, runs in the camera's worker, where it encodes audio and decodes
@@ -79,13 +77,9 @@ over RTSP/TCP, on the LAN or through a STUN-only NAT.
 
 ```sh
 mkdir -m 700 /tmp/camera-assistant     # the control socket's directory must be private
-cargo run -p ca-server -- serve --socket /tmp/camera-assistant/ca-server.sock --log-format text --sandbox on
+cargo run -p ca-server --target "$(uname -m)-unknown-linux-musl" -- serve --socket /tmp/camera-assistant/ca-server.sock --log-format text
 cargo run -p ca-testing --bin ca-dev-viewer -- --socket /tmp/camera-assistant/ca-server.sock
 ```
-
-`--sandbox on`: a development host (macOS, or a kernel without every
-seccomp and Landlock layer) cannot meet the default, `require`, which
-refuses to start and names the missing layer.
 
 Open <http://127.0.0.1:8080>, enter the camera's `rtsp://user:pass@host/path`
 URL and press Play. The video fills the window beside the controls (below
@@ -311,8 +305,7 @@ The release image (`ghcr.io/<owner>/ca-server`, built from `Dockerfile`)
 holds the static binary alone and runs as uid and gid 65532 from the start.
 A rootless engine maps that uid from its default subordinate ids (any uid
 below 65536 is in them), so the daemon runs as nobody's root and with no
-capability at all, under its own sandbox: `CA_SANDBOX=require` refuses
-to start without every layer. Podman is the engine this is written and
+capability at all, under its own sandbox. Podman is the engine this is written and
 tested for (CI's Rootless Podman job runs the image this way).
 
 As a rootless Podman Quadlet unit,
@@ -340,7 +333,6 @@ PublishPort=18557:18557/tcp
 Environment=CA_CONTROL_LISTEN=[::]:18557
 # The host's LAN address, which browsers are told.
 Environment=CA_WEBRTC_ADVERTISE=192.168.1.10
-Environment=CA_SANDBOX=require
 HealthCmd=["/ca-server", "ctl", "--socket", "/run/camera-assistant/ca-server.sock", "info"]
 HealthInterval=30s
 PidsLimit=512
@@ -380,7 +372,7 @@ podman run -d --name ca-server --read-only --cap-drop=all --security-opt=no-new-
   --tmpfs /run/camera-assistant:rw,mode=0700,U -v ca-data:/data \
   -p 30415:30415/udp -p 30415:30415/tcp -p 18557:18557/tcp \
   -e 'CA_CONTROL_LISTEN=[::]:18557' -e CA_WEBRTC_ADVERTISE=192.168.1.10 \
-  -e CA_SANDBOX=require --pids-limit=512 --memory=1g \
+  --pids-limit=512 --memory=1g \
   ghcr.io/<owner>/ca-server:<version>@sha256:<digest>
 ```
 

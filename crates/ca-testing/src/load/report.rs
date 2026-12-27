@@ -277,6 +277,15 @@ pub fn leaks(samples: &[Sample], cycle_latency_p50_ms: &[Option<f64>]) -> Option
             .filter_map(|s| s.processes.iter().find(|p| p.name == name).and_then(pick))
             .collect::<Vec<u64>>()
     };
+    // A maximum over only the readable samples could hide a leak.
+    let descriptors = |samples: &[&Sample], name: &str| {
+        let counts = figure(samples, name, |p| p.fds);
+        if counts.len() == samples.len() {
+            counts.into_iter().max()
+        } else {
+            None
+        }
+    };
     let processes = names
         .into_iter()
         .map(|name| Drift {
@@ -285,8 +294,8 @@ pub fn leaks(samples: &[Sample], cycle_latency_p50_ms: &[Option<f64>]) -> Option
             memory_late: median(figure(late, name, ProcessSample::memory)),
             tasks_early: figure(early, name, |p| p.tasks).into_iter().max(),
             tasks_late: figure(late, name, |p| p.tasks).into_iter().max(),
-            fds_early: figure(early, name, |p| p.fds).into_iter().max(),
-            fds_late: figure(late, name, |p| p.fds).into_iter().max(),
+            fds_early: descriptors(early, name),
+            fds_late: descriptors(late, name),
         })
         .collect();
     let latencies: Vec<f64> = cycle_latency_p50_ms
@@ -314,7 +323,7 @@ pub struct Tolerances {
 }
 
 impl Leaks {
-    /// What grew past `tolerances`.
+    /// Missing descriptor samples and growth past `tolerances`.
     pub fn failures(&self, tolerances: Tolerances) -> Vec<String> {
         let mut out = Vec::new();
         for drift in &self.processes {
@@ -331,13 +340,16 @@ impl Leaks {
             {
                 out.push(format!("{}: tasks grew from {early} to {late}", drift.name));
             }
-            if let (Some(early), Some(late)) = (drift.fds_early, drift.fds_late)
-                && late > early
-            {
-                out.push(format!(
+            match (drift.fds_early, drift.fds_late) {
+                (Some(early), Some(late)) if late > early => out.push(format!(
                     "{}: descriptors grew from {early} to {late}",
                     drift.name
-                ));
+                )),
+                (Some(_), Some(_)) => {}
+                _ => out.push(format!(
+                    "{}: missing descriptor counts in quiet samples",
+                    drift.name
+                )),
             }
         }
         if let (Some(early), Some(late)) = (self.latency_p50_early_ms, self.latency_p50_late_ms) {
@@ -657,6 +669,32 @@ mod tests {
             leaks(&samples, &[]).unwrap().failures(tolerances),
             vec!["supervisor: descriptors grew from 10 to 11"]
         );
+    }
+
+    #[test]
+    fn one_missing_descriptor_sample_fails_either_comparison_window() {
+        for missing in [1, 4] {
+            let mut samples: Vec<_> = (0..=4)
+                .map(|cycle| {
+                    sample(
+                        0.0,
+                        cycle,
+                        Phase::Quiet,
+                        0,
+                        vec![process("worker", 2, 0.0, 1, 1)],
+                    )
+                })
+                .collect();
+            samples[missing].processes[0].fds = None;
+            let tolerances = Tolerances {
+                memory_bytes: 0,
+                latency: Duration::ZERO,
+            };
+            assert_eq!(
+                leaks(&samples, &[]).unwrap().failures(tolerances),
+                ["worker: missing descriptor counts in quiet samples"]
+            );
+        }
     }
 
     #[test]

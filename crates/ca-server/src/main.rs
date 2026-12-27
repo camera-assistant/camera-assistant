@@ -177,7 +177,8 @@ fn worker(args: &WorkerArgs) -> anyhow::Result<()> {
     disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "worker starting");
     let sandbox = SandboxConfig {
-        mode: args.sandbox,
+        #[cfg(coverage)]
+        profile_file: config::profile_file(),
         uid: ca_sandbox::DEFAULT_UID,
         gid: ca_sandbox::DEFAULT_GID,
         worker_address_space: args.worker_address_space,
@@ -291,7 +292,6 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
             // The effective filter, `RUST_LOG` included: workers start
             // with an empty environment and log exactly as the supervisor.
             log_level: settings.log.level.clone(),
-            sandbox: settings.sandbox.mode.name().to_owned(),
             worker_threads: limits.worker_threads,
             worker_address_space: limits.worker_address_space,
             max_sessions: limits.max_sessions,
@@ -315,17 +315,24 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Map only the two supported layer states onto the wire.
+fn layer_status(status: ca_sandbox::LayerStatus) -> ca_api_types::info::LayerStatus {
+    match status {
+        ca_sandbox::LayerStatus::Enforced => ca_api_types::info::LayerStatus::Enforced,
+        ca_sandbox::LayerStatus::Unavailable => ca_api_types::info::LayerStatus::Unavailable,
+    }
+}
+
 /// The sandbox report as `info.sandbox` shows it.
 fn sandbox_info(report: &SandboxReport) -> SandboxInfo {
     SandboxInfo {
-        mode: report.mode.name().to_owned(),
         uid: report.uid,
         gid: report.gid,
         no_new_privs: report.no_new_privs,
-        seccomp: report.seccomp.name().to_owned(),
+        seccomp: layer_status(report.seccomp),
         landlock: LandlockInfo {
-            fs: report.landlock.fs.name().to_owned(),
-            net: report.landlock.net.name().to_owned(),
+            fs: layer_status(report.landlock.fs),
+            net: layer_status(report.landlock.net),
             abi: report.landlock.abi,
         },
         notes: report.notes.clone(),
@@ -367,24 +374,27 @@ mod tests {
 
     #[test]
     fn the_sandbox_report_maps_onto_the_api_shape() {
-        let mut report = SandboxReport::off(65534, 65534);
-        report
-            .notes
-            .push("seccomp: unavailable on this platform".into());
+        use ca_api_types::info::LayerStatus as Status;
+        use ca_sandbox::{LandlockReport, LayerStatus};
+        let report = SandboxReport {
+            uid: 65534,
+            gid: 65534,
+            no_new_privs: true,
+            seccomp: LayerStatus::Unavailable,
+            landlock: LandlockReport {
+                fs: LayerStatus::Enforced,
+                net: LayerStatus::Unavailable,
+                abi: 3,
+            },
+            notes: vec!["seccomp: unavailable on this platform".into()],
+        };
         let info = sandbox_info(&report);
+        assert_eq!((info.uid, info.gid), (65534, 65534));
+        assert!(info.no_new_privs);
+        assert_eq!(info.seccomp, Status::Unavailable);
         assert_eq!(
-            (info.mode.as_str(), info.uid, info.gid),
-            ("off", 65534, 65534)
-        );
-        assert!(!info.no_new_privs);
-        assert_eq!(info.seccomp, "off");
-        assert_eq!(
-            (
-                info.landlock.fs.as_str(),
-                info.landlock.net.as_str(),
-                info.landlock.abi
-            ),
-            ("off", "off", 0)
+            (info.landlock.fs, info.landlock.net, info.landlock.abi),
+            (Status::Enforced, Status::Unavailable, 3)
         );
         assert_eq!(info.notes.len(), 1);
         assert_ne!(env!("CA_TARGET"), "");

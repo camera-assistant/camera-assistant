@@ -2,9 +2,9 @@
 //! macOS is a development host only.
 
 use crate::report::{LandlockReport, LayerStatus};
-use crate::{Mode, Profile, SandboxConfig, SandboxError, SandboxReport};
+use crate::{Profile, SandboxConfig, SandboxError, SandboxReport};
 
-/// Reports every layer unavailable; refuses `require`, and refuses to run
+/// Reports every layer unavailable; refuses to run
 /// as root since there is no privilege drop to protect it.
 pub(crate) fn apply(
     profile: &Profile,
@@ -15,15 +15,8 @@ pub(crate) fn apply(
         "process isolation is Linux-only; the {} runs without seccomp and Landlock on this platform",
         profile.name()
     );
-    if config.mode == Mode::Require {
-        return Err(SandboxError::Required {
-            layer: "sandbox",
-            reason,
-        });
-    }
-    tracing::warn!(profile = profile.name(), "{reason}");
+
     Ok(SandboxReport {
-        mode: config.mode,
         uid,
         gid,
         no_new_privs: false,
@@ -37,9 +30,7 @@ pub(crate) fn apply(
     })
 }
 
-/// The stand-in for the Linux privilege drop, which every mode runs: there
-/// is none here, so a process started as root is refused in every mode
-/// rather than left running as root. Returns the real ids otherwise.
+/// Refuses root on platforms without a privilege drop. Returns the real ids otherwise.
 pub(crate) fn drop_privileges(_config: &SandboxConfig) -> Result<(u32, u32), SandboxError> {
     if rustix::process::geteuid().is_root() {
         return Err(SandboxError::RootUnsupported);

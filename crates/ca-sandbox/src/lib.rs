@@ -3,22 +3,13 @@
 //! process kind (supervisor, worker, decoder).
 //!
 //! Applied by the binary in the main thread before any runtime starts, and
-//! reports which layers are enforced for `info.sandbox`. By default
-//! ([`Mode::Require`]) a process without every layer refuses to start.
-//! Linux-only: on macOS every layer reports `unavailable` (so only `on` and
-//! `off` start there) and the workspace still builds and tests. Depends on
-//! nothing in the workspace: it runs before anything else exists in the
-//! process.
+//! reports unavailable layers. Depends on nothing in the workspace.
 //!
 //! Standards: landlock(7), seccomp(2), prctl(2), setresuid(2), setrlimit(2),
 //! setpriority(2) and sched(7).
 
-use std::fmt;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::str::FromStr;
-
-use serde::{Deserialize, Serialize};
 
 mod error;
 #[cfg(target_os = "linux")]
@@ -65,8 +56,7 @@ pub const WORKER_MAX_FILES: u64 = 256;
 /// supervisor's session, which spawns it without `setsid(2)`) and one
 /// cgroup. So where the daemon runs inside its client's container, workers
 /// under load yield about 9:1 to the client's threads too. A worker that
-/// cannot set its nice value does not start (`setpriority` refused by a
-/// container's seccomp profile; Docker's default profile allows it), and
+/// cannot set its nice value reports the failure and keeps running. Still,
 /// its `RLIMIT_NICE` is 0 ([`WORKER_MAX_NICE_RLIMIT`]) so it cannot lower
 /// the value again.
 pub const WORKER_NICE_INCREMENT: i32 = 10;
@@ -110,8 +100,7 @@ pub const WORKER_MAX_NICE_RLIMIT: u64 = 0;
 /// (`ca-server serve 2>ca-server.log`, systemd's `StandardError=file:`, CI's
 /// Sandbox isolation job): a worker inherits the supervisor's standard
 /// error and logs to it, so its first log line would end it. The report
-/// then notes that the limit is missing; `require` does not refuse, since
-/// the limit is not one of the layers it requires.
+/// then notes that the limit is missing.
 ///
 /// `SIGXFSZ` keeps its default action, ending the worker (no core dump:
 /// `RLIMIT_CORE` is 0 and the worker is not dumpable), as seccomp's
@@ -143,63 +132,6 @@ pub const DECODER_ADDRESS_SPACE: u64 = 256 << 20;
 
 /// `RLIMIT_CPU` for a decoder, in seconds.
 pub const DECODER_CPU_SECONDS: u64 = 5;
-
-/// The `sandbox` setting. The default is [`Mode::Require`]: a process
-/// that cannot enforce every layer does not start, so no deployment runs
-/// with less isolation than it was built for without saying so. `on` is
-/// the explicit choice for a kernel or container that lacks a layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    /// Best effort: every layer the kernel offers is enforced, the rest is
-    /// reported so a client can warn the user.
-    On,
-    /// Refuse to start if any layer (seccomp, Landlock's filesystem rules,
-    /// Landlock's TCP rules) is unavailable; the default.
-    #[default]
-    Require,
-    /// Debugging only; warns on every start. Only the privilege drop
-    /// applies: no rlimits, lower priority, `dumpable`, `no_new_privs`,
-    /// Landlock or seccomp.
-    /// The drop is not a sandbox layer, so no mode lets a process started as
-    /// root keep root.
-    Off,
-}
-
-impl Mode {
-    /// The setting's text: `on`, `require` or `off`.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::On => "on",
-            Self::Require => "require",
-            Self::Off => "off",
-        }
-    }
-}
-
-impl fmt::Display for Mode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-/// Why a string is not a [`Mode`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("sandbox mode must be `on`, `require` or `off`, not {0:?}")]
-pub struct ParseModeError(String);
-
-impl FromStr for Mode {
-    type Err = ParseModeError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "on" => Ok(Self::On),
-            "require" => Ok(Self::Require),
-            "off" => Ok(Self::Off),
-            other => Err(ParseModeError(other.to_owned())),
-        }
-    }
-}
 
 /// The directory the supervisor writes at runtime, as the caller opened
 /// and checked it. Its Landlock rule is made from `fd`, never from `path`:
@@ -253,8 +185,9 @@ impl Profile {
 /// The settings every profile shares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxConfig {
-    /// The `sandbox` setting.
-    pub mode: Mode,
+    /// Pre-created output file for LLVM in instrumented subprocess tests.
+    #[cfg(coverage)]
+    pub profile_file: Option<PathBuf>,
     /// The uid to drop to when started as root.
     pub uid: u32,
     /// The gid to drop to when started as root.
@@ -264,11 +197,12 @@ pub struct SandboxConfig {
 }
 
 impl Default for SandboxConfig {
-    /// [`Mode::Require`], dropping to [`DEFAULT_UID`]:[`DEFAULT_GID`], with
+    /// Drops to [`DEFAULT_UID`]:[`DEFAULT_GID`], with
     /// [`DEFAULT_WORKER_ADDRESS_SPACE`].
     fn default() -> Self {
         Self {
-            mode: Mode::default(),
+            #[cfg(coverage)]
+            profile_file: None,
             uid: DEFAULT_UID,
             gid: DEFAULT_GID,
             worker_address_space: DEFAULT_WORKER_ADDRESS_SPACE,
@@ -282,27 +216,15 @@ impl Default for SandboxConfig {
 ///
 /// The order is privileges, rlimits, a worker's scheduling priority
 /// ([`WORKER_NICE_INCREMENT`]), `dumpable`, the parent-death signal
-/// (workers and decoders), `no_new_privs`, Landlock, seccomp. In `on` mode
-/// a layer the kernel lacks is reported, in `require` mode it is an error,
-/// and `off` applies the privilege drop alone: started as root, every mode
+/// (workers and decoders), `no_new_privs`, Landlock, seccomp. Started as root, it
 /// drops to `config.uid`/`config.gid` and proves the drop stuck, so camera
 /// bytes are never parsed as root.
 pub fn apply(profile: &Profile, config: &SandboxConfig) -> Result<SandboxReport, SandboxError> {
-    tracing::info!(
-        profile = profile.name(),
-        mode = config.mode.name(),
-        "applying sandbox"
-    );
-    let report = match config.mode {
-        Mode::Off => {
-            let (uid, gid) = platform::drop_privileges(config)?;
-            tracing::warn!(
-                "sandbox is off: no rlimits, lower worker priority, no_new_privs, Landlock or seccomp, only the privilege drop; use only for debugging"
-            );
-            SandboxReport::off(uid, gid)
-        }
-        Mode::On | Mode::Require => platform::apply(profile, config)?,
-    };
+    tracing::info!(profile = profile.name(), "applying sandbox");
+    let report = platform::apply(profile, config)?;
+    for reason in &report.notes {
+        tracing::warn!(profile = profile.name(), %reason, "sandbox protection limited");
+    }
     tracing::info!(
         uid = report.uid,
         gid = report.gid,
@@ -340,46 +262,7 @@ mod tests {
         reason = "test code"
     )]
 
-    use tracing_subscriber::fmt::MakeWriter as _;
-
     use super::*;
-
-    #[test]
-    fn mode_parses_and_prints_its_three_values() {
-        for (text, mode) in [
-            ("on", Mode::On),
-            ("require", Mode::Require),
-            ("off", Mode::Off),
-        ] {
-            assert_eq!(text.parse::<Mode>().unwrap(), mode);
-            assert_eq!(mode.to_string(), text);
-            assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{text}\""));
-        }
-        let err = "loud".parse::<Mode>().unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "sandbox mode must be `on`, `require` or `off`, not \"loud\""
-        );
-        assert_eq!(Mode::default(), Mode::Require);
-    }
-
-    /// `require` is the default, so its refusal is what a host without a
-    /// layer meets first: it names the layer, why it is missing, and every
-    /// way to choose `on` instead.
-    #[test]
-    fn a_required_layer_s_refusal_names_the_layer_and_the_way_to_on() {
-        let err = SandboxError::Required {
-            layer: "landlock.net",
-            reason: "landlock.net: TCP rules need ABI 4 (Linux 6.7); this kernel has ABI 3".into(),
-        };
-        assert_eq!(
-            err.to_string(),
-            "sandbox layer landlock.net is unavailable and the sandbox mode is `require`, the default: \
-             landlock.net: TCP rules need ABI 4 (Linux 6.7); this kernel has ABI 3; \
-             to run with only the layers this host offers, set the mode to `on` \
-             (`--sandbox on`, `CA_SANDBOX=on` or `sandbox = \"on\"` in the config file)"
-        );
-    }
 
     #[test]
     fn profiles_and_config_have_names_and_documented_defaults() {
@@ -409,116 +292,12 @@ mod tests {
         let config = SandboxConfig::default();
         assert_eq!((config.uid, config.gid), (65534, 65534));
         assert_eq!(config.worker_address_space, 1 << 30);
-        assert_eq!(config.mode, Mode::Require);
-    }
-
-    #[test]
-    fn off_enforces_nothing_and_reports_it() {
-        let config = SandboxConfig {
-            mode: Mode::Off,
-            ..SandboxConfig::default()
-        };
-        let report = apply(&Profile::Decoder, &config).unwrap();
-        assert_eq!(report.mode, Mode::Off);
-        // The process's real ids, as the kernel has them.
-        assert_eq!(report.uid, rustix::process::getuid().as_raw());
-        assert_eq!(report.gid, rustix::process::getgid().as_raw());
-        assert!(!report.no_new_privs);
-        assert_eq!(report.seccomp, LayerStatus::Off);
-        assert_eq!(report.landlock.fs, LayerStatus::Off);
-        assert_eq!(report.landlock.net, LayerStatus::Off);
-        assert!(report.missing_layers().is_empty(), "off is not missing");
-    }
-
-    /// Regression for `off` skipping the drop: started as root (as a
-    /// deployment may start it in a container), the process ended up
-    /// parsing camera bytes as root. Only a root run reaches the drop;
-    /// unprivileged it keeps its own ids. The drop is per thread at the
-    /// syscall level, so it ends with this test's thread.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn off_still_drops_root_to_the_configured_ids() {
-        let started_as_root = rustix::process::geteuid().is_root();
-        let config = SandboxConfig {
-            mode: Mode::Off,
-            uid: 4242,
-            gid: 4343,
-            ..SandboxConfig::default()
-        };
-        let worker = Profile::Worker {
-            connect_ports: vec![554],
-        };
-        let report = apply(&worker, &config).unwrap();
-        assert!(!rustix::process::geteuid().is_root(), "still root");
-        let real = (
-            rustix::process::getuid().as_raw(),
-            rustix::process::getgid().as_raw(),
-        );
-        assert_eq!((report.uid, report.gid), real);
-        let dropped = (report.uid, report.gid, rustix::process::getegid().as_raw());
-        assert!(
-            !started_as_root || dropped == (4242, 4343, 4343),
-            "{dropped:?}"
-        );
-        assert_eq!(report.seccomp, LayerStatus::Off);
-    }
-
-    /// Started as root on a platform without the drop, `off` refuses to
-    /// run rather than keep root.
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn off_refuses_root_where_there_is_no_drop() {
-        let config = SandboxConfig {
-            mode: Mode::Off,
-            ..SandboxConfig::default()
-        };
-        let started_as_root = rustix::process::geteuid().is_root();
-        match apply(&Profile::Decoder, &config) {
-            Ok(report) => assert!(!started_as_root, "{report:?}"),
-            Err(err) => {
-                assert!(started_as_root, "{err}");
-                assert!(matches!(err, SandboxError::RootUnsupported), "{err}");
-            }
-        }
-    }
-
-    /// The log lines of [`apply_logs_the_profile_and_mode_then_every_layers_status`].
-    static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-
-    #[test]
-    fn apply_logs_the_profile_and_mode_then_every_layers_status() {
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(|| LOGS.make_writer())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish();
-        let config = SandboxConfig {
-            mode: Mode::Off,
-            ..SandboxConfig::default()
-        };
-        let report = tracing::subscriber::with_default(subscriber, || {
-            apply(&Profile::Decoder, &config).unwrap()
-        });
-        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
-        assert!(
-            logs.contains("applying sandbox profile=\"decoder\" mode=\"off\""),
-            "{logs}"
-        );
-        assert!(logs.contains("sandbox is off"), "{logs}");
-        let applied = format!(
-            "sandbox applied uid={} gid={} no_new_privs=false seccomp=\"off\" landlock_fs=\"off\" landlock_net=\"off\" landlock_abi=0 notes=[]",
-            report.uid, report.gid
-        );
-        assert!(logs.contains(&applied), "{logs}");
     }
 
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn other_platforms_report_every_layer_unavailable() {
-        let on = SandboxConfig {
-            mode: Mode::On,
-            ..SandboxConfig::default()
-        };
+        let on = SandboxConfig::default();
         let report = apply(&Profile::Decoder, &on).unwrap();
         assert_eq!(report.seccomp, LayerStatus::Unavailable);
         assert_eq!(report.landlock.fs, LayerStatus::Unavailable);
@@ -530,17 +309,5 @@ mod tests {
             ["seccomp", "landlock.fs", "landlock.net"]
         );
         assert_ne!(report.notes, Vec::<String>::new());
-
-        let err = apply(&Profile::Decoder, &SandboxConfig::default()).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                SandboxError::Required {
-                    layer: "sandbox",
-                    ..
-                }
-            ),
-            "{err}"
-        );
     }
 }

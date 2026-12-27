@@ -33,17 +33,12 @@ use ca_supervisor::worker::{
 };
 
 fn manager() -> WorkerManager {
-    manager_with_sandbox("off")
-}
-
-fn manager_with_sandbox(sandbox: &str) -> WorkerManager {
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("a udp socket");
     WorkerManager::new(
         WorkerConfig {
             binary: common::worker_binary(),
             log_format: "json".into(),
             log_level: "debug".into(),
-            sandbox: sandbox.into(),
             worker_threads: 1,
             worker_address_space: 1 << 30,
             max_sessions: 256,
@@ -117,7 +112,7 @@ async fn a_worker_crash_is_observed_and_contained() {
         .expect("run source");
     worker.grant_connect().await.expect("grant");
     // The crash comes right after ready; whatever reports raced ahead of it,
-    // the channel ends and the exit is by SIGABRT.
+    // the channel ends. Seccomp can stop the abort itself with SIGSYS.
     let status = loop {
         match worker.next_event().await {
             WorkerEvent::Exited(status) => break status,
@@ -143,7 +138,10 @@ async fn a_worker_crash_is_observed_and_contained() {
         }
     };
     assert!(!status.success());
-    assert_eq!(status.signal(), Some(6), "SIGABRT, got {status:?}");
+    assert!(
+        matches!(status.signal(), Some(6 | 31)),
+        "expected SIGABRT or SIGSYS, got {status:?}"
+    );
     // The supervisor side is unaffected: it can start another worker.
     let mut next = manager().spawn(&[]).expect("spawns again");
     assert!(matches!(next.next_event().await, WorkerEvent::Ready { .. }));
@@ -157,7 +155,7 @@ async fn a_worker_crash_is_observed_and_contained() {
 /// container and refuses every recording `internal_error` first.
 #[tokio::test]
 async fn a_sandboxed_worker_takes_a_recording_s_pipe_and_closes_it() {
-    let mut worker = manager_with_sandbox("on").spawn(&[]).expect("spawns");
+    let mut worker = manager().spawn(&[]).expect("spawns");
     assert!(matches!(
         worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -224,7 +222,7 @@ async fn a_sandboxed_worker_plays_rtsps_on_its_own_connection() {
     .await
     .expect("camera binds");
     let port = cam.addr().port();
-    let mut worker = manager_with_sandbox("on").spawn(&[port]).expect("spawns");
+    let mut worker = manager().spawn(&[port]).expect("spawns");
     let pid = worker.pid();
     let WorkerEvent::Ready { pid: ready, memory } = worker.next_event().await else {
         panic!("ready expected");
@@ -287,7 +285,7 @@ async fn a_sandboxed_worker_receives_rtsp_media_over_udp() {
         .await
         .expect("camera binds");
     let port = cam.addr().port();
-    let mut worker = manager_with_sandbox("on").spawn(&[port]).expect("spawns");
+    let mut worker = manager().spawn(&[port]).expect("spawns");
     assert!(matches!(
         worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -354,9 +352,7 @@ async fn play_http_in_sandbox(
     url: String,
     options: String,
 ) {
-    let mut worker = manager_with_sandbox("on")
-        .spawn(&[server.addr().port()])
-        .expect("spawns");
+    let mut worker = manager().spawn(&[server.addr().port()]).expect("spawns");
     assert!(matches!(
         worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -449,7 +445,7 @@ async fn a_sandboxed_worker_records_a_recording_into_its_pipe() {
         .expect("server binds");
     serve_live(&server);
     let port = server.addr().port();
-    let mut worker = manager_with_sandbox("on").spawn(&[port]).expect("spawns");
+    let mut worker = manager().spawn(&[port]).expect("spawns");
     assert!(matches!(
         worker.next_event().await,
         WorkerEvent::Ready { .. }

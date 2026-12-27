@@ -278,11 +278,6 @@ async fn interop(transport: Transport, audio: Audio) {
             "off",
             "--socket",
             socket.to_str().unwrap(),
-            // The test binary is dynamic, and Landlock checks `execute` on
-            // its loader too; the sandbox is covered on the static build
-            // (`ctl.rs`, `mise run test-musl`).
-            "--sandbox",
-            "off",
             "--log-format",
             "json",
         ],
@@ -395,11 +390,6 @@ async fn mediamtx_rfc2326_10_7_a_failed_udp_attempt_is_torn_down() {
             "off",
             "--socket",
             socket.to_str().unwrap(),
-            // The test binary is dynamic, and Landlock checks `execute` on
-            // its loader too; the sandbox is covered on the static build
-            // (`ctl.rs`, `mise run test-musl`).
-            "--sandbox",
-            "off",
             "--log-format",
             "json",
         ],
@@ -514,10 +504,7 @@ mod http {
     /// The daemon's log message for each attempt at an HTTP source.
     const FETCHING: &str = "http: fetching the source";
 
-    /// A daemon with its control connection, sandboxed in `on` mode: the
-    /// interop runs check the media path under every layer the host
-    /// offers, on hosts that may lack one (the default, `require`, would
-    /// refuse there).
+    /// Starts the sandboxed daemon and connects to its control socket.
     async fn daemon(test: &str) -> (Daemon, Arc<Control>) {
         let dir = socket_dir(&format!("interop-{test}"));
         let socket = dir.join("ca-server.sock");
@@ -529,8 +516,6 @@ mod http {
                 "off",
                 "--socket",
                 socket.to_str().unwrap(),
-                "--sandbox",
-                "on",
                 "--log-format",
                 "json",
             ],
@@ -869,11 +854,6 @@ mod recording {
                 "off",
                 "--socket",
                 socket.to_str().unwrap(),
-                // The test binary is dynamic, and Landlock checks `execute`
-                // on its loader too; the sandbox makes a recording in
-                // `worker.rs`.
-                "--sandbox",
-                "off",
                 "--log-format",
                 "json",
             ],

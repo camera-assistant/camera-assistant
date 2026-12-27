@@ -75,7 +75,7 @@ pub(crate) fn ca_server() -> Command {
 ///
 /// The file goes beside the run's own profiles under a name of its own
 /// ([`profile_prefix`]), created here writable by everyone: a process
-/// started as root drops to an unprivileged uid, sandbox off included,
+/// started as root drops to an unprivileged uid
 /// before it writes the profile at exit.
 pub(crate) fn profile_file() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -92,9 +92,8 @@ pub(crate) fn profile_file() -> Option<PathBuf> {
 /// the test's pid and a counter. Not the run's own pattern: its `%m` merges
 /// profiles online, locking and mapping the file at exit, which the
 /// sandbox's seccomp filter does not allow, so a sandboxed process would
-/// die of `SIGSYS` instead of exiting 0. A sandboxed process cannot write
-/// its file either (Landlock), but that fails with a line on stderr and
-/// leaves the file empty, which `llvm-profdata` skips.
+/// die of `SIGSYS` instead of exiting 0. Instrumented children get write access only to the
+/// profile the harness creates for them.
 #[expect(
     clippy::disallowed_methods,
     reason = "the coverage run's profile path, not configuration of the binary under test"
@@ -111,7 +110,8 @@ fn profile_prefix() -> Option<PathBuf> {
 /// with an empty environment, as in production, so under a coverage run
 /// this is a script that gives each worker a profile file as
 /// [`profile_file`] does, named after its pid, and `exec`s the binary (same
-/// pid, same exit status); otherwise the binary itself.
+/// pid, same exit status); otherwise the binary itself. Logging to a regular
+/// file keeps the worker's file-size limit from blocking its profile write.
 pub(crate) fn worker_binary() -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let binary = Path::new(env!("CARGO_BIN_EXE_ca-server"));
@@ -131,7 +131,7 @@ pub(crate) fn worker_binary() -> PathBuf {
             "#!/bin/sh\n\
              profile='{prefix}-'$$'.profraw'\n\
              : > \"$profile\" && chmod 666 \"$profile\"\n\
-             LLVM_PROFILE_FILE=\"$profile\" exec '{binary}' \"$@\"\n"
+             LLVM_PROFILE_FILE=\"$profile\" exec '{binary}' \"$@\" 2>\"$profile.log\"\n"
         ),
     )
     .expect("worker script written");

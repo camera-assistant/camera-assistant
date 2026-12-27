@@ -65,9 +65,11 @@ description = "Every check: all prek hooks on all files (CI's Check job); the te
 run = "prek run --all-files --stage manual --show-diff-on-failure"
 
 [tasks.test]
-description = "The tests, as CI runs them (Linux only): nextest on the host target, then the doctests"
+description = "Host tests and doctests, with static musl for server integration tests"
 run = [
-  "scripts/nextest.sh --no-tests=warn",
+  # Landlock allows execution of the server alone. A dynamic worker would also need its loader.
+  "scripts/nextest.sh --no-tests=warn -E 'not (package(ca-server) & kind(test))'",
+  "CA_NEXTEST_TARGET=\"$(uname -m)-unknown-linux-musl\" scripts/nextest.sh -E 'package(ca-server) & kind(test)'",
   "cargo test --workspace --all-features --locked --doc",
 ]
 
@@ -140,7 +142,7 @@ fi
 [ "${usage_in_place:-false}" != true ] || set -- "$@" --in-place
 # 240 s: nextest ends a hung test after 180 s (.config/nextest.toml), with room for the run around it.
 [ "${usage_skip_baseline:-false}" != true ] || set -- "$@" --baseline=skip --timeout 240
-cargo mutants --workspace --all-features --test-tool nextest "$@"
+CARGO_BUILD_TARGET="$(uname -m)-unknown-linux-musl" cargo mutants --workspace --all-features --test-tool nextest "$@"
 """
 
 [tasks.mutants-cache]
@@ -151,7 +153,7 @@ description = "The Mutants jobs' build: each package's tests built alone, as car
 run = """
 for manifest in crates/*/Cargo.toml; do
   case "$manifest" in crates/ca-testing/*) continue ;; esac
-  cargo nextest run --no-run --all-features --manifest-path "$manifest"
+  cargo nextest run --target "$(uname -m)-unknown-linux-musl" --no-run --all-features --manifest-path "$manifest"
 done
 """
 
@@ -172,7 +174,7 @@ run = "python3 tests/rtsp/serve.py"
 
 [tasks.interop]
 description = "The daemon against MediaMTX with ffmpeg publishing: RTSP over TCP and UDP, video only and with AAC, PCMU and Opus; HLS with MPEG-TS and fMP4 segments, low-latency and over HTTPS with a pinned certificate; and ffmpeg's raw MPEG-TS over HTTP (the ignored `mediamtx_` and `ffmpeg_` tests); event recordings of MediaMTX's stream (H.264 with AAC, Opus, PCMU and G.722, H.265, a publisher restart inside a recording) checked by ffprobe, which decodes every frame (the ignored `mediamtx_iso14496_12_recording_` tests); an LL-HLS session read by ffmpeg as plain HLS, H.264 with AAC and with Opus, and decoded by ffprobe (the ignored `mediamtx_hls_ll_` tests); and ffprobe reading the recording muxer's fixtures (the ignored `ffprobe_` tests); and a real Prometheus scraping `GET /v0/metrics` over mutual TLS with an openssl-made P-256 client certificate, in OpenMetrics and in the Prometheus text format, a certificate never enrolled refused (the ignored `prometheus_` test)"
-run = "scripts/nextest.sh -E 'binary_id(ca-server::interop) | binary_id(ca-server::metrics) | binary_id(ca-mux::fixtures)' --run-ignored only --no-tests=fail mediamtx_ ffmpeg_ ffprobe_ prometheus_"
+run = "CA_NEXTEST_TARGET=\"$(uname -m)-unknown-linux-musl\" scripts/nextest.sh -E 'binary_id(ca-server::interop) | binary_id(ca-server::metrics) | binary_id(ca-mux::fixtures)' --run-ignored only --no-tests=fail mediamtx_ ffmpeg_ ffprobe_ prometheus_"
 
 [tasks.load]
 description = "The load generator: N fake cameras x M headless viewers against a release daemon; report in target/load-report.json"

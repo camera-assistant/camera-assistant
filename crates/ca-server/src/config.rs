@@ -15,7 +15,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use ca_core::fingerprint::Fingerprint;
-use ca_sandbox::{Mode, SandboxConfig};
+use ca_sandbox::SandboxConfig;
 use ca_supervisor::{
     AdvertisedAddress, ControlTls, DEFAULT_CONNECT_CONCURRENCY, HlsLimits, Limits, LiveLimits,
     MAX_ADVERTISED, RecordingLimits, SHUTDOWN_BUDGET,
@@ -311,8 +311,6 @@ struct FileConfig {
     /// `[metrics]`.
     #[serde(default)]
     metrics: MetricsFile,
-    /// `sandbox`.
-    sandbox: Option<Mode>,
     /// `[webrtc]`.
     #[serde(default)]
     webrtc: WebrtcFile,
@@ -995,7 +993,6 @@ pub(crate) fn load(
     let own_gid = rustix::process::getgid().as_raw();
     let state_owner = state_owner(starting_uid, (uid, gid), own_gid);
     let control_tls = r.control(args, file.data_dir, file.control, file.metrics, state_owner)?;
-    let mode = r.pick("sandbox", "sandbox", args.sandbox, file.sandbox, SANDBOX);
     let udp_listen = r.pick(
         "webrtc.udp_listen",
         "webrtc_udp_listen",
@@ -1030,7 +1027,8 @@ pub(crate) fn load(
 
     let settings = Settings {
         sandbox: SandboxConfig {
-            mode,
+            #[cfg(coverage)]
+            profile_file: profile_file(),
             uid,
             gid,
             worker_address_space: limits.worker_address_space,
@@ -1066,9 +1064,15 @@ const fn state_owner(starting_uid: u32, drop_to: (u32, u32), own_gid: u32) -> (u
     }
 }
 
-/// The default of `sandbox`: the sandbox crate's, `require`, so a host
-/// without every layer refuses to start unless `on` is chosen.
-const SANDBOX: Mode = Mode::Require;
+/// LLVM writes the instrumented child's counters to this file at exit.
+#[cfg(coverage)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the instrumented binary reads its own LLVM output path at startup"
+)]
+pub(crate) fn profile_file() -> Option<PathBuf> {
+    std::env::var_os("LLVM_PROFILE_FILE").map(PathBuf::from)
+}
 
 /// The default of `webrtc.udp_listen` and `webrtc.tcp_listen`: dual-stack,
 /// port 30415. IANA has not assigned it (30401–30831 are unassigned), it
@@ -1149,12 +1153,6 @@ mod tests {
         assert_eq!(
             settings.supervisor.allow_uid,
             rustix::process::getuid().as_raw()
-        );
-        assert_eq!(settings.sandbox.mode, Mode::Require);
-        assert_eq!(SANDBOX, Mode::default(), "the sandbox crate's default");
-        assert_eq!(
-            source_of(&provenance, "sandbox"),
-            ("require".into(), Source::Default)
         );
         assert_eq!((settings.sandbox.uid, settings.sandbox.gid), (65534, 65534));
         assert_eq!(settings.log.format, LogFormat::Json);
@@ -1775,7 +1773,7 @@ mod tests {
         let path = dir.join("ca-server.toml");
         std::fs::write(
             &path,
-            "socket = \"/from/file.sock\"\nsandbox = \"off\"\n[webrtc]\ntcp_listen = \"off\"\n[limits]\nmax_streams = 4\n[stream]\nlinger_ms = 1234\n[sources]\nconnect_concurrency = 2\n[log]\nformat = \"text\"\nlevel = \"debug\"\n",
+            "socket = \"/from/file.sock\"\n[webrtc]\ntcp_listen = \"off\"\n[limits]\nmax_streams = 4\n[stream]\nlinger_ms = 1234\n[sources]\nconnect_concurrency = 2\n[log]\nformat = \"text\"\nlevel = \"debug\"\n",
         )
         .unwrap();
         let config = path.to_str().unwrap();
@@ -1789,7 +1787,6 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(settings.supervisor.socket, PathBuf::from("/from/file.sock"));
-        assert_eq!(settings.sandbox.mode, Mode::Off);
         assert_eq!(settings.supervisor.tcp_listen, None);
         assert_eq!(settings.supervisor.limits.max_streams, 4);
         assert_eq!(settings.supervisor.linger, Duration::from_millis(42));
@@ -1987,6 +1984,9 @@ mod tests {
         assert!(err.to_string().contains("missing.toml"));
 
         let typo = dir.join("typo.toml");
+        std::fs::write(&typo, "sandbox = \"off\"\n").unwrap();
+        let err = resolve(&["ca-server", "serve", "--config", typo.to_str().unwrap()]).unwrap_err();
+        assert!(err.to_string().contains("unknown field `sandbox`"), "{err}");
         std::fs::write(&typo, "sockett = \"/x\"\n").unwrap();
         let err = resolve(&["ca-server", "serve", "--config", typo.to_str().unwrap()]).unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }), "{err}");

@@ -9,7 +9,6 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 use ca_core::fingerprint::Fingerprint;
-use ca_sandbox::Mode;
 use ca_supervisor::AdvertisedAddress;
 use clap::{Args, Parser, Subcommand};
 
@@ -86,11 +85,6 @@ pub(crate) struct WorkerArgs {
     #[arg(long, value_name = "LEVEL", default_value = "info")]
     pub(crate) log_level: String,
 
-    /// Process isolation, as for `serve`, whose effective mode the
-    /// supervisor always passes; the default is `serve`'s too.
-    #[arg(long, value_name = "on|require|off", default_value = "require")]
-    pub(crate) sandbox: Mode,
-
     /// Tokio threads.
     #[arg(long, value_name = "N", default_value_t = 2)]
     pub(crate) worker_threads: usize,
@@ -157,13 +151,11 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "CA_SOCKET", value_name = "PATH")]
     pub(crate) socket: Option<PathBuf>,
 
-    /// Numeric uid to drop to after binding, when started as root, in every
-    /// sandbox mode.
+    /// Numeric uid to drop to after binding, when started as root.
     #[arg(long, env = "CA_USER", value_name = "UID")]
     pub(crate) user: Option<u32>,
 
-    /// Numeric gid to drop to after binding, when started as root, in every
-    /// sandbox mode.
+    /// Numeric gid to drop to after binding, when started as root.
     #[arg(long, env = "CA_GROUP", value_name = "GID")]
     pub(crate) group: Option<u32>,
 
@@ -206,13 +198,6 @@ pub(crate) struct ServeArgs {
     /// access (mode 0700 or stricter).
     #[arg(long, env = "CA_DATA_DIR", value_name = "PATH")]
     pub(crate) data_dir: Option<PathBuf>,
-
-    /// Process isolation: `require`, the default (refuse to start without
-    /// every layer: seccomp, Landlock's filesystem and TCP rules), `on`
-    /// (best effort: what the kernel lacks is reported) or `off` (debugging
-    /// only: no Landlock or seccomp; the privilege drop still happens).
-    #[arg(long, env = "CA_SANDBOX", value_name = "on|require|off")]
-    pub(crate) sandbox: Option<Mode>,
 
     /// The shared WebRTC UDP socket, dual-stack.
     #[arg(long, env = "CA_WEBRTC_UDP_LISTEN", value_name = "ADDR")]
@@ -421,8 +406,6 @@ mod tests {
                 "serve",
                 "--socket",
                 "/run/ca-server.sock",
-                "--sandbox",
-                "require",
                 "--webrtc-tcp-listen",
                 "off",
                 "--log-format",
@@ -434,7 +417,6 @@ mod tests {
             args.socket.as_deref(),
             Some(std::path::Path::new("/run/ca-server.sock"))
         );
-        assert_eq!(args.sandbox, Some(Mode::Require));
         assert_eq!(args.webrtc_tcp_listen, Some(TcpListen::Off));
         assert_eq!(args.log_format, Some(LogFormat::Text));
     }
@@ -447,8 +429,6 @@ mod tests {
                 "worker",
                 "--log-format",
                 "text",
-                "--sandbox",
-                "off",
                 "--worker-threads",
                 "3",
                 "--max-sessions",
@@ -460,7 +440,6 @@ mod tests {
         );
         assert_eq!(args.log_format, LogFormat::Text);
         assert_eq!(args.log_level, "info");
-        assert_eq!(args.sandbox, Mode::Off);
         assert_eq!(args.worker_threads, 3);
         assert_eq!(args.max_sessions, 32);
         assert_eq!(
@@ -470,7 +449,6 @@ mod tests {
         assert_eq!(args.connect_ports, [554, 80]);
         let bare: WorkerArgs = args_of(&["ca-server", "worker"], "worker");
         assert_eq!(bare.connect_ports, Vec::<u16>::new());
-        assert_eq!(bare.sandbox, Mode::Require);
         assert_eq!(bare.max_sessions, 256);
         // A worker started by hand holds the daemon's default recording limits.
         assert_eq!(
@@ -821,8 +799,8 @@ mod tests {
 
     #[test]
     fn bad_values_are_rejected() {
-        let err = Cli::try_parse_from(["ca-server", "serve", "--sandbox", "loud"]).unwrap_err();
-        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        let err = Cli::try_parse_from(["ca-server", "serve", "--sandbox", "off"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
         let err = Cli::try_parse_from(["ca-server", "serve", "--webrtc-tcp-listen", "nowhere"])
             .unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);

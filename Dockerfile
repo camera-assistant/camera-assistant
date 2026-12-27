@@ -10,7 +10,7 @@
 #   podman run -d --name ca-server --read-only --cap-drop=all --security-opt=no-new-privileges \
 #     --tmpfs /run/camera-assistant:rw,mode=0700,U -v ca-data:/data \
 #     -p 30415:30415/udp -p 30415:30415/tcp -p 18557:18557/tcp \
-#     -e CA_WEBRTC_ADVERTISE=<the host's LAN address> -e CA_SANDBOX=require \
+#     -e CA_WEBRTC_ADVERTISE=<the host's LAN address> \
 #     -e CA_CONTROL_LISTEN='[::]:18557' --pids-limit=512 --memory=1g \
 #     ghcr.io/<owner>/ca-server:<version>@sha256:<digest>
 #   podman logs ca-server              # the first client's pairing code

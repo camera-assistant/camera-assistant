@@ -43,10 +43,10 @@ To build outside the container, you need Linux and [mise](https://mise.jdx.dev/)
 cargo fmt --all --check
 cargo clippy --workspace --exclude ca-fuzz --all-targets --all-features --locked -- -D warnings
 mise run test-musl
-cargo build --release --locked --bin ca-server
+cargo build --release --locked --bin ca-server --target "$(uname -m)-unknown-linux-musl"
 ```
 
-The server binary is then in `target/release/ca-server`. [AGENTS.md](AGENTS.md) lists the other checks.
+Run `target/$(uname -m)-unknown-linux-musl/release/ca-server` on x86-64 or AArch64 Linux. The supervisor grants Landlock execute permission only to its own binary, so workers need the static musl build. A dynamically linked GNU build also needs permission to execute its loader. [AGENTS.md](AGENTS.md) lists the other checks.
 
 ## License
 

@@ -4,8 +4,8 @@
 //!
 //! On Linux from `/proc` (proc(5)): `/proc/<pid>/stat` is readable for
 //! every process of the user, a sandboxed (non-dumpable) worker included;
-//! `/proc/<pid>/fd` only for a dumpable one, so a sandboxed daemon reports
-//! no descriptor counts. Elsewhere (macOS, development only) CPU time and
+//! the size of `/proc/<pid>/fd` gives its open descriptor count even when
+//! listing the directory is forbidden. Elsewhere (macOS, development only) CPU time and
 //! RSS come from `ps(1)`, the one portable way to another process's
 //! figures without `unsafe`; there are no descriptor counts.
 
@@ -92,14 +92,27 @@ mod platform {
 
     use super::{Figures, parse_proc_stat};
 
+    /// `proc_pid_fd(5)`: prefer stat for non-dumpable processes. Older kernels
+    /// return zero, so count entries if readable. Reject partial listings.
+    pub(super) fn descriptor_count(path: &str, size: Option<u64>) -> Option<u64> {
+        size.filter(|count| *count > 0).or_else(|| {
+            std::fs::read_dir(path)
+                .ok()?
+                .try_fold(0_u64, |count, entry| {
+                    entry.ok()?;
+                    count.checked_add(1)
+                })
+                .filter(|count| *count > 0)
+        })
+    }
+
     /// Reads `/proc/<pid>/stat` and counts `/proc/<pid>/fd`.
     pub(super) fn figures(pid: u32) -> Figures {
         let cpu = std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
             .and_then(|stat| parse_proc_stat(&stat, rustix::param::clock_ticks_per_second()));
-        let fds = std::fs::read_dir(format!("/proc/{pid}/fd"))
-            .ok()
-            .map(|entries| u64::try_from(entries.count()).unwrap_or(u64::MAX));
+        let path = format!("/proc/{pid}/fd");
+        let fds = descriptor_count(&path, std::fs::metadata(&path).ok().map(|m| m.len()));
         Figures {
             cpu,
             rss_bytes: None,
@@ -183,6 +196,15 @@ mod tests {
         assert_eq!(parse_ps("0:01.50"), None);
         assert_eq!(parse_ps("x:01 1"), None);
         assert_eq!(parse_ps("0:01 kib"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn descriptor_count_falls_back_to_a_readable_directory() {
+        use super::platform::descriptor_count;
+        assert!(descriptor_count("/proc/self/fd", Some(0)).is_some_and(|n| n > 2));
+        assert_eq!(descriptor_count("/proc/0/fd", Some(12)), Some(12));
+        assert_eq!(descriptor_count("/proc/0/fd", None), None);
     }
 
     #[test]

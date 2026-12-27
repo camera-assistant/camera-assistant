@@ -22,7 +22,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use ca_sandbox::{LayerStatus, Mode, Profile, SandboxConfig, SandboxReport, StateDir};
+use ca_sandbox::{LayerStatus, Profile, SandboxConfig, SandboxReport, StateDir};
 use rustix::net::{
     RecvAncillaryBuffer, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
 };
@@ -49,16 +49,6 @@ const NICE_PROBE: &str = "CA_SANDBOX_NICE_PROBE";
 /// `SIGSYS`, without pulling libc into the test.
 const SIGSYS: i32 = 31;
 
-/// The default settings in `on` mode: each probe checks what the layers
-/// this kernel enforces deny, and must run on one without every layer too,
-/// where the default, `require`, would refuse.
-fn best_effort() -> SandboxConfig {
-    SandboxConfig {
-        mode: Mode::On,
-        ..SandboxConfig::default()
-    }
-}
-
 /// The child: sandbox itself as a worker, print the report, then try to
 /// read a file and to run a program.
 #[test]
@@ -73,7 +63,8 @@ fn probe_child() {
     let profile = Profile::Worker {
         connect_ports: vec![554],
     };
-    let report = ca_sandbox::apply(&profile, &best_effort()).expect("worker profile applies");
+    let report =
+        ca_sandbox::apply(&profile, &SandboxConfig::default()).expect("worker profile applies");
     println!(
         "{}",
         serde_json::to_string(&report).expect("report serializes")
@@ -103,7 +94,8 @@ fn nice_probe_child() {
     let profile = Profile::Worker {
         connect_ports: vec![554],
     };
-    let report = ca_sandbox::apply(&profile, &best_effort()).expect("worker profile applies");
+    let report =
+        ca_sandbox::apply(&profile, &SandboxConfig::default()).expect("worker profile applies");
     println!(
         "{}",
         serde_json::to_string(&report).expect("report serializes")
@@ -195,7 +187,8 @@ fn supervisor_probe_child() {
             fd,
         }),
     };
-    let report = ca_sandbox::apply(&profile, &best_effort()).expect("supervisor profile applies");
+    let report =
+        ca_sandbox::apply(&profile, &SandboxConfig::default()).expect("supervisor profile applies");
     println!(
         "{}",
         serde_json::to_string(&report).expect("report serializes")
@@ -228,7 +221,7 @@ fn supervisor_probe_child() {
     let worker = Profile::Worker {
         connect_ports: vec![camera_port],
     };
-    let report = ca_sandbox::apply(&worker, &best_effort())
+    let report = ca_sandbox::apply(&worker, &SandboxConfig::default())
         .expect("worker profile applies under the supervisor's");
     println!(
         "worker:{}",
@@ -279,7 +272,8 @@ fn escape_probe_child() {
     let profile = Profile::Worker {
         connect_ports: vec![554],
     };
-    let report = ca_sandbox::apply(&profile, &best_effort()).expect("worker profile applies");
+    let report =
+        ca_sandbox::apply(&profile, &SandboxConfig::default()).expect("worker profile applies");
     println!(
         "{}",
         serde_json::to_string(&report).expect("report serializes")
@@ -382,7 +376,8 @@ fn shared_probe_child() {
     let profile = Profile::Worker {
         connect_ports: vec![554],
     };
-    let report = ca_sandbox::apply(&profile, &best_effort()).expect("worker profile applies");
+    let report =
+        ca_sandbox::apply(&profile, &SandboxConfig::default()).expect("worker profile applies");
     println!(
         "{}",
         serde_json::to_string(&report).expect("report serializes")
@@ -468,6 +463,7 @@ fn run_probe(
         .find(|line| line.starts_with('{'))
         .unwrap_or_else(|| panic!("no report in child output\nstdout: {stdout}\nstderr: {stderr}"));
     let report: SandboxReport = serde_json::from_str(report_line).expect("report parses");
+    assert!(report.no_new_privs);
     (report, stdout, stderr, status)
 }
 
@@ -514,7 +510,6 @@ fn a_supervisor_can_spawn_and_neither_it_nor_its_workers_bind_a_tcp_port() {
         std::fs::remove_dir_all(dir).expect("the probe's state directories");
     }
     assert!(status.success(), "stdout: {stdout}\nstderr: {stderr}");
-    assert_eq!(report.mode, Mode::On);
     assert!(report.no_new_privs);
     assert!(
         stdout.contains("null_write:Ok(())"),
@@ -564,7 +559,6 @@ fn a_supervisor_can_spawn_and_neither_it_nor_its_workers_bind_a_tcp_port() {
 #[test]
 fn a_worker_cannot_read_files_or_spawn_processes() {
     let (report, stdout, stderr, status) = run_probe("probe_child", PROBE, "1");
-    assert_eq!(report.mode, Mode::On);
     assert!(report.no_new_privs);
     assert_eq!(
         report.landlock.abi > 0,
@@ -645,8 +639,8 @@ fn a_worker_cannot_fill_memory_outside_its_address_space() {
 fn setrlimit2_a_worker_cannot_write_a_regular_file() {
     let (report, stdout, stderr, status) =
         run_probe("escape_probe_child", ESCAPE_PROBE, "write_file");
+    assert!(report.no_new_privs);
     let context = format!("{status}\nstdout: {stdout}\nstderr: {stderr}");
-    assert_eq!(report.mode, Mode::On, "{context}");
     assert!(stdout.contains("nofile:Some(256)"), "{context}");
     assert!(
         stdout.contains("fsize_limit:(Some(0), Some(0))"),
@@ -705,13 +699,13 @@ fn a_worker_and_every_thread_it_starts_run_at_a_lower_priority() {
         .find(|line| line.starts_with('{'))
         .unwrap_or_else(|| panic!("no report\n{context}"));
     let report: SandboxReport = serde_json::from_str(report_line).expect("report parses");
-    assert_eq!(report.mode, Mode::On);
+    assert!(report.no_new_privs);
     assert_eq!(nices, [expected, expected], "{context}");
 }
 
 /// The prefix of an escape probe act that the child tries with the seccomp
 /// layer unavailable, as under a container profile that refuses
-/// seccomp(2): the worker profile applies in `on` mode and reports it.
+/// seccomp(2): the worker profile applies and reports it.
 const WITHOUT_SECCOMP: &str = "without-seccomp:";
 
 /// A filter on the calling thread that answers seccomp(2) with `EPERM`,
@@ -735,7 +729,7 @@ fn refuse_seccomp() {
 
 /// Regression for SBX-25: a worker could undo its lower priority. Under
 /// its allowlist `setpriority` ends it with `SIGSYS`. Without the seccomp
-/// layer, which `on` mode only reports, the dropped uid is refused all the
+/// layer, which the worker reports, the dropped uid is refused all the
 /// same: its `RLIMIT_NICE` is 0 (setpriority(2), getrlimit(2)). At the
 /// default limit of 0 this holds without the pin as well; CI's Sandbox
 /// isolation job starts its container with `--ulimit nice=20:20` and checks

@@ -96,8 +96,6 @@ fn daemon(test: &str, args: &[&str], env: &[(&str, &str)]) -> (Daemon, SocketDir
         "off",
         "--socket",
         socket.to_str().expect("utf-8 path"),
-        "--sandbox",
-        "off",
         "--log-format",
         "json",
     ];
@@ -430,8 +428,6 @@ async fn rfc9112_7_1_two_recordings_of_one_stream_come_whole_over_the_socket_and
             "off",
             "--socket",
             socket.to_str().expect("utf-8 path"),
-            "--sandbox",
-            "off",
             "--log-format",
             "json",
             "--control-listen",

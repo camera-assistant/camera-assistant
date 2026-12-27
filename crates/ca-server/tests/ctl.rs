@@ -105,7 +105,7 @@ fn check_info(socket: &Path) {
         0
     };
     assert_eq!(info["limits"]["max_recordings"], max_recordings);
-    assert_eq!(info["sandbox"]["mode"], "off");
+    assert!(info["sandbox"].get("mode").is_none());
     assert_ne!(info["build"]["target"].as_str().unwrap(), "");
     // The fake and the RTSP source declare a backchannel (the ONVIF one,
     // ONVIF Streaming Specification §5.3) and the build carries the
@@ -344,8 +344,6 @@ fn ctl_round_trips_over_the_socket_of_a_running_daemon() {
             "127.0.0.1:0",
             "--socket",
             socket_str,
-            "--sandbox",
-            "off",
             "--linger-ms",
             "100",
             "--log-format",
@@ -403,8 +401,7 @@ fn ctl_round_trips_over_the_socket_of_a_running_daemon() {
     assert_eq!(code, Some(0), "clean exit\n{}", rest.join("\n"));
 }
 
-/// Regression for SBX-1 (reproduced 2026-10-07 on Linux 7.0): under
-/// `--sandbox on` the supervisor's Landlock domain, which its workers
+/// Regression for SBX-1 (reproduced 2026-10-07 on Linux 7.0): the supervisor's Landlock domain, which its workers
 /// inherit, denied the `/dev/null` a spawn opens, so no worker started,
 /// and denied every TCP `bind`, so no `rtsp` worker could bind its loopback
 /// relay; its seccomp filter killed the supervisor at `pidfd_open` and,
@@ -440,8 +437,6 @@ async fn a_sandboxed_supervisor_spawns_workers_that_go_live() {
             "127.0.0.1:0",
             "--socket",
             socket.to_str().expect("utf-8 path"),
-            "--sandbox",
-            "on",
             "--log-format",
             "json",
         ],
@@ -449,7 +444,7 @@ async fn a_sandboxed_supervisor_spawns_workers_that_go_live() {
     );
     daemon.wait_for("\"event\":\"ready\"");
     let info = ok(&socket, &["info"]);
-    assert_eq!(info["sandbox"]["mode"], "on", "{info}");
+    assert!(info["sandbox"].get("mode").is_none());
     assert_eq!(info["sandbox"]["no_new_privs"], true, "{info}");
 
     let url = cam.url();
@@ -507,8 +502,6 @@ fn daemon_at(test: &str, level: &str, env: &[(&str, &str)]) -> (SocketDir, Daemo
             "127.0.0.1:0",
             "--socket",
             socket.to_str().expect("utf-8 path"),
-            "--sandbox",
-            "off",
             "--log-level",
             level,
         ],

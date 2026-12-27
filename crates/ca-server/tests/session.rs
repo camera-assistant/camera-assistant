@@ -68,12 +68,8 @@ struct FrontDoor {
     worker: Worker,
 }
 
-fn front_door() -> FrontDoor {
-    front_door_with("off", &[])
-}
-
-/// [`front_door`] with a worker in `sandbox` mode, allowed TCP to `ports`.
-fn front_door_with(sandbox: &str, ports: &[u16]) -> FrontDoor {
+/// Start a worker with TCP access to the test camera.
+fn front_door(cam: &FakeCamera) -> FrontDoor {
     let bound = bind_udp("127.0.0.1:0".parse().unwrap()).expect("the shared socket");
     let demux = Demux::start(
         Arc::clone(&bound.socket),
@@ -87,7 +83,6 @@ fn front_door_with(sandbox: &str, ports: &[u16]) -> FrontDoor {
             binary: PathBuf::from(env!("CARGO_BIN_EXE_ca-server")),
             log_format: "json".into(),
             log_level: "debug".into(),
-            sandbox: sandbox.into(),
             // The daemon's default (`limits.worker_threads`): with one thread
             // the camera's ingest and the session's egress share it, and on
             // GitHub's runners the session fell behind a 2.5 MB keyframe
@@ -101,7 +96,7 @@ fn front_door_with(sandbox: &str, ports: &[u16]) -> FrontDoor {
         Some(bound.socket),
         clock(),
     );
-    let worker = manager.spawn(ports).expect("spawns");
+    let worker = manager.spawn(&[cam.addr().port()]).expect("spawns");
     FrontDoor {
         local: bound.local,
         demux,
@@ -212,7 +207,7 @@ async fn run_camera_with(door: &mut FrontDoor, cam: &FakeCamera, options: &str) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_viewer_gets_h264_from_the_fake_camera_through_a_worker() {
-    viewer_gets_h264("off").await;
+    viewer_gets_h264().await;
 }
 
 /// Regression for SBX-4 and WRK-8: the same session through a worker under
@@ -223,21 +218,21 @@ async fn a_viewer_gets_h264_from_the_fake_camera_through_a_worker() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sandboxed_worker_plays_a_session_on_the_shared_socket() {
-    viewer_gets_h264("on").await;
+    viewer_gets_h264().await;
 }
 
-/// One viewer's H.264 session through a worker in `sandbox` mode: the
+/// One viewer's H.264 session through a sandboxed worker: the
 /// answer, the candidates, the packets, an orientation change, the close
 /// and a clean exit.
 #[expect(
     clippy::cognitive_complexity,
     reason = "one session's whole life in order, as the test it was written as"
 )]
-async fn viewer_gets_h264(sandbox: &str) {
+async fn viewer_gets_h264() {
     let cam = FakeCamera::start(CameraConfig::default(), clock())
         .await
         .expect("camera");
-    let mut door = front_door_with(sandbox, &[cam.addr().port()]);
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -415,7 +410,10 @@ async fn viewer_gets_h264(sandbox: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_are_refused_with_a_code_when_they_cannot_start() {
-    let mut door = front_door();
+    let cam = FakeCamera::start(CameraConfig::default(), clock())
+        .await
+        .expect("camera");
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -431,9 +429,6 @@ async fn sessions_are_refused_with_a_code_when_they_cannot_start() {
         closed(&mut door.worker).await,
         ("early".to_owned(), "source_not_live".to_owned())
     );
-    let cam = FakeCamera::start(CameraConfig::default(), clock())
-        .await
-        .expect("camera");
     run_camera(&mut door, &cam).await;
     // An offer with neither video nor audio.
     let nothing = viewer.offer().replace("m=video", "m=text");
@@ -554,7 +549,7 @@ async fn a_session_survives_a_camera_reconnect_and_its_clock_continues() {
     )
     .await
     .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -692,7 +687,7 @@ async fn the_daemon_adds_little_latency_and_never_waits_for_a_whole_frame() {
     )
     .await
     .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -785,7 +780,7 @@ async fn abs_capture_time_carries_the_clock_maps_capture_time_to_the_viewer() {
     )
     .await
     .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -918,7 +913,6 @@ async fn two_sessions_on_one_stream_send_every_datagram() {
             binary: PathBuf::from(env!("CARGO_BIN_EXE_ca-server")),
             log_format: "json".into(),
             log_level: "info".into(),
-            sandbox: "off".into(),
             worker_threads: 2,
             worker_address_space: 1 << 30,
             max_sessions: 256,
@@ -928,7 +922,7 @@ async fn two_sessions_on_one_stream_send_every_datagram() {
         Some(bound.socket),
         clock(),
     );
-    let worker = manager.spawn(&[]).expect("spawns");
+    let worker = manager.spawn(&[cam.addr().port()]).expect("spawns");
     let mut door = FrontDoor {
         local: bound.local,
         demux,
@@ -1034,7 +1028,7 @@ async fn a_viewer_gets_pcmu_audio_in_sync_with_video() {
     )
     .await
     .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -1119,7 +1113,7 @@ async fn rfc8829_5_3_1_a_video_first_session_answers_audio_inactive_and_plays_vi
     )
     .await
     .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -1214,7 +1208,7 @@ async fn a_viewer_gets_opus_from_an_aac_camera_in_sync_with_video_by_ebu_r37() {
     )
     .await
     .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -1367,7 +1361,7 @@ async fn h265_camera_plays_and_refuses(
     )
     .await
     .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -1482,7 +1476,7 @@ async fn libwebrtc_assembles_every_picture_after_a_keyframe_that_arrives_slowly(
     let cam = FakeCamera::start(duo_shaped_camera(), clock())
         .await
         .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -1579,7 +1573,7 @@ async fn h265_7_4_2_4_4_parameter_sets_between_slice_segments_never_reach_the_br
     )
     .await
     .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -1671,7 +1665,7 @@ async fn libwebrtc_max_frame_packets_a_larger_keyframe_is_sent_whole_with_a_warn
     )
     .await
     .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }
@@ -1796,7 +1790,7 @@ async fn rfc2326_12_39_a_viewer_plays_a_camera_over_udp_and_the_worker_counts_it
     )
     .await
     .expect("camera");
-    let mut door = front_door();
+    let mut door = front_door(&cam);
     assert!(matches!(
         door.worker.next_event().await,
         WorkerEvent::Ready { .. }

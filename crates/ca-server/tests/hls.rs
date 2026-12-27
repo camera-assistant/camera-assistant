@@ -80,8 +80,6 @@ async fn daemon(test: &str, camera: &FakeCamera) -> (Daemon, Control, SocketDir)
             "off",
             "--socket",
             socket.to_str().expect("utf-8 path"),
-            "--sandbox",
-            "off",
             "--log-format",
             "json",
         ],

@@ -67,14 +67,25 @@ pub struct Limits {
     pub max_recordings_per_stream: u32,
 }
 
+/// Whether this kernel and container enforce a sandbox layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum LayerStatus {
+    /// The protection is active.
+    Enforced,
+    /// The host lacks the protection. The report includes the reason.
+    Unavailable,
+}
+
 /// The Landlock layers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct LandlockInfo {
-    /// Filesystem rules: `enforced`, `unavailable` or `off`.
-    pub fs: String,
-    /// TCP rules: `enforced`, `unavailable` or `off`.
-    pub net: String,
+    /// Filesystem rules.
+    pub fs: LayerStatus,
+    /// TCP rules.
+    pub net: LayerStatus,
     /// The kernel's Landlock ABI; zero without Landlock.
     pub abi: u32,
 }
@@ -84,16 +95,14 @@ pub struct LandlockInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct SandboxInfo {
-    /// `on`, `require` or `off`.
-    pub mode: String,
     /// The real uid.
     pub uid: u32,
     /// The real gid.
     pub gid: u32,
     /// `PR_SET_NO_NEW_PRIVS` is set.
     pub no_new_privs: bool,
-    /// The seccomp allowlist: `enforced`, `unavailable` or `off`.
-    pub seccomp: String,
+    /// The seccomp allowlist.
+    pub seccomp: LayerStatus,
     /// The Landlock layers.
     pub landlock: LandlockInfo,
     /// Why layers are missing, for humans.
@@ -291,14 +300,13 @@ mod tests {
                 max_recordings_per_stream: 2,
             },
             sandbox: SandboxInfo {
-                mode: "on".into(),
                 uid: 65534,
                 gid: 65534,
                 no_new_privs: true,
-                seccomp: "enforced".into(),
+                seccomp: LayerStatus::Enforced,
                 landlock: LandlockInfo {
-                    fs: "enforced".into(),
-                    net: "unavailable".into(),
+                    fs: LayerStatus::Enforced,
+                    net: LayerStatus::Unavailable,
                     abi: 3,
                 },
                 notes: vec![],
@@ -311,9 +319,10 @@ mod tests {
 
         assert_eq!(
             json["sandbox"],
-            json!({ "mode": "on", "uid": 65534, "gid": 65534, "no_new_privs": true,
+            json!({ "uid": 65534, "gid": 65534, "no_new_privs": true,
                     "seccomp": "enforced", "landlock": { "fs": "enforced", "net": "unavailable", "abi": 3 } })
         );
+        assert!(serde_json::from_value::<LayerStatus>(json!("off")).is_err());
         let back: InfoResult = serde_json::from_value(json).unwrap();
         assert_eq!(back, info);
 

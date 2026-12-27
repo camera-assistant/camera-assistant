@@ -101,8 +101,6 @@ fn daemon(test: &str) -> (Daemon, SocketDir) {
             "off",
             "--socket",
             socket.to_str().expect("utf-8 path"),
-            "--sandbox",
-            "off",
             "--log-format",
             "json",
         ],

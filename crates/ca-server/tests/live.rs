@@ -63,8 +63,6 @@ async fn daemon(test: &str, args: &[&str]) -> (Daemon, Control, SocketDir) {
         "off",
         "--socket",
         socket.to_str().expect("utf-8 path"),
-        "--sandbox",
-        "off",
         "--log-format",
         "json",
     ];
