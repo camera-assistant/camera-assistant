@@ -58,7 +58,7 @@ pub enum Change {
 
 /// A single child and its private pipe. No writer survives in the parent.
 #[derive(Debug)]
-struct Running {
+pub struct ChildHandle {
     /// Owned until reaped, including on cancellation.
     child: Child,
     /// Nonblocking so a silent child cannot stall its siblings.
@@ -71,7 +71,13 @@ struct Running {
     timed_out: bool,
 }
 
-impl Running {
+impl ChildHandle {
+    /// Borrow the process for ordered shutdown without closing its heartbeat
+    /// pipe. Keep the handle until the child has been reaped.
+    pub fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
     /// Check exit first so a closed pipe never hides the actual exit status.
     fn check(&mut self, now: Instant) -> io::Result<Option<Reason>> {
         if let Some(status) = self.child.try_wait()? {
@@ -117,7 +123,7 @@ pub struct Watchdog {
     /// Static role for structured logs, never a command line.
     role: &'static str,
     /// Active process, absent before the first start and during backoff.
-    running: Option<Running>,
+    running: Option<ChildHandle>,
     /// Start of the current wait and its duration.
     wait: Option<(Instant, Duration)>,
     /// Consecutive failures since the last stable run.
@@ -139,9 +145,10 @@ impl Watchdog {
     }
 
     /// Cancel any retry and hand a live child back to its owner for ordered
-    /// shutdown. The owner is responsible for collecting its exit status.
-    pub fn cancel(mut self) -> Option<Child> {
-        self.running.take().map(|running| running.child)
+    /// shutdown. The handle keeps the reader open so a heartbeat sent while
+    /// siblings stop cannot trigger SIGPIPE. The owner must reap the child.
+    pub fn cancel(mut self) -> Option<ChildHandle> {
+        self.running.take()
     }
 
     /// Poll at least once a second. The launcher passes the writer to the
@@ -186,7 +193,7 @@ impl Watchdog {
         self.starts = self.starts.saturating_add(1);
         let started = clock.now();
         self.wait = None;
-        self.running = Some(Running {
+        self.running = Some(ChildHandle {
             child,
             pipe,
             started,
@@ -367,10 +374,33 @@ mod tests {
             replacement.poll(&clock, &mut sleeper).unwrap(),
             Some(Change::Started { restarts: 0, .. })
         ));
-        let mut child = replacement.cancel().unwrap();
+        let mut handle = replacement.cancel().unwrap();
+        let child = handle.child_mut();
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn cancellation_keeps_the_heartbeat_pipe_open_until_shutdown() {
+        let mut watch = Watchdog::new("test");
+        // Gate the write on stdin so it cannot race ahead of cancellation.
+        watch
+            .poll(&FakeClock::from_system(), &mut |writer| {
+                command("sh")
+                    .args(["-c", "read -r go && printf ."])
+                    .stdin(Stdio::piped())
+                    .stdout(writer)
+                    .spawn()
+            })
+            .unwrap();
+        let mut handle = watch.cancel().unwrap();
+        let child = handle.child_mut();
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        let mut beat = [0];
+        handle.pipe.read_exact(&mut beat).unwrap();
+        assert_eq!(&beat, b".");
     }
 
     #[test]
