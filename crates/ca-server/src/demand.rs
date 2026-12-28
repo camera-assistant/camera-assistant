@@ -28,11 +28,8 @@ pub(crate) async fn follow(socket: PathBuf, mut demand: Demand) {
             continue;
         };
         let connected = tokio::select! {
-            biased;
-            changed = demand.changed() => {
-                if changed.is_err() { return; }
-                continue;
-            }
+            // Finish a submitted snapshot before reading the next registry
+            // version. The supervisor fences late commits after a timeout.
             result = replay(&socket, &streams) => result,
             () = SystemClock.sleep(Duration::from_secs(10)) => None,
         };
@@ -140,19 +137,22 @@ mod tests {
             assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
             registry.send_replace(Some(vec![source("rear")]));
             let mut ws = accept(&listener).await;
-            let second = request(&mut ws, 1, true).await;
+            let frame = ws.next().await.unwrap().unwrap();
+            let second: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
             assert_eq!(second["stream_ids"], json!(["rear"]));
             assert_eq!(second["definitions"].as_array().unwrap().len(), 1);
-            // A pong proves the client has consumed the commit response and
-            // is listening on the established connection before the change.
-            ws.send(Message::Ping(b"ready".to_vec().into()))
-                .await
-                .unwrap();
-            assert_eq!(
-                ws.next().await.unwrap().unwrap(),
-                Message::Pong(b"ready".to_vec().into())
-            );
             registry.send_replace(Some(vec![]));
+            // The pending registry update cannot open a second socket until
+            // the current snapshot has been acknowledged.
+            tokio::select! {
+                _ = listener.accept() => panic!("overlapping replay"),
+                () = SystemClock.sleep(Duration::from_millis(50)) => {}
+            }
+            ws.send(Message::text(
+                json!({"type":"result","id":1,"success":true}).to_string(),
+            ))
+            .await
+            .unwrap();
             let mut ws = accept(&listener).await;
             assert_eq!(request(&mut ws, 1, true).await["stream_ids"], json!([]));
             drop(registry);

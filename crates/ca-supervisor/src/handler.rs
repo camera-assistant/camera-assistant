@@ -583,19 +583,25 @@ impl Supervisor {
             return Outcome::Error(error);
         }
         state.core_owned.remove(stream_id.as_str());
-        self.install_stream(&mut state, put, &stream_id, validated);
+        if let Some(finish) =
+            self.install_stream(&mut state, put, &stream_id, validated, &BTreeSet::new())
+        {
+            finish(&mut state);
+        }
         drop(state);
         Outcome::Result(serde_json::to_value(StreamPutResult { created }).unwrap_or_default())
     }
 
-    /// Infallible once the complete set has passed capacity and URL checks.
+    /// Bind the new sources now. Defer releasing old references and updating
+    /// drivers until all definitions in the snapshot point to their final keys.
     fn install_stream(
         &self,
         state: &mut State,
         put: &StreamPut,
         stream_id: &StreamId,
         validated: Vec<ValidatedSource>,
-    ) {
+        reserved: &BTreeSet<String>,
+    ) -> Option<impl FnOnce(&mut State) + use<>> {
         let before = state.stream_status(stream_id.as_str());
         let existing = state.streams.get(stream_id.as_str());
         let created = existing.is_none();
@@ -619,7 +625,7 @@ impl Supervisor {
                 state.follow_prerecord(connection, stream_id.as_str());
             }
             tracing::debug!(stream.id = %stream_id, "stream/put: unchanged");
-            return;
+            return None;
         }
         let reoriented = existing.is_some_and(|entry| entry.orientation != put.orientation);
         // The counters outlive a change of the stream.
@@ -628,7 +634,13 @@ impl Supervisor {
             entry.sources.iter().map(|s| s.connection.clone()).collect()
         });
 
-        let sources = self.bind_sources(state, (stream_id, put.prerecord_ms), &previous, validated);
+        let sources = self.bind_sources(
+            state,
+            (stream_id, put.prerecord_ms),
+            &previous,
+            validated,
+            reserved,
+        );
         // Each once: a source that stays on its connection is in both.
         let connections: BTreeSet<String> = previous
             .iter()
@@ -647,21 +659,6 @@ impl Supervisor {
                 recordings,
             },
         );
-        let now = (self.shared.clock.now(), self.shared.clock.wall_now());
-        for connection in connections {
-            state.refresh_connection(&connection);
-            state.follow_backchannel(&connection, stream_id.as_str());
-            state.follow_prerecord(&connection, stream_id.as_str());
-            state.route_waiting_opens(&connection, now);
-        }
-        close_moved_sessions(state, stream_id.as_str());
-        if reoriented {
-            state.reorient_sessions(stream_id.as_str(), put.orientation);
-        }
-        if state.stream_status(stream_id.as_str()) != before {
-            state.notify_stream(stream_id.as_str());
-        }
-
         tracing::info!(
             event = "stream_put",
             stream.id = %stream_id,
@@ -671,6 +668,24 @@ impl Supervisor {
             prerecord_ms = put.prerecord_ms,
             "stream desired state set"
         );
+        let stream_id = stream_id.clone();
+        let orientation = put.orientation;
+        let now = (self.shared.clock.now(), self.shared.clock.wall_now());
+        Some(move |state: &mut State| {
+            for connection in connections {
+                state.refresh_connection(&connection);
+                state.follow_backchannel(&connection, stream_id.as_str());
+                state.follow_prerecord(&connection, stream_id.as_str());
+                state.route_waiting_opens(&connection, now);
+            }
+            close_moved_sessions(state, stream_id.as_str());
+            if reoriented {
+                state.reorient_sessions(stream_id.as_str(), orientation);
+            }
+            if state.stream_status(stream_id.as_str()) != before {
+                state.notify_stream(stream_id.as_str());
+            }
+        })
     }
 
     /// Checks a `stream/put`'s stream id, its pre-record window against
@@ -726,6 +741,7 @@ impl Supervisor {
         (stream_id, prerecord_ms): (&StreamId, u32),
         previous: &[String],
         validated: Vec<ValidatedSource>,
+        reserved: &BTreeSet<String>,
     ) -> Vec<StreamSource> {
         let mut sources = Vec::with_capacity(validated.len());
         for (index, source) in validated.into_iter().enumerate() {
@@ -733,7 +749,7 @@ impl Supervisor {
                 Some(id) => id,
                 None => match previous
                     .get(index)
-                    .filter(|id| switchable(state, id, &source))
+                    .filter(|id| !reserved.contains(*id) && switchable(state, id, &source))
                 {
                     Some(id) => {
                         tracing::info!(
@@ -855,7 +871,11 @@ impl Supervisor {
 
     /// Replace the complete set under one lock. A failed replay cannot
     /// release a ring, and a shared connection never sees a transient zero.
-    fn stream_reconcile(&self, snapshot: ca_api_types::command::StreamReconcile) -> Outcome {
+    fn stream_reconcile(
+        &self,
+        writer: ConnectionId,
+        snapshot: ca_api_types::command::StreamReconcile,
+    ) -> Outcome {
         let desired: BTreeSet<_> = snapshot.stream_ids.into_iter().collect();
         let mut staged = BTreeMap::new();
         for put in snapshot.definitions {
@@ -872,6 +892,12 @@ impl Supervisor {
             staged.insert(put.stream_id.clone(), (put, id, sources));
         }
         let mut state = self.shared.lock();
+        if state.core_writer.is_some_and(|latest| writer < latest) {
+            return Outcome::Error(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "superseded core connection",
+            ));
+        }
         for id in &desired {
             if StreamId::new(id).is_err() {
                 return Outcome::Error(ApiError::new(
@@ -907,16 +933,28 @@ impl Supervisor {
                     .map(|source| source.connection.clone())
             })
             .collect();
+        let reserved: BTreeSet<_> = staged
+            .values()
+            .flat_map(|(_, _, sources)| sources)
+            .filter_map(|source| state.connection_for(&source.key))
+            .collect();
+        state.core_writer = Some(writer);
         state.core_demand = desired;
-        for id in retired {
-            state.remove_definition(&id);
-        }
+        let mut pending = Vec::new();
         for (name, (mut put, id, sources)) in staged {
             if !state.streams.contains_key(&name) {
                 state.core_owned.insert(name.clone());
             }
             put.preload = state.streams.get(&name).is_some_and(|entry| entry.preload);
-            self.install_stream(&mut state, &put, &id, sources);
+            if let Some(finish) = self.install_stream(&mut state, &put, &id, sources, &reserved) {
+                pending.push(finish);
+            }
+        }
+        for id in retired {
+            state.remove_definition(&id);
+        }
+        for finish in pending {
+            finish(&mut state);
         }
         for connection in changed {
             state.refresh_connection(&connection);
@@ -1844,7 +1882,7 @@ impl Supervisor {
             Command::StreamPut(put) => self.stream_put(&put),
             Command::StreamGet(get) => self.stream_get(&get.stream_id).await,
             Command::StreamList(_) => self.stream_list().await,
-            Command::StreamReconcile(snapshot) => self.stream_reconcile(snapshot),
+            Command::StreamReconcile(snapshot) => self.stream_reconcile(connection, snapshot),
             Command::StreamDelete(delete) => self.stream_delete(&delete.stream_id),
             Command::StreamSubscribe(subscribe) => {
                 self.stream_subscribe(connection, subscribe.stream_id)
@@ -3163,6 +3201,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_late_snapshot_cannot_replace_a_newer_connections_claims() {
+        let s = supervisor("/bin/true", Arc::new(SystemClock));
+        let update =
+            serde_json::from_str(&core_snapshot(&["front"], &[definition("front", "a")])).unwrap();
+        result(call_on(&s, 2, &update).await);
+        assert_eq!(
+            error(call(&s, &core_snapshot(&[], &[])).await).code,
+            ErrorCode::InvalidRequest
+        );
+        assert!(s.shared.lock().core_demand.contains("front"));
+        let replacement = serde_json::from_str(&core_snapshot(
+            &["front", "rear"],
+            &[definition("front", "b"), definition("rear", "a")],
+        ))
+        .unwrap();
+        result(call_on(&s, 2, &replacement).await);
+        assert_eq!(s.shared.lock().streams["rear"].sources[0].connection, "c1");
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn reconciliation_can_swap_urls_without_switching_the_new_owners_connection() {
         let s = supervisor("/bin/true", Arc::new(SystemClock));
         for (front, rear) in [("a", "b"), ("b", "a")] {
@@ -3177,6 +3236,7 @@ pub(crate) mod tests {
                 .await,
             );
             let state = s.shared.lock();
+            assert_eq!(state.next_connection, 2);
             for id in ["front", "rear"] {
                 let source = &state.streams[id].sources[0];
                 let connection = &state.connections[&source.connection];

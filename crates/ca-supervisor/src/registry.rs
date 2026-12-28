@@ -386,6 +386,8 @@ pub(crate) struct State {
     pub(crate) connections: BTreeMap<String, ConnectionEntry>,
     /// The last complete core demand survives the control socket and its subscriptions.
     pub(crate) core_demand: BTreeSet<String>,
+    /// Newer control connections fence delayed replays after a timeout.
+    pub(crate) core_writer: Option<ConnectionId>,
     /// Definitions created by core and never claimed by a standalone put.
     pub(crate) core_owned: BTreeSet<String>,
     /// The number of the next connection.

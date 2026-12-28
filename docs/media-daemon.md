@@ -61,7 +61,11 @@ is designed with.
   claimed by ID alone. Core includes all definitions on reconnect so a
   fresh supervisor can rebuild its registry. The supervisor validates the
   full snapshot before changing any source, pre-record window or claim.
-  Disconnecting keeps the last accepted demand and its rings. An empty
+  Core waits for acknowledgement before sending the next update. Once
+  the supervisor accepts a snapshot on a newer connection, it rejects
+  late snapshots from older connections. A source that moves between
+  stream IDs keeps its connection and ring when its connection key stays
+  the same. Disconnecting keeps the last accepted demand and its rings. An empty
   list releases all core claims. Omitted core definitions release their
   URLs and slots once independent recordings and viewers leave. Standalone
   puts retain their definitions and preload flags. Deleting a stream
