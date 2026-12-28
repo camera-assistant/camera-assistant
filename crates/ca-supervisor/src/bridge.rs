@@ -632,15 +632,65 @@ mod tests {
         result.unwrap();
     }
 
+    // Each half must close when it finishes, including on early refusal
+    // while the sender is still blocked on a full socket.
+    async fn round_trip(value: &str) -> (Result<(), IpcError>, Option<String>) {
+        let (mut tx, mut rx) = pair();
+        tokio::join!(async move { send(&mut tx, &value).await }, async move {
+            receive(&mut rx).await
+        })
+    }
+
+    #[tokio::test]
+    async fn a_reply_at_the_exact_outbound_budget_is_accepted() {
+        // Two JSON quotes complete the payload.
+        let value = "x".repeat(ca_api::OUTBOUND_BUDGET_BYTES - 2);
+        let (sent, result) = round_trip(&value).await;
+        sent.unwrap();
+        assert_eq!(result, Some(value));
+    }
+
+    #[tokio::test]
+    async fn frontend_acknowledges_the_private_listener_before_shutdown() {
+        let dir = crate::test_support::private_dir("bridge-start");
+        let path = dir.join("private.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let config = settings(dir.join("api.sock"));
+        let api = crate::bind_api(&config).unwrap();
+        let supervisor = Arc::new(Supervisor::new(
+            config.clone(),
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+        ));
+        let stop = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let (ready, acknowledged) = oneshot::channel();
+        let server = listen(listener, supervisor, stop.clone(), ready);
+        let client = async {
+            frontend(api, path, config, shutdown.clone()).await;
+            assert!(shutdown.is_cancelled());
+            stop.cancel();
+        };
+        let control = async {
+            tokio::select! {
+                result = acknowledged => result.unwrap(),
+                () = SystemClock.sleep(Duration::from_secs(5)) => panic!("missing core acknowledgement"),
+            }
+            shutdown.cancel();
+        };
+        let (result, (), ()) = tokio::join!(server, client, control);
+        result.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn truncated_and_over_budget_replies_never_publish_a_result() {
         let (mut tx, mut rx) = pair();
         tx.send(b"true", &[]).await.unwrap();
         drop(tx);
         assert_eq!(receive::<bool>(&mut rx).await, None);
-        let (mut tx, mut rx) = pair();
-        let too_large = "x".repeat(ca_api::OUTBOUND_BUDGET_BYTES);
-        let (_, result) = tokio::join!(send(&mut tx, &too_large), receive::<String>(&mut rx));
+        let too_large = "x".repeat(ca_api::OUTBOUND_BUDGET_BYTES - 1);
+        let (_, result) = round_trip(&too_large).await;
         assert!(result.is_none());
     }
 
@@ -690,6 +740,31 @@ mod tests {
                 )),
             };
             let actions = async {
+                // Each staged transaction belongs to one control connection.
+                for id in [1, 2] {
+                    let part = serde_json::from_value(serde_json::json!({
+                        "id":1,"type":"stream/reconcile","stream_ids":["front"],"more":true
+                    }))
+                    .unwrap();
+                    assert!(matches!(
+                        core.handle(ConnectionId(id), part).await,
+                        Outcome::Result(_)
+                    ));
+                }
+                assert_eq!(supervisor.shared.lock().core_parts.len(), 2);
+                core.connection_closed(ConnectionId(1));
+                // The supervisor processes the close before replying to metrics.
+                assert!(core.metrics_snapshot().await.is_some());
+                assert_eq!(
+                    supervisor
+                        .shared
+                        .lock()
+                        .core_parts
+                        .keys()
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    vec![ConnectionId(2)]
+                );
                 drop(link.call(Request::Metrics));
                 assert!(matches!(
                     core.fetch_live(LiveId::new("unknown").unwrap()).await,
@@ -715,6 +790,7 @@ mod tests {
         };
         let (result, ()) = tokio::join!(connected(&supervisor, left, &mut signal), client);
         result.unwrap();
+        assert!(supervisor.shared.lock().core_parts.is_empty());
     }
 
     #[tokio::test]
