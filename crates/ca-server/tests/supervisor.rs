@@ -425,3 +425,134 @@ async fn with_one_connect_permit_a_camera_that_probes_its_backchannel_goes_live(
     }
     s.shutdown().await;
 }
+
+async fn camera_state(s: &Supervisor, stream: &str, expected: &str) -> Value {
+    let clock = SystemClock;
+    let deadline = clock.now() + Duration::from_secs(16);
+    loop {
+        let state = result(call(s, json!({"id":1,"type":"stream/get","stream_id":stream})).await);
+        if state["state"] == expected {
+            return state["sources"][0]["connection"]["worker"].clone();
+        }
+        assert!(clock.now() < deadline, "{stream}: {state}");
+        clock.sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn grouped(camera: &str, stream: &str, preload: bool) -> Value {
+    json!({"id":1,"type":"stream/put","camera_id":camera,"stream_id":stream,
+        "preload":preload,"sources":[ca_testing::source(&format!("fake://127.0.0.1/{stream}"),json!({}))]})
+}
+
+#[tokio::test]
+async fn grouped_demand_stops_either_source_and_the_last_release_stops_the_camera() {
+    let s = supervisor();
+    for id in ["main", "sub"] {
+        result(call(&s, grouped("front", id, false)).await);
+        assert!(camera_state(&s, id, "idle").await.is_null());
+    }
+    result(call(&s, grouped("front", "sub", true)).await);
+    let pid = camera_state(&s, "sub", "live").await["pid"].clone();
+    assert!(pid.is_number());
+    result(call(&s, grouped("front", "main", true)).await);
+    assert_eq!(camera_state(&s, "main", "live").await["pid"], pid);
+    let metrics = result(call(&s, json!({"id":2,"type":"metrics/get"})).await);
+    assert_eq!(metrics["workers"].as_object().unwrap().len(), 1);
+    for (stop, keep) in [("sub", "main"), ("main", "sub")] {
+        result(call(&s, grouped("front", stop, false)).await);
+        assert!(camera_state(&s, stop, "idle").await.is_null());
+        assert_eq!(camera_state(&s, keep, "live").await["pid"], pid);
+        result(call(&s, grouped("front", stop, true)).await);
+        assert_eq!(camera_state(&s, stop, "live").await["pid"], pid);
+    }
+    for id in ["main", "sub"] {
+        result(call(&s, grouped("front", id, false)).await);
+        assert!(camera_state(&s, id, "idle").await.is_null());
+    }
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    for _ in 0..200 {
+        if !proc.exists() {
+            break;
+        }
+        SystemClock.sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!proc.exists());
+    s.shutdown().await;
+}
+
+#[tokio::test]
+async fn grouped_crash_and_silence_restart_only_the_affected_camera() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let s = supervisor();
+    for (camera, stream) in [("front", "main"), ("front", "sub"), ("rear", "other")] {
+        result(call(&s, grouped(camera, stream, true)).await);
+    }
+    let other = camera_state(&s, "other", "live").await["pid"].clone();
+    for signal in [Signal::KILL, Signal::STOP] {
+        let pid = camera_state(&s, "main", "live").await["pid"].clone();
+        assert_ne!(pid, other);
+        assert_eq!(camera_state(&s, "sub", "live").await["pid"], pid);
+        kill_process(
+            Pid::from_raw(i32::try_from(pid.as_u64().unwrap()).unwrap()).unwrap(),
+            signal,
+        )
+        .unwrap();
+        camera_state(&s, "main", "restarting").await;
+        let next = camera_state(&s, "main", "live").await;
+        assert_ne!(next["pid"], pid);
+        assert_eq!(camera_state(&s, "sub", "live").await["pid"], next["pid"]);
+        assert_eq!(camera_state(&s, "other", "live").await["pid"], other);
+    }
+    let metrics = result(call(&s, json!({"id":2,"type":"metrics/get"})).await);
+    assert_eq!(metrics["worker_restarts"], 2);
+    s.shutdown().await;
+}
+
+#[tokio::test]
+async fn grouped_source_failure_leaves_its_sibling_and_another_camera_live() {
+    let s = supervisor();
+    result(call(&s, grouped("front", "main", true)).await);
+    result(call(&s, grouped("rear", "other", true)).await);
+    let main = camera_state(&s, "main", "live").await;
+    let other = camera_state(&s, "other", "live").await;
+    result(
+        call(
+            &s,
+            json!({"id":2,"type":"stream/put","stream_id":"sub",
+        "camera_id":"front","sources":[{"protocol":"fake-signaled"}],"preload":true}),
+        )
+        .await,
+    );
+    let failed = camera_state(&s, "sub", "backoff").await;
+    assert_eq!(failed["pid"], main["pid"]);
+    assert_eq!(camera_state(&s, "main", "live").await["pid"], main["pid"]);
+    assert_eq!(camera_state(&s, "other", "live").await["pid"], other["pid"]);
+    s.shutdown().await;
+}
+
+#[tokio::test]
+async fn changing_only_the_camera_id_moves_a_source_between_workers() {
+    let s = supervisor();
+    result(call(&s, grouped("front", "main", true)).await);
+    result(call(&s, grouped("rear", "other", true)).await);
+    let main = camera_state(&s, "main", "live").await;
+    let rear = camera_state(&s, "other", "live").await;
+    assert_ne!(main["pid"], rear["pid"]);
+    result(call(&s, grouped("rear", "main", true)).await);
+    assert_eq!(camera_state(&s, "main", "live").await["pid"], rear["pid"]);
+    s.shutdown().await;
+}
+
+#[tokio::test]
+async fn adding_a_new_camera_port_replaces_the_sandbox_for_both_sources() {
+    let s = supervisor();
+    result(call(&s, grouped("front", "main", true)).await);
+    let original = camera_state(&s, "main", "live").await;
+    let mut sub = grouped("front", "sub", true);
+    sub["sources"][0] = ca_testing::source("fake://127.0.0.1:554/sub", json!({}));
+    result(call(&s, sub).await);
+    let next = camera_state(&s, "sub", "live").await;
+    assert_ne!(original["pid"], next["pid"]);
+    assert_eq!(camera_state(&s, "main", "live").await["pid"], next["pid"]);
+    s.shutdown().await;
+}

@@ -249,6 +249,8 @@ impl fmt::Debug for SourceTarget {
 /// and the option names only.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ConnectionKey {
+    /// An explicit camera groups independently demanded source connections.
+    pub(crate) camera: Option<String>,
     /// The URL, credentials included, or the signaled source's protocol
     /// and stream.
     pub(crate) target: SourceTarget,
@@ -263,8 +265,11 @@ impl fmt::Debug for ConnectionKey {
             .as_object()
             .map(|fields| fields.keys().map(String::as_str).collect())
             .unwrap_or_default();
-        f.debug_struct("ConnectionKey")
-            .field("target", &self.target)
+        let mut key = f.debug_struct("ConnectionKey");
+        if let Some(camera) = &self.camera {
+            key.field("camera", camera);
+        }
+        key.field("target", &self.target)
             .field("options", &names)
             .finish()
     }
@@ -1380,29 +1385,44 @@ impl State {
         &self,
         now: Instant,
     ) -> BTreeMap<String, (WorkerMetrics, Option<MemoryProbe>)> {
-        self.connections
-            .iter()
-            .filter_map(|(id, connection)| {
-                let snapshot = &connection.snapshot;
-                let worker = snapshot.worker.as_ref()?;
-                let stats = snapshot.stats.as_ref();
-                let metrics = WorkerMetrics {
-                    process: ProcessMetrics {
-                        pid: worker.pid,
-                        uptime_ms: millis(now.saturating_duration_since(worker.started)),
-                        rss_bytes: None,
-                        pss_bytes: None,
-                        tasks: stats.map(|s| s.tasks),
-                    },
-                    streams: connection.streams.iter().cloned().collect(),
-                    restarts: snapshot.crashes,
-                    sessions: stats.map_or(0, |s| s.sessions),
-                    send_failures: stats.map_or(0, |s| s.send_failures),
-                    relay_unbound: stats.map_or(0, |s| s.relay_unbound),
-                };
-                Some((id.clone(), (metrics, worker.memory.clone())))
-            })
-            .collect()
+        let mut workers = BTreeMap::<String, (WorkerMetrics, Option<MemoryProbe>)>::new();
+        let mut first = BTreeMap::new();
+        for (id, connection) in &self.connections {
+            let snapshot = &connection.snapshot;
+            let Some(worker) = snapshot.worker.as_ref() else {
+                continue;
+            };
+            let stats = snapshot.stats.as_ref();
+            let metrics = WorkerMetrics {
+                process: ProcessMetrics {
+                    pid: worker.pid,
+                    uptime_ms: millis(now.saturating_duration_since(worker.started)),
+                    rss_bytes: None,
+                    pss_bytes: None,
+                    tasks: stats.map(|s| s.tasks),
+                },
+                streams: connection.streams.iter().cloned().collect(),
+                restarts: snapshot.crashes,
+                sessions: stats.map_or(0, |s| s.sessions),
+                send_failures: stats.map_or(0, |s| s.send_failures),
+                relay_unbound: stats.map_or(0, |s| s.relay_unbound),
+            };
+            let key = first.entry(worker.pid).or_insert(id);
+            if let Some((existing, _)) = workers.get_mut(*key) {
+                existing.streams.extend(metrics.streams);
+                existing.streams.sort();
+                existing.streams.dedup();
+                existing.sessions = existing.sessions.saturating_add(metrics.sessions);
+                existing.restarts = existing.restarts.max(metrics.restarts);
+                existing.process.uptime_ms =
+                    existing.process.uptime_ms.max(metrics.process.uptime_ms);
+                existing.send_failures = existing.send_failures.max(metrics.send_failures);
+                existing.relay_unbound = existing.relay_unbound.max(metrics.relay_unbound);
+            } else {
+                workers.insert(id.clone(), (metrics, worker.memory.clone()));
+            }
+        }
+        workers
     }
 
     /// The DTO of one stream, with the probe of each source's worker.
@@ -1854,6 +1874,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: ConnectionKey {
+                    camera: None,
                     target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
                     options: serde_json::Value::Null,
                 },
@@ -1939,6 +1960,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: ConnectionKey {
+                    camera: None,
                     target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
                     options: serde_json::Value::Null,
                 },
@@ -2190,6 +2212,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: ConnectionKey {
+                    camera: None,
                     target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
                     options: serde_json::Value::Null,
                 },
@@ -2252,6 +2275,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: ConnectionKey {
+                    camera: None,
                     target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
                     options: serde_json::Value::Null,
                 },
@@ -2388,6 +2412,7 @@ mod tests {
         let (demand, _demand) = watch::channel(Demand::default());
         let (commands, mut rx) = mpsc::channel(1);
         let key = ConnectionKey {
+            camera: None,
             target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
             options: serde_json::Value::Null,
         };
@@ -2485,6 +2510,7 @@ mod tests {
         let _logs = captured.install();
         let (mut state, mut rx) = relay_state(0);
         let key = |url: &str| ConnectionKey {
+            camera: None,
             target: SourceTarget::Url(SourceUrl::parse(url).unwrap()),
             options: serde_json::Value::Null,
         };
@@ -2580,6 +2606,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: ConnectionKey {
+                    camera: None,
                     target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
                     options: serde_json::Value::Null,
                 },
@@ -2791,6 +2818,7 @@ mod tests {
     #[test]
     fn a_connection_key_compares_url_and_options_and_debug_keeps_their_secrets() {
         let key = |url: &str, options: serde_json::Value| ConnectionKey {
+            camera: None,
             target: SourceTarget::Url(SourceUrl::parse(url).unwrap()),
             options,
         };
@@ -2830,6 +2858,7 @@ mod tests {
         // A signaled source's key is its protocol and stream: one
         // connection per stream, and no URL.
         let signaled = |protocol: &'static str, stream: &str| ConnectionKey {
+            camera: None,
             target: SourceTarget::Signaled {
                 protocol,
                 stream: stream.into(),

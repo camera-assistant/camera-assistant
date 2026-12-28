@@ -1483,6 +1483,7 @@ mod tests {
                 id.into(),
                 ConnectionEntry {
                     key: ConnectionKey {
+                        camera: None,
                         target: SourceTarget::Signaled {
                             protocol: "webrtc",
                             stream: stream.into(),

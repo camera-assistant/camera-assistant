@@ -185,7 +185,7 @@ pub(crate) struct SessionManager {
     /// [`SUMMARY_INTERVAL`](ca_core::throttle::SUMMARY_INTERVAL).
     full_lines: Throttle,
     /// The datagram channel reader.
-    reader: JoinHandle<()>,
+    reader: Option<JoinHandle<()>>,
     /// Where session events go.
     events: mpsc::Sender<(String, IpcEvent)>,
     /// The clock.
@@ -236,11 +236,32 @@ impl SessionManager {
             sessions: HashMap::new(),
             max_sessions,
             full_lines: Throttle::default(),
-            reader,
+            reader: Some(reader),
             events,
             clock,
             stats,
         })
+    }
+
+    /// Share the camera's router but keep session events and shutdown local.
+    pub(crate) fn branch(&self) -> Box<Self> {
+        Box::new(Self {
+            udp: Arc::clone(&self.udp),
+            routes: Arc::clone(&self.routes),
+            datagrams: Arc::clone(&self.datagrams),
+            sessions: HashMap::new(),
+            max_sessions: self.max_sessions,
+            full_lines: Throttle::default(),
+            reader: None,
+            events: self.events.clone(),
+            clock: Arc::clone(&self.clock),
+            stats: Arc::clone(&self.stats),
+        })
+    }
+
+    /// Set the report queue before accepting this stream's first session.
+    pub(crate) fn route_events(&mut self, events: mpsc::Sender<(String, IpcEvent)>) {
+        self.events = events;
     }
 
     /// The counters.
@@ -304,7 +325,13 @@ impl SessionManager {
             .await;
             return;
         }
-        if self.sessions.len() >= self.max_sessions {
+        if self
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+            >= self.max_sessions
+        {
             let max = self.max_sessions;
             if let Some(refused) = self.full_lines.hit(self.clock.now()) {
                 tracing::warn!(session = %spec.session_id, code = "internal_error", max, refused, "session refused");
@@ -487,20 +514,33 @@ impl SessionManager {
 
     /// Closes every session and waits up to [`CLOSE_BUDGET`] for the tasks.
     pub(crate) async fn close_all(&mut self, code: &'static str, message: &str) {
-        let sessions = std::mem::take(&mut self.sessions);
-        for handle in sessions.values() {
+        // Keep ownership through the wait. Cancellation must not detach
+        // sessions on a router that still serves other camera streams.
+        for handle in self.sessions.values() {
             request_close(&handle.close, code, message.to_owned());
         }
         let budget = self.clock.sleep(CLOSE_BUDGET);
         tokio::pin!(budget);
-        for (id, handle) in sessions {
+        for (id, handle) in &mut self.sessions {
             tokio::select! {
-                _ = handle.task => {}
+                _ = &mut handle.task => {}
                 () = &mut budget => {
                     tracing::warn!(session = %id, "session task did not stop in time");
                     break;
                 }
             }
+        }
+        self.abort_remaining();
+    }
+
+    /// Release this stream's routes even on a cancelled shutdown.
+    fn abort_remaining(&mut self) {
+        for (_, handle) in self.sessions.drain() {
+            self.routes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&handle.ufrag);
+            handle.task.abort();
         }
     }
 
@@ -512,10 +552,10 @@ impl SessionManager {
 
 impl Drop for SessionManager {
     fn drop(&mut self) {
-        self.reader.abort();
-        for handle in self.sessions.values() {
-            handle.task.abort();
+        if let Some(reader) = &self.reader {
+            reader.abort();
         }
+        self.abort_remaining();
     }
 }
 
@@ -3996,7 +4036,7 @@ mod tests {
             events,
         )
         .unwrap();
-        (&mut manager.reader).await.unwrap();
+        manager.reader.as_mut().unwrap().await.unwrap();
         assert_eq!(
             logs.count(Level::WARN, "datagram channel read failed; routing stopped"),
             1
@@ -4023,7 +4063,7 @@ mod tests {
         .unwrap();
         drop(demux);
         tokio::select! {
-            joined = &mut manager.reader => joined.unwrap(),
+            joined = manager.reader.as_mut().unwrap() => joined.unwrap(),
             () = SystemClock.sleep(Duration::from_secs(5)) => panic!("the router still runs"),
         }
         assert_eq!(

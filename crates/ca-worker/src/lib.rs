@@ -302,14 +302,14 @@ pub async fn serve(
     let result = loop {
         tokio::select! {
             result = &mut main => break result,
-            Some((spec, channel)) = requests.recv() => {
+            Some((spec, channel, sessions)) = requests.recv() => {
                 let id = spec.connection_id.clone();
                 if !ids.insert(id.clone()) {
                     tracing::warn!(connection = %id, "duplicate camera connection refused");
                     continue;
                 }
                 let stream = serve_connection(channel, Arc::clone(&registries), Arc::clone(&clock),
-                    settings, Arc::clone(&budget), Role::Stream { spec, shutdown: shutdown.clone() });
+                    settings, Arc::clone(&budget), Role::Stream { spec, sessions, shutdown: shutdown.clone() });
                 streams.push(async move {
                     let result = stream.await;
                     (id, result)
@@ -373,7 +373,7 @@ enum Role {
         /// Passed once, with Ready.
         memory: Option<OwnedFd>,
         /// New connections for the camera loop.
-        attach: mpsc::Sender<(SourceSpec, Channel)>,
+        attach: mpsc::Sender<(SourceSpec, Channel, Option<Box<SessionManager>>)>,
         /// Broadcast before starting local teardown.
         stop: watch::Sender<Option<Instant>>,
     },
@@ -381,6 +381,8 @@ enum Role {
     Stream {
         /// Starts without a second `Ready` or `RunSource`.
         spec: SourceSpec,
+        /// The camera router with this connection’s own viewer sessions.
+        sessions: Option<Box<SessionManager>>,
         /// Parent deadline, or channel closure on supervisor loss.
         shutdown: watch::Receiver<Option<Instant>>,
     },
@@ -390,7 +392,13 @@ impl Role {
     /// Announces process readiness once, or starts the attached stream.
     async fn start(&mut self, serving: &mut Serving<'_>) -> Result<(), Error> {
         match self {
-            Self::Stream { spec, .. } => return serving.on_run_source(spec),
+            Self::Stream { spec, sessions, .. } => {
+                if let Some(mut manager) = sessions.take() {
+                    manager.route_events(serving.session_tx.clone());
+                    serving.sessions = Some(*manager);
+                }
+                return serving.on_run_source(spec);
+            }
             Self::Main { memory, .. } => {
                 let fds: Vec<BorrowedFd<'_>> = memory.iter().map(AsFd::as_fd).collect();
                 serving
@@ -419,6 +427,13 @@ impl Role {
         decoded: Decoded<ToWorker>,
     ) -> Result<Option<ExitReason>, Error> {
         match (self, &decoded.message) {
+            (Self::Main { .. }, ToWorker::Camera) if serving.connection.is_none() => {
+                serving.camera_control = true;
+                return Ok(None);
+            }
+            (Self::Main { .. }, ToWorker::RunSource(_)) if serving.camera_control => {
+                return Err(Error::InvalidConnection);
+            }
             (Self::Main { attach, .. }, ToWorker::Attach(spec)) => {
                 if decoded.fds_truncated {
                     tracing::warn!(connection = %spec.connection_id, "attachment lost its socket at the descriptor limit, refusing");
@@ -432,7 +447,7 @@ impl Role {
                     .fds
                     .try_into()
                     .map_err(|_| Error::InvalidConnection)?;
-                if serving.connection.is_none() {
+                if !serving.camera_control && serving.connection.is_none() {
                     return Err(Error::InvalidConnection);
                 }
                 if serving.settings.shared_udp_fd == Some(fd.as_raw_fd()) {
@@ -447,7 +462,11 @@ impl Role {
                     }
                 };
                 attach
-                    .send((spec.clone(), channel))
+                    .send((
+                        spec.clone(),
+                        channel,
+                        serving.sessions.as_ref().map(SessionManager::branch),
+                    ))
                     .await
                     .map_err(|_| Error::InvalidConnection)?;
                 return Ok(None);
@@ -459,12 +478,12 @@ impl Role {
                         .unwrap_or(now),
                 ));
             }
-            (Self::Stream { .. }, ToWorker::OpenSession(spec)) => {
+            (Self::Stream { .. }, ToWorker::OpenSession(spec)) if serving.sessions.is_none() => {
                 refuse_session(
                     &mut serving.tx,
                     spec.session_id.clone(),
                     "operation_unsupported",
-                    "WebRTC viewer sessions require the primary connection",
+                    "the camera worker has no viewer sockets",
                 )
                 .await?;
                 return Ok(None);
@@ -529,6 +548,7 @@ async fn serve_connection(
     let (probes, probe_asks) = ProbeGate::closed();
     let (signaling, signal_rx) = WorkerSignaling::new();
     let mut serving = Serving {
+        camera_control: false,
         share: PrerecordShare::new(Arc::clone(&budget.prerecord)),
         slots: Arc::clone(&budget.recordings),
         connection: None,
@@ -673,6 +693,8 @@ impl Reports {
 
 /// What `serve` keeps between control messages.
 struct Serving<'a> {
+    /// The inherited socket owns no source in camera mode.
+    camera_control: bool,
     /// This channel's identity once its first source starts.
     connection: Option<String>,
     /// Counts this connection once regardless of tracks or standbys.
@@ -885,7 +907,7 @@ impl Serving<'_> {
         fds: Vec<OwnedFd>,
     ) -> Result<Option<ExitReason>, Error> {
         match message {
-            ToWorker::Attach(_) => return Err(Error::InvalidConnection),
+            ToWorker::Camera | ToWorker::Attach(_) => return Err(Error::InvalidConnection),
             ToWorker::RunSource(spec) => self.on_run_source(&spec)?,
             ToWorker::ConnectGranted => self.on_connect_granted(),
             ToWorker::SwitchSource(spec) => self.on_switch_source(&spec).await?,
@@ -5784,6 +5806,7 @@ mod tests {
         let (runner_tx, runner_rx) = mpsc::channel(64);
         let (standby_tx, standby_rx) = mpsc::channel(64);
         let serving = Serving {
+            camera_control: false,
             share: PrerecordShare::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(
                 settings.recording.max_recordings,

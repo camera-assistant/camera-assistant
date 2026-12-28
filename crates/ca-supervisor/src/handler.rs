@@ -529,6 +529,7 @@ impl Supervisor {
         );
         Ok(ValidatedSource {
             key: ConnectionKey {
+                camera: None,
                 target: target.clone(),
                 options: built.connection_options(),
             },
@@ -577,7 +578,15 @@ impl Supervisor {
                     .with_detail("limit", "max_streams"),
             );
         }
-        if let Some(entry) = existing.filter(|entry| unchanged(entry, put, &validated)) {
+        if let Some(entry) = existing.filter(|entry| {
+            unchanged(entry, put, &validated)
+                && entry.sources.iter().all(|source| {
+                    state
+                        .connections
+                        .get(&source.connection)
+                        .is_some_and(|c| c.key.camera == put.camera_id)
+                })
+        }) {
             // A window a full driver queue kept from a connection reaches it
             // now: the put is the same, the connection's window may not be.
             let connections: Vec<String> = entry
@@ -661,6 +670,12 @@ impl Supervisor {
             ApiError::new(ErrorCode::InvalidStreamId, err.to_string())
                 .with_detail("stream_id", put.stream_id.as_str())
         })?;
+        if let Some(camera) = &put.camera_id {
+            StreamId::new(camera).map_err(|_| {
+                ApiError::new(ErrorCode::InvalidRequest, "invalid camera_id")
+                    .with_detail("field", "camera_id")
+            })?;
+        }
         if put.sources.is_empty() {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
@@ -679,11 +694,14 @@ impl Supervisor {
             .with_detail("field", "prerecord_ms")
             .with_detail("limit", "max_prerecord_ms"));
         }
-        let validated = put
+        let mut validated = put
             .sources
             .iter()
             .map(|source| self.validate_source(&stream_id, source))
             .collect::<Result<Vec<_>, _>>()?;
+        for source in &mut validated {
+            source.key.camera.clone_from(&put.camera_id);
+        }
         Ok((stream_id, validated))
     }
 
@@ -777,7 +795,11 @@ impl Supervisor {
         );
         let spec = driver_spec(&id, source);
         let config = ConnectionConfig {
-            linger: self.settings.linger,
+            linger: if source.key.camera.is_some() {
+                Duration::ZERO
+            } else {
+                self.settings.linger
+            },
             ..ConnectionConfig::default()
         };
         let span = tracing::info_span!("connection", connection.id = %id, source = %source.target);
@@ -1995,7 +2017,10 @@ fn driver_spec(id: &str, source: &ValidatedSource) -> DriverSpec {
 /// streams.
 fn switchable(state: &State, id: &str, source: &ValidatedSource) -> bool {
     state.connections.get(id).is_some_and(|entry| {
-        !entry.key.target.signaled() && !source.target.signaled() && entry.port == source.port()
+        entry.key.camera == source.key.camera
+            && !entry.key.target.signaled()
+            && !source.target.signaled()
+            && entry.port == source.port()
     })
 }
 
@@ -2808,6 +2833,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn stream_put_validates_and_enforces_the_limit() {
         let s = supervisor("/bin/sh", Arc::new(SystemClock));
+        let bad_camera = json!({"id":1, "type":"stream/put", "camera_id":"bad id!",
+            "stream_id":"a", "sources":[{"protocol":"fake","url":"fake://cam/"}]});
+        let err = error(call(&s, &bad_camera.to_string()).await);
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert_eq!(err.details["field"], "camera_id");
         let err = error(call(&s, &put("bad id!", "fake://cam/", false)).await);
         assert_eq!(err.code, ErrorCode::InvalidStreamId);
         assert_eq!(err.details["stream_id"], "bad id!");

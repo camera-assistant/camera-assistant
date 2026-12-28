@@ -2130,3 +2130,94 @@ async fn coturn_rfc8656_7_1_a_server_listed_over_udp_and_tcp_gets_one_allocation
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grouped_webrtc_viewers_choose_their_stream_and_leave_independently() {
+    let main = FakeCamera::start(CameraConfig::default(), clock())
+        .await
+        .unwrap();
+    let sub = FakeCamera::start(CameraConfig::default(), clock())
+        .await
+        .unwrap();
+    let Daemon {
+        supervisor: s,
+        demux,
+        stop_tcp,
+        ..
+    } = supervisor();
+    for (id, cam) in [("main", &main), ("sub", &sub)] {
+        result(
+            call(
+                &s,
+                1,
+                &json!({"id":1,"type":"stream/put","camera_id":"front","stream_id":id,
+            "sources":[ca_testing::source(&cam.url(),json!({}))]}),
+            )
+            .await,
+        );
+    }
+    ca_webrtc::install_crypto_provider();
+    let mut viewers = Vec::new();
+    for (id, cam) in [("sub", &sub), ("main", &main)] {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut viewer = Viewer::new(socket.local_addr().unwrap(), clock().now()).unwrap();
+        let mut events = subscription(
+            call(
+                &s,
+                1,
+                &json!({"id":2,"type":"webrtc/offer","stream_id":id,
+            "session_id":id,"sdp":viewer.offer()}),
+            )
+            .await,
+        );
+        drive(
+            &mut viewer,
+            &socket,
+            &mut events,
+            &mut Vec::new(),
+            relay_signaling,
+            |_, viewer| viewer.is_connected() && viewer.packets().len() >= 10,
+        )
+        .await;
+        assert_eq!(cam.stats().describes.load(Ordering::Relaxed), 1);
+        if id == "sub" {
+            assert_eq!(main.stats().describes.load(Ordering::Relaxed), 0);
+        }
+        viewers.push((viewer, socket, events));
+    }
+    let get_pid = |stream: Value| stream["sources"][0]["connection"]["worker"]["pid"].clone();
+    let pid = get_pid(stream_where(&s, "sub", |v| v["state"] == "live").await);
+    assert_eq!(
+        get_pid(stream_where(&s, "main", |v| v["state"] == "live").await),
+        pid
+    );
+    result(
+        call(
+            &s,
+            1,
+            &json!({"id":3,"type":"session/close","session_id":"sub"}),
+        )
+        .await,
+    );
+    stream_where(&s, "sub", |v| v["state"] == "idle").await;
+    let (mut viewer, socket, mut events) = viewers.pop().unwrap();
+    let before = viewer.packets().len();
+    drive(
+        &mut viewer,
+        &socket,
+        &mut events,
+        &mut Vec::new(),
+        relay_signaling,
+        |_, viewer| viewer.packets().len() >= before + 15,
+    )
+    .await;
+    assert_eq!(
+        get_pid(stream_where(&s, "main", |v| v["state"] == "live").await),
+        pid
+    );
+    s.shutdown().await;
+    demux.stop();
+    stop_tcp.cancel();
+    main.stop().await;
+    sub.stop().await;
+}

@@ -1,5 +1,5 @@
 //! A connection's driver: one task per `SourceConnection` that owns the
-//! state machine and the worker process. It resolves the host, spawns and
+//! state machine and a standalone worker or a channel to a shared camera worker. It resolves the host, spawns and
 //! stops the worker as the machine says, runs the linger and crash-backoff
 //! timers on the injected clock and publishes snapshots to the registry.
 //!
@@ -1509,7 +1509,7 @@ impl Driver {
     /// The worker process exited: its sessions close, the permits go
     /// back, and the machine restarts it with backoff if it crashed.
     fn on_worker_exited(&mut self, status: ExitStatus) {
-        self.worker = None;
+        let first_exit = self.worker.take().is_none_or(|worker| worker.first_exit());
         self.signals_ended(SignalCloseCode::WorkerGone, "the source's worker exited");
         self.connect.release("worker exited");
         self.switch_connect.release("worker exited");
@@ -1538,7 +1538,9 @@ impl Driver {
         if self.machine.crashes() > crashes {
             self.snapshot.crashes = self.machine.crashes();
             self.snapshot.last_crash = Some(self.shared.clock.wall_now());
-            self.shared.count_crash();
+            if first_exit {
+                self.shared.count_crash();
+            }
             tracing::error!(
                 code = status.code(),
                 signal = status.signal(),
@@ -1639,19 +1641,52 @@ impl Driver {
     /// Starts the worker and hands it the source; a failed start counts as
     /// a crash, so the machine retries with its backoff.
     async fn spawn_worker(&mut self, addrs: Vec<SocketAddr>) {
-        let ports: Vec<u16> = self.spec.port.into_iter().collect();
-        match self.shared.manager.spawn(&ports) {
+        let camera = {
+            let state = self.shared.lock();
+            state
+                .connections
+                .get(&self.spec.connection_id)
+                .and_then(|entry| {
+                    let id = entry.key.camera.as_ref()?;
+                    let ports = state
+                        .connections
+                        .values()
+                        .filter(|other| other.key.camera.as_ref() == Some(id))
+                        .filter_map(|other| other.port)
+                        .collect::<std::collections::BTreeSet<_>>();
+                    Some((id.clone(), ports.into_iter().collect()))
+                })
+        };
+        let spec = self
+            .spec
+            .source_spec(addrs, self.machine.backoff_position(), self.prerecord_ms);
+        let result = if let Some((id, ports)) = camera {
+            self.shared
+                .manager
+                .camera_stream(
+                    &id,
+                    ports,
+                    spec,
+                    &self.shared.tracker,
+                    self.shared.shutdown_budget,
+                )
+                .await
+        } else {
+            let ports: Vec<u16> = self.spec.port.into_iter().collect();
+            let started = self.shared.manager.spawn(&ports);
+            match started {
+                Ok(mut worker) => {
+                    if let Err(err) = worker.run_source(&spec).await {
+                        tracing::warn!(pid = worker.pid(), error = %err, "source could not be sent to the worker");
+                    }
+                    Ok(worker)
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match result {
             Ok(mut worker) => {
                 self.worker_serial = self.worker_serial.wrapping_add(1);
-                // The schedule continues where the last worker's left off.
-                let spec = self.spec.source_spec(
-                    addrs,
-                    self.machine.backoff_position(),
-                    self.prerecord_ms,
-                );
-                if let Err(err) = worker.run_source(&spec).await {
-                    tracing::warn!(pid = worker.pid(), error = %err, "source could not be sent to the worker");
-                }
                 self.snapshot.worker = Some(WorkerProcess {
                     pid: worker.pid(),
                     started: self.shared.clock.now(),
@@ -2543,6 +2578,7 @@ mod tests {
                     backchannel: false,
                     prerecord_ms: 0,
                     key: crate::registry::ConnectionKey {
+                        camera: None,
                         target: crate::registry::SourceTarget::Url(
                             ca_core::source_url::SourceUrl::parse("fake://127.0.0.1/").unwrap(),
                         ),
@@ -4060,6 +4096,7 @@ mod tests {
             "c1".into(),
             ConnectionEntry {
                 key: ConnectionKey {
+                    camera: None,
                     target: crate::registry::SourceTarget::Url(url),
                     options: serde_json::json!({}),
                 },
@@ -4644,6 +4681,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: crate::registry::ConnectionKey {
+                    camera: None,
                     target: crate::registry::SourceTarget::Signaled {
                         protocol: "webrtc",
                         stream: "front".into(),
