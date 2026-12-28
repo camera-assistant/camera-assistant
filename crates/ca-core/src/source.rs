@@ -23,7 +23,7 @@ use crate::codec::{Codec, Kind};
 use crate::ingest::{IngestCounters, IngestStats};
 use crate::media::MediaPacket;
 use crate::negotiate::TrackInfo;
-use crate::prerecord::PrerecordShared;
+use crate::prerecord::{PrerecordShare, PrerecordShared};
 use crate::runner::ProbeGate;
 use crate::signaling::SignalingOpener;
 use crate::source_url::SourceUrl;
@@ -925,17 +925,29 @@ impl TrackSet {
     /// An empty set whose tracks will enforce `limits` and time their
     /// activity from `origin` (the clock's reading at creation).
     pub fn new(limits: TrackLimits, origin: Instant) -> Arc<Self> {
+        Self::with_prerecord(limits, origin, &PrerecordShare::default())
+    }
+
+    /// Like [`Self::new`], charging this connection to its camera's budget.
+    pub fn with_prerecord(
+        limits: TrackLimits,
+        origin: Instant,
+        share: &PrerecordShare,
+    ) -> Arc<Self> {
         let (ready, _rx) = watch::channel(false);
-        Arc::new_cyclic(|weak| Self {
-            limits,
-            origin,
-            tracks: RwLock::new(Vec::new()),
-            ready,
-            ingest: Arc::default(),
-            feeds: Arc::new(Feeds::new(weak.clone())),
-            tag: 0,
-            live: None,
-            prerecord_shared: Arc::default(),
+        Arc::new_cyclic(|weak| {
+            share.register(weak.clone());
+            Self {
+                limits,
+                origin,
+                tracks: RwLock::new(Vec::new()),
+                ready,
+                ingest: Arc::default(),
+                feeds: Arc::new(Feeds::new(weak.clone())),
+                tag: 0,
+                live: None,
+                prerecord_shared: share.shared(),
+            }
         })
     }
 
@@ -1107,6 +1119,9 @@ impl TrackSet {
             forward_to,
             Arc::clone(&self.prerecord_shared),
         ));
+        if id.kind() == Kind::Audio {
+            self.prerecord_shared.register_audio(&track);
+        }
         self.tracks
             .write()
             .unwrap_or_else(PoisonError::into_inner)

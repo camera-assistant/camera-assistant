@@ -38,8 +38,15 @@ is designed with.
   never held for a whole frame. Every queue is bounded by age. Keyframes
   are requested from the camera instead of replaying old ones. The target
   is glass-to-glass p50 under 300 ms on LAN.
-- **Isolated.** One sandboxed worker process per camera connection. A
-  crash costs that camera's viewers, never the other cameras.
+- **Isolated.** The supervisor currently starts one sandboxed worker per
+  connection. A worker can also run additional streams from the same camera
+  on separate control sockets. Each has its own tracks, reconnect schedule
+  and pre-record window. Only streams with pre-record enabled share the
+  worker's pre-record budget, in equal parts. A detection-only stream keeps
+  its live GOP cache without taking a pre-record share. All connections
+  share the worker's recording limit. Attached connections support recording
+  and live output pipes. WebRTC viewer sessions use the primary connection,
+  which owns the shared UDP socket and ICE router.
 - **Least privilege by default.** The container image starts unprivileged
   and needs no capability. On a root launch only main keeps root so a new
   supervisor can bind the same sockets. Both children drop privileges before

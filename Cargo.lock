@@ -687,6 +687,7 @@ dependencies = [
  "ca-core",
  "ca-ipc",
  "ca-testing",
+ "futures-util",
  "libc",
  "rustix",
  "serde_json",

@@ -407,6 +407,86 @@ async fn a_sandboxed_worker_plays_hls_over_http() {
     server.stop().await;
 }
 
+/// Two independent listeners on one camera. Each waits for its own grant
+/// and reaches Live under the same worker's network restrictions.
+#[cfg(feature = "source-http")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_sandboxed_worker_opens_both_camera_ports() {
+    use ca_testing::fake_http::FakeHttp;
+    let main = FakeHttp::start().await.unwrap();
+    let sub = FakeHttp::start().await.unwrap();
+    serve_live(&main);
+    serve_live(&sub);
+    let source = |server: &FakeHttp, id: &str| SourceSpec {
+        connection_id: id.into(),
+        target: ca_ipc::SourceTarget::Url(format!(
+            "http://camera.test:{}/live/index.m3u8",
+            server.addr().port()
+        )),
+        peer_host: "camera.test".into(),
+        peer_addrs: vec![server.addr()],
+        ..spec("{}")
+    };
+    let mut worker = manager()
+        .spawn(&[main.addr().port(), sub.addr().port()])
+        .unwrap();
+    assert!(matches!(
+        worker.next_event().await,
+        WorkerEvent::Ready { .. }
+    ));
+    worker.run_source(&source(&main, "main")).await.unwrap();
+    let mut stream = worker.attach(&source(&sub, "sub")).await.unwrap();
+    // Either channel can cross a stats tick while the other starts.
+    macro_rules! next_state {
+        ($channel:ident) => {
+            loop {
+                match $channel.next_event().await {
+                    WorkerEvent::Stats(_) => continue,
+                    event => break event,
+                }
+            }
+        };
+    }
+    assert_eq!(
+        next_state!(worker),
+        WorkerEvent::Report(WorkerReport::Connecting)
+    );
+    assert_eq!(
+        next_state!(stream),
+        WorkerEvent::Report(WorkerReport::Connecting)
+    );
+    worker
+        .send_to(&mut stream, &ca_ipc::ToWorker::ConnectGranted, &[])
+        .await
+        .unwrap();
+    assert!(matches!(next_state!(stream), WorkerEvent::Tracks(_)));
+    assert_eq!(next_state!(stream), WorkerEvent::Report(WorkerReport::Live));
+    assert_eq!(main.requests(), []);
+    worker.grant_connect().await.unwrap();
+    assert!(matches!(next_state!(worker), WorkerEvent::Tracks(_)));
+    assert_eq!(next_state!(worker), WorkerEvent::Report(WorkerReport::Live));
+    worker
+        .send_to(
+            &mut stream,
+            &ca_ipc::ToWorker::Shutdown { deadline_ms: 2000 },
+            &[],
+        )
+        .await
+        .unwrap();
+    loop {
+        match stream.next_event().await {
+            WorkerEvent::SourceStopped => break,
+            WorkerEvent::Stats(_) => {}
+            event => panic!("expected substream to stop, got {event:?}"),
+        }
+    }
+    assert_eq!(stream.next_event().await, WorkerEvent::ChannelClosed);
+    assert!(matches!(worker.next_event().await, WorkerEvent::Stats(_)));
+    assert!(worker.stop(Duration::from_secs(5)).await.success());
+    main.stop().await;
+    sub.stop().await;
+}
+
 /// `https` under the sandbox: seccomp has to allow what TLS needs, as for
 /// `rtsps`; the certificate is pinned, so it may name another host.
 #[cfg(feature = "source-http")]

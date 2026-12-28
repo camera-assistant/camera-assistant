@@ -639,7 +639,7 @@ pub(crate) mod test_support {
                 sent < 1000,
                 "the socket took {sent} messages without a wait"
             );
-            let mut write = std::pin::pin!(worker.candidate("s1", &filler));
+            let mut write = std::pin::pin!(worker.fill_socket(&filler));
             match settled(&mut write, Duration::from_millis(200)).await {
                 Some(written) => written.unwrap(),
                 None => return,

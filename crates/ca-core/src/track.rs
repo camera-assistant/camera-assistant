@@ -87,7 +87,7 @@ pub const DEFAULT_GOP_CACHE_FRAMES: usize = 1024;
 /// default address space (`limits.worker_address_space`, 1 GiB), from
 /// which the supervisor derives it. The window is a time
 /// (`prerecord_ms`), and what it holds follows the stream's bitrate; this
-/// bound on a connection's pre-record frames together, its rings' and those
+/// bound on the camera's pre-record frames together, its rings' and those
 /// its recordings have not written yet, only keeps a camera sending far
 /// more than any real one (30 s above about 140 Mbit/s) from taking its
 /// worker's memory, so that camera gets a shorter pre-record instead.
@@ -121,8 +121,8 @@ pub struct TrackLimits {
     /// The GOP cache keeps only the keyframe once a GOP has more frames
     /// than this, keyframe included; a keyframe alone is always kept.
     pub gop_cache_frames: usize,
-    /// The pre-record frames of a connection's tracks (video, audio, derived
-    /// ones too) take no more than this together, counted as
+    /// The pre-record budget for the worker. Connections with a nonzero
+    /// window divide it equally, each across its tracks, counted as
     /// [`PRERECORD_FRAME_OVERHEAD`](crate::prerecord::PRERECORD_FRAME_OVERHEAD)
     /// plus the payload per frame, whoever holds them: the rings, and the
     /// recordings that took them in a snapshot and have not written them yet. A
@@ -958,9 +958,9 @@ impl Feeds {
 /// in the critical section where it reaches the ring, the descriptor and
 /// the broadcast, so each lands wholly before a switch or not at all.
 #[derive(Debug)]
-struct Fed {
+pub(crate) struct Fed {
     /// The pre-record ring.
-    ring: Prerecord,
+    pub(crate) ring: Prerecord,
     /// The tag ([`Feeds`]) of the source whose writes the track takes:
     /// the track's own at first, the standby's from the switch to it on.
     source: u8,
@@ -1481,7 +1481,7 @@ impl Track {
     }
 
     /// The pre-record ring and the source the track takes, locked.
-    fn lock_prerecord(&self) -> std::sync::MutexGuard<'_, Fed> {
+    pub(crate) fn lock_prerecord(&self) -> std::sync::MutexGuard<'_, Fed> {
         self.prerecord
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1495,6 +1495,15 @@ impl Track {
     /// is.
     fn leads_prerecord(&self) -> bool {
         self.tag == 0 && self.id == TrackId::new(Kind::Video, 0)
+    }
+
+    /// Reclaim this ring's excess immediately on a camera budget change.
+    pub(crate) fn rebalance_prerecord(&self) {
+        let mut fed = self.lock_prerecord();
+        fed.ring.rebalance(self.limits.prerecord_bytes);
+        if self.leads_prerecord() {
+            self.prerecord_shared.set_floor(fed.ring.oldest());
+        }
     }
 
     /// Sets how far back, by arrival, the pre-record ring holds this track's
@@ -1823,7 +1832,7 @@ impl Track {
                 track = %self.id,
                 gop_bytes = truncation.gop_bytes,
                 held = truncation.held,
-                limit = self.limits.prerecord_bytes,
+                limit = truncation.limit,
                 truncations = truncation.count,
                 "prerecord: GOP exceeds prerecord_bytes, keeping only its start"
             );
@@ -3266,6 +3275,138 @@ mod tests {
     #[test]
     fn the_pre_record_is_bounded_to_512_mib_per_connection_by_default() {
         assert_eq!(TrackLimits::default().prerecord_bytes, 536_870_912);
+    }
+
+    #[test]
+    fn shrinking_a_share_reclaims_audio_before_the_latest_video_gop() {
+        use crate::prerecord::PrerecordShare;
+        let budget = Arc::default();
+        let mut main = PrerecordShare::new(Arc::clone(&budget));
+        let mut sub = PrerecordShare::new(budget);
+        let t0 = SystemClock.now();
+        let limits = TrackLimits {
+            prerecord_bytes: 4 * (10 + PRERECORD_FRAME_OVERHEAD),
+            ..TrackLimits::default()
+        };
+        let set = crate::source::TrackSet::with_prerecord(limits, t0, &main);
+        let mut publisher = set.publisher();
+        let video = publisher.declare(
+            Kind::Video,
+            Codec::H264 {
+                profile_level_id: None,
+                sps: None,
+                pps: None,
+            },
+            90_000,
+        );
+        let audio = publisher.declare(Kind::Audio, Codec::Opus { channels: 2 }, 48_000);
+        main.set_enabled(true);
+        for track in [&video, &audio] {
+            track.set_prerecord(Some(Duration::from_secs(10)));
+            for ms in 0..2 {
+                assert!(track.publish_frame(timed(t0, ms, ms == 0, 10)));
+            }
+        }
+        sub.set_enabled(true);
+        assert_eq!(prerecord(&video, t0), [0, 1]);
+        assert_eq!(prerecord(&audio, t0), Vec::<i64>::new());
+        video.set_prerecord(None);
+        video.set_prerecord(Some(Duration::from_secs(10)));
+        for ms in 2..4 {
+            assert!(audio.publish_frame(timed(t0, ms, false, 10)));
+        }
+        assert_eq!(prerecord(&audio, t0), [2, 3]);
+        assert!(video.publish_frame(timed(t0, 4, true, 10)));
+        assert_eq!(prerecord(&video, t0), [4]);
+        assert_eq!(prerecord(&audio, t0), [3]);
+    }
+
+    #[test]
+    fn a_closed_siblings_snapshot_still_leaves_video_priority_over_audio() {
+        use crate::prerecord::PrerecordShare;
+        let budget = Arc::default();
+        let mut main = PrerecordShare::new(Arc::clone(&budget));
+        let mut sub = PrerecordShare::new(budget);
+        let t0 = SystemClock.now();
+        let limits = TrackLimits {
+            prerecord_bytes: 4 * (10 + PRERECORD_FRAME_OVERHEAD),
+            ..TrackLimits::default()
+        };
+        let other = crate::source::TrackSet::with_prerecord(limits, t0, &sub);
+        let sibling = other
+            .publisher()
+            .declare(Kind::Audio, Codec::Opus { channels: 2 }, 48_000);
+        let window = Some(Duration::from_secs(10));
+        sub.set_enabled(true);
+        sibling.set_prerecord(window);
+        assert!(sibling.publish_frame(timed(t0, 0, false, 10)));
+        let _snapshot = sibling.prerecord_snapshot(t0).unwrap();
+        sibling.set_prerecord(None);
+        sub.set_enabled(false);
+
+        main.set_enabled(true);
+        let set = crate::source::TrackSet::with_prerecord(limits, t0, &main);
+        let mut publisher = set.publisher();
+        let video = publisher.declare(
+            Kind::Video,
+            Codec::H264 {
+                profile_level_id: None,
+                sps: None,
+                pps: None,
+            },
+            90_000,
+        );
+        let audio = publisher.declare(Kind::Audio, Codec::Opus { channels: 2 }, 48_000);
+        video.set_prerecord(window);
+        audio.set_prerecord(window);
+        for ms in 0..3 {
+            assert!(audio.publish_frame(timed(t0, ms, false, 10)));
+        }
+        assert!(video.publish_frame(timed(t0, 3, true, 10)));
+        assert_eq!(prerecord(&video, t0), [3]);
+        assert_eq!(prerecord(&audio, t0), [1, 2]);
+    }
+
+    #[test]
+    fn an_idle_connection_releases_its_excess_when_another_window_opens() {
+        use crate::prerecord::PrerecordShare;
+        let t0 = SystemClock.now();
+        let budget = Arc::default();
+        let mut main = PrerecordShare::new(Arc::clone(&budget));
+        let mut sub = PrerecordShare::new(budget);
+        let limits = TrackLimits {
+            prerecord_bytes: 4 * (10 + PRERECORD_FRAME_OVERHEAD),
+            ..TrackLimits::default()
+        };
+        let a = crate::source::TrackSet::with_prerecord(limits, t0, &main);
+        let b = crate::source::TrackSet::with_prerecord(limits, t0, &sub);
+        let codec = Codec::H264 {
+            profile_level_id: None,
+            sps: None,
+            pps: None,
+        };
+        let video = a.publisher().declare(Kind::Video, codec.clone(), 90_000);
+        let second = b.publisher().declare(Kind::Video, codec, 90_000);
+        main.set_enabled(true);
+        video.set_prerecord(Some(Duration::from_secs(10)));
+        for ms in 0..4 {
+            assert!(video.publish_frame(timed(t0, ms, true, 10)));
+        }
+        assert_eq!(prerecord(&video, t0), [0, 1, 2, 3]);
+        sub.set_enabled(true);
+        assert_eq!(prerecord(&video, t0), [2, 3]);
+        second.set_prerecord(Some(Duration::from_secs(10)));
+        for ms in 0..2 {
+            assert!(second.publish_frame(timed(t0, ms, true, 10)));
+        }
+        assert_eq!(prerecord(&second, t0), [0, 1]);
+        sub.set_enabled(false);
+        second.set_prerecord(None);
+        for ms in 4..7 {
+            assert!(video.publish_frame(timed(t0, ms, ms == 4, 10)));
+        }
+        sub.set_enabled(true);
+        assert_eq!(prerecord(&video, t0), Vec::<i64>::new());
     }
 
     #[test]

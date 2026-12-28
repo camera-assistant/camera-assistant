@@ -558,6 +558,42 @@ fn source_error(code: &str, message: &str) -> SourceError {
     }
 }
 
+/// A second connection's control socket. Its identity comes from the
+/// supervisor's attachment, never from an untrusted report.
+#[derive(Debug)]
+pub struct Attached {
+    /// Ties writes and timeout handling to the correct worker incarnation.
+    owner: RelayOwner,
+    /// Retire both halves together after a possibly partial write.
+    channel: Option<(Sender, Receiver)>,
+    /// Distinguish an abandoned partial write from peer closure.
+    stalled: bool,
+    /// Bound each untrusted report just as on the inherited channel.
+    trims: Trims,
+}
+
+impl Attached {
+    /// Reads a validated report. No attached connection can supply a
+    /// process memory descriptor.
+    pub async fn next_event(&mut self) -> WorkerEvent {
+        let Some((_, rx)) = &mut self.channel else {
+            return WorkerEvent::ChannelClosed;
+        };
+        let event = match rx.recv_msg::<ToSupervisor>().await {
+            Ok(Some((message, _))) => map_message(message, None, &mut self.trims),
+            Ok(None) => WorkerEvent::ChannelClosed,
+            Err(err) => WorkerEvent::ChannelError(err.to_string()),
+        };
+        if matches!(
+            event,
+            WorkerEvent::ChannelClosed | WorkerEvent::ChannelError(_)
+        ) {
+            self.channel = None;
+        }
+        event
+    }
+}
+
 /// A running worker.
 #[derive(Debug)]
 pub struct Worker {
@@ -591,7 +627,30 @@ pub struct Worker {
     killed: bool,
 }
 
+/// A cancelled write may have left a partial frame on the inherited socket.
+struct ControlWrite<'a> {
+    /// Owner of the inherited socket.
+    worker: &'a mut Worker,
+    /// Cleared when the write or its internal deadline completes.
+    pending: bool,
+}
+
+impl Drop for ControlWrite<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.worker.stalled = true;
+            self.worker.kill("control write cancelled");
+        }
+    }
+}
+
 impl Worker {
+    /// Fill an unread test socket without invoking the cancellation policy.
+    #[cfg(test)]
+    pub(crate) async fn fill_socket(&mut self, filler: &str) -> Result<(), IpcError> {
+        self.control.send(filler.as_bytes(), &[]).await
+    }
+
     /// The process id.
     pub const fn pid(&self) -> u32 {
         self.pid
@@ -628,18 +687,66 @@ impl Worker {
             return Err(IpcError::Stalled { deadline_ms });
         }
         let deadline = self.clock.sleep(CONTROL_WRITE_DEADLINE);
+        let mut guard = ControlWrite {
+            worker: self,
+            // stop consumes the worker and owns the kill on its shorter
+            // deadline. No command can follow its Shutdown frame.
+            pending: !matches!(message, ToWorker::Shutdown { .. }),
+        };
         tokio::select! {
             biased;
-            sent = self.control.send_msg(message, fds) => sent,
+            sent = guard.worker.control.send_msg(message, fds) => {
+                guard.pending = false;
+                sent
+            },
             () = deadline => {
-                self.stalled = true;
+                guard.pending = false;
+                guard.worker.stalled = true;
                 tracing::warn!(
-                    pid = self.pid,
+                    pid = guard.worker.pid,
                     kind = message.name(),
                     deadline_ms,
                     "worker took no control message within the deadline; its channel is given up on"
                 );
-                self.kill("control write timed out");
+                guard.worker.kill("control write timed out");
+                Err(IpcError::Stalled { deadline_ms })
+            }
+        }
+    }
+
+    /// Addresses a command and its descriptors to a particular stream.
+    pub async fn send_to(
+        &mut self,
+        stream: &mut Attached,
+        message: &ToWorker,
+        fds: &[BorrowedFd<'_>],
+    ) -> Result<(), IpcError> {
+        if stream.owner != self.relay_owner {
+            return Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "connection belongs to another worker",
+            )));
+        }
+        let deadline_ms = crate::millis(CONTROL_WRITE_DEADLINE);
+        let Some((mut tx, rx)) = stream.channel.take() else {
+            return Err(if stream.stalled {
+                IpcError::Stalled { deadline_ms }
+            } else {
+                IpcError::Io(io::ErrorKind::BrokenPipe.into())
+            });
+        };
+        tokio::select! {
+            biased;
+            sent = tx.send_msg(message, fds) => {
+                // Encoding and validation happen before the first socket write.
+                if matches!(sent, Ok(()) | Err(IpcError::TooLarge { .. } | IpcError::TooManyFds(_) | IpcError::Encode(_))) {
+                    stream.channel = Some((tx, rx));
+                }
+                sent
+            },
+            () = self.clock.sleep(CONTROL_WRITE_DEADLINE) => {
+                stream.stalled = true;
+                tracing::warn!(pid = self.pid, kind = message.name(), deadline_ms, "attached control write timed out, closing connection");
                 Err(IpcError::Stalled { deadline_ms })
             }
         }
@@ -659,6 +766,22 @@ impl Worker {
     pub async fn run_source(&mut self, spec: &SourceSpec) -> Result<(), IpcError> {
         self.send_pending_sockets().await?;
         self.send(&ToWorker::RunSource(spec.clone()), &[]).await
+    }
+
+    /// Starts another stream on this camera. The returned channel addresses
+    /// only this connection, starting with its first connect request. Its
+    /// reader must drain reports through shutdown, as for the main channel.
+    pub async fn attach(&mut self, spec: &SourceSpec) -> Result<Attached, IpcError> {
+        let (channel, remote) = Channel::pair()?;
+        self.send(&ToWorker::Attach(spec.clone()), &[remote.as_fd()])
+            .await?;
+        let (tx, rx) = channel.split();
+        Ok(Attached {
+            owner: self.relay_owner,
+            stalled: false,
+            channel: Some((tx, rx)),
+            trims: Trims::default(),
+        })
     }
 
     /// Lets the connection attempt the worker announced go ahead: the
@@ -1539,6 +1662,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stalled_attachment_closes_both_halves_and_spares_the_worker() {
+        let dir = crate::test_support::private_dir("worker-stalled-attachment");
+        let clock = Arc::new(FakeClock::default());
+        let mut worker = deaf_worker(&dir, clock.clone());
+        let (channel, fd) = Channel::pair().unwrap();
+        let mut stream = Attached {
+            owner: worker.relay_owner(),
+            stalled: false,
+            channel: Some(channel.split()),
+            trims: Trims::default(),
+        };
+        let message = ToWorker::Reoffer {
+            session_id: "s".into(),
+            sdp: "x".repeat(128 * 1024),
+        };
+        let advance = async {
+            loop {
+                tokio::task::yield_now().await;
+                clock.advance(CONTROL_WRITE_DEADLINE);
+            }
+        };
+        tokio::select! {
+            () = advance => panic!("clock stopped"),
+            () = async {
+                while worker.send_to(&mut stream, &message, &[]).await.is_ok() {}
+            } => {}
+        }
+        assert!(stream.channel.is_none());
+        assert_eq!(stream.next_event().await, WorkerEvent::ChannelClosed);
+        assert!(matches!(
+            worker.send_to(&mut stream, &message, &[]).await,
+            Err(IpcError::Stalled { .. })
+        ));
+        worker.grant_connect().await.unwrap();
+        assert!(!worker.killed);
+        drop((worker, fd));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_attached_channel_targets_commands_and_validates_reports() {
+        let dir = crate::test_support::private_dir("worker-attached");
+        let mut worker = deaf_worker(&dir, Arc::new(SystemClock));
+        let (channel, fd) = Channel::pair().unwrap();
+        let (tx, rx) = channel.split();
+        let mut stream = Attached {
+            owner: RelayOwner::next(),
+            stalled: false,
+            channel: Some((tx, rx)),
+            trims: Trims::default(),
+        };
+        let (mut reports, mut commands) = Channel::from_fd(fd).unwrap().split();
+        let grant = ToWorker::ConnectGranted;
+        assert!(
+            matches!(worker.send_to(&mut stream, &grant, &[]).await, Err(IpcError::Io(err)) if err.kind() == io::ErrorKind::InvalidInput)
+        );
+        stream.owner = worker.relay_owner();
+        let oversized = ToWorker::Reoffer {
+            session_id: "s".into(),
+            sdp: "x".repeat(ca_ipc::MAX_MESSAGE_BYTES),
+        };
+        assert!(matches!(
+            worker.send_to(&mut stream, &oversized, &[]).await,
+            Err(IpcError::TooLarge { .. })
+        ));
+        worker.send_to(&mut stream, &grant, &[]).await.unwrap();
+        let received = crate::test_support::settled(
+            &mut std::pin::pin!(commands.recv_msg::<ToWorker>()),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(received.0, grant);
+        reports
+            .send_msg(&ToSupervisor::SourceState(SourceState::Live), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.next_event().await,
+            WorkerEvent::Report(WorkerReport::Live)
+        );
+        reports.send(&[0xff; 3], &[]).await.unwrap();
+        assert!(matches!(
+            stream.next_event().await,
+            WorkerEvent::ChannelError(_)
+        ));
+        assert!(stream.channel.is_none());
+        assert!(
+            matches!(worker.send_to(&mut stream, &grant, &[]).await, Err(IpcError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+        );
+        drop((reports, commands));
+        assert_eq!(stream.next_event().await, WorkerEvent::ChannelClosed);
+        drop(worker);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_message_that_does_not_decode_ends_the_relay_as_a_channel_error() {
         let (ours, theirs) = Channel::pair().unwrap();
         let (mut tx, _theirs_rx) = Channel::from_fd(theirs).unwrap().split();
@@ -1859,6 +2081,63 @@ mod tests {
         let mut config = crate::test_support::environment("/bin/sh").worker;
         config.binary = script;
         WorkerManager::new(config, None, clock).spawn(&[]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_write_retires_only_the_affected_channel() {
+        use crate::test_support::{fill_control, settled};
+        let dir = crate::test_support::private_dir("cancel-control");
+        let mut worker = deaf_worker(&dir, Arc::new(FakeClock::default()));
+        let (channel, fd) = Channel::pair().unwrap();
+        let mut stream = Attached {
+            owner: worker.relay_owner(),
+            stalled: false,
+            channel: Some(channel.split()),
+            trims: Trims::default(),
+        };
+        let message = ToWorker::Reoffer {
+            session_id: "s".into(),
+            sdp: "x".repeat(128 * 1024),
+        };
+        {
+            let mut write = std::pin::pin!(async {
+                loop {
+                    worker.send_to(&mut stream, &message, &[]).await.unwrap();
+                }
+            });
+            assert!(
+                settled(&mut write, Duration::from_millis(100))
+                    .await
+                    .is_none()
+            );
+        }
+        assert!(stream.channel.is_none());
+        worker.grant_connect().await.unwrap();
+        fill_control(&mut worker).await;
+        let spec = SourceSpec {
+            connection_id: "c1".into(),
+            target: ca_ipc::SourceTarget::Url("fake://cam/".into()),
+            options: "{}".into(),
+            peer_host: "cam".into(),
+            peer_addrs: vec![],
+            backoff: ca_ipc::BackoffPosition::default(),
+            prerecord_ms: 0,
+        };
+        {
+            let mut write = std::pin::pin!(worker.attach(&spec));
+            assert!(
+                settled(&mut write, Duration::from_millis(100))
+                    .await
+                    .is_none()
+            );
+        }
+        assert!(worker.killed);
+        assert!(matches!(
+            worker.grant_connect().await,
+            Err(IpcError::Stalled { .. })
+        ));
+        drop((worker, fd));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Regression: a worker that stopped reading its control channel held

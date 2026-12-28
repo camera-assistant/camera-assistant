@@ -141,7 +141,7 @@ use ca_ipc::{RecordingReport, RecordingSpec};
 use tokio::io::Interest;
 use tokio::net::unix::pipe;
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::params;
 
@@ -312,7 +312,7 @@ struct Handle {
     /// Asks the recording to end, with the first reason given.
     stop: watch::Sender<Option<EndReason>>,
     /// Its task.
-    task: JoinHandle<()>,
+    task: AbortOnDropHandle<()>,
 }
 
 /// The worker's running recordings by id, and where their reports go. A recording
@@ -345,15 +345,40 @@ impl Recordings {
     }
 
     /// Starts `start`'s recording, its start the clock's reading now.
+    #[cfg(test)]
     pub(crate) fn start(&mut self, start: RecordingStart) {
+        self.start_reserved(
+            start,
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        );
+    }
+
+    /// Starts a recording holding one of the worker's slots.
+    pub(crate) fn start_reserved(
+        &mut self,
+        start: RecordingStart,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
         let started = start.clock.now();
         let (stop, requested) = watch::channel(None);
         let recording_id = start.spec.recording_id.clone();
-        let task = spawn_named(
-            "recording",
-            run(start, started, requested, self.reports.clone()),
+        let reports = self.reports.clone();
+        let task = spawn_named("recording", async move {
+            let closed = run(start, started, requested, reports.clone()).await;
+            // The pipe and buffers are gone. The next recording may start
+            // as soon as the supervisor observes this report.
+            drop(permit);
+            let _sent = reports.send(closed).await;
+        });
+        self.running.insert(
+            recording_id,
+            Handle {
+                stop,
+                task: AbortOnDropHandle::new(task),
+            },
         );
-        self.running.insert(recording_id, Handle { stop, task });
     }
 
     /// Asks `recording_id` to end for `reason`, unless it ends already;
@@ -486,7 +511,7 @@ async fn run(
     started: Instant,
     mut requested: watch::Receiver<Option<EndReason>>,
     reports: mpsc::Sender<(String, RecordingReport)>,
-) {
+) -> (String, RecordingReport) {
     let RecordingStart {
         spec,
         pipe,
@@ -517,7 +542,7 @@ async fn run(
         }
         Err(reason) => reason,
     };
-    recording.finish(reason).await;
+    recording.finish(reason).await
 }
 
 /// A recording's subscriptions, the queue they fill, and the sample entries
@@ -1748,7 +1773,7 @@ impl Recording {
     /// is the last report, its duration where the file's media ends
     /// ([`Self::reached`]). Its `bytes` is the file's length: the bytes the
     /// pipe took and those it did not take in time.
-    async fn finish(mut self, mut reason: EndReason) {
+    async fn finish(mut self, mut reason: EndReason) -> (String, RecordingReport) {
         self.reached = self.reached.max(self.muxer.media_end());
         if reason != EndReason::ClientGone {
             if self.begun {
@@ -1773,7 +1798,6 @@ impl Recording {
         let Self {
             id,
             pipe,
-            reports,
             written,
             left_out,
             gaps,
@@ -1798,8 +1822,7 @@ impl Recording {
             duration_ms,
             gaps,
         };
-        // As in `send_reports`.
-        let _sent = reports.send((id, closed)).await;
+        (id, closed)
     }
 
     /// Writes the pending bytes as the pipe takes them, for at most
@@ -3777,11 +3800,19 @@ mod tests {
         let mut rig = Rig::with(Some(h264()), None, false, 16);
         let _reader = rig.start(spec(0, LONG, true));
         settle().await;
-        rig.recordings.running.clear();
+        let Handle { stop, task } = rig.recordings.running.remove("k1").unwrap();
+        drop(stop);
         assert_eq!(
             rig.until_closed().await,
             vec![closed("shutting_down", 0, 0, 0)]
         );
+        task.await.unwrap();
+
+        let mut rig = Rig::with(Some(h264()), None, false, 16);
+        let reader = rig.start(spec(0, LONG, true));
+        settle().await;
+        rig.recordings.running.clear();
+        assert_eq!(reader.rest().await, b"");
     }
 
     /// A recording reports its first `MAX_GAP_REPORTS` gaps one by one and
