@@ -55,6 +55,15 @@ is designed with.
   share the worker's recording limit, UDP socket and ICE router. The
   `stream_id` in `webrtc/offer` selects the viewer's tracks. A viewer stays
   on that stream until the client closes the session.
+- **Media delivery.** Core services own the existing Unix and mutual TLS
+  listeners, authenticate clients, and forward commands to the supervisor
+  over a service-only Unix socket. For a recording or live GET the supervisor
+  hands core the read end of the worker's pipe once, using `SCM_RIGHTS`.
+  Core checks recording length against the worker's final count. LL-HLS
+  sessions for the same output share one framed pipe and window in core.
+  Media flows directly from worker to core. The supervisor still owns the
+  shared WebRTC ports and TURN relays. Restarting core cuts current HTTP
+  bodies and client connections. Clients reconnect and request new outputs.
 - **Core recovery.** Core services send a `stream/reconcile` snapshot
   with the complete `stream_ids` list and a `definitions` array of
   `stream/put` payloads without the command type. A known stream can be
@@ -78,13 +87,16 @@ is designed with.
   a first snapshot without opening a control connection. The crash tests
   inject snapshots through a fixture available only with `source-fake`.
 - **Least privilege by default.** The container image starts unprivileged
-  and needs no capability. On a root launch only main keeps root so a new
-  supervisor can bind the same sockets. Both children drop privileges before
+  and needs no capability. On a root launch only main keeps root so both
+  children can rebind privileged sockets after a restart. Both children drop privileges before
   their runtimes start. On root launches the administrator socket remains
-  root-owned. After dropping privileges the supervisor binds a separate
+  root-owned. After dropping privileges core binds a separate
   `core-<main-pid>.sock` (0600) for the service UID. It uses the socket
   directory if owned by the service, otherwise a private directory
   `/tmp/ca-core-<uid>` (0700). Provide writable `/tmp` in the latter case.
+  The supervisor binds its private `ipc-<main-pid>.sock` in that same
+  service directory, or alongside the control socket on non-root launches.
+  Both ends check the peer UID.
   The supervisor and workers apply every available sandbox
   layer and report missing protections at startup. C code that decodes camera bytes is to
   run in a throwaway decoder process with no network and no files; none
@@ -426,7 +438,7 @@ ports, the environment, `pids_limit`, `mem_limit`); Docker's tmpfs takes
 `uid=65532,gid=65532` in place of `U`.
 
 Started as root instead (`--user 0`), main keeps its launching credentials.
-The supervisor binds its sockets before dropping to `CA_USER` and `CA_GROUP`.
+Core and supervisor bind their public sockets before dropping to `CA_USER` and `CA_GROUP`.
 Core services drop to the same ids. The image sets both to 65532. This mode
 needs CAP_SETUID and CAP_SETGID for the drop and CAP_KILL for main to signal
 its children after the drop, and its socket and data directories may

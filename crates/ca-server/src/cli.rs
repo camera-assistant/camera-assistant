@@ -35,23 +35,7 @@ pub(crate) enum Command {
     Serve(Box<ServeArgs>),
     /// The core services runtime, launched only by main.
     #[command(hide = true)]
-    CoreServices {
-        /// PID expected after the credential drop.
-        parent: i32,
-        /// Service uid.
-        uid: u32,
-        /// Service gid.
-        gid: u32,
-        /// Shared logging format.
-        format: LogFormat,
-        /// Effective log filter.
-        level: String,
-        /// The supervisor's Unix control socket.
-        socket: PathBuf,
-        /// Test registry snapshot for the core crash harness.
-        #[cfg(feature = "source-fake")]
-        test_demand: Option<PathBuf>,
-    },
+    CoreServices(Box<ServeArgs>),
     /// Run one camera connection; started by the supervisor, never by hand.
     #[command(hide = true)]
     Worker(WorkerArgs),

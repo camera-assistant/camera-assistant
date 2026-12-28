@@ -1,0 +1,747 @@
+//! Private control link. One ordered command stream per core incarnation,
+//! one reply socketpair per call. A subscription keeps its reply channel
+//! for events. Only pipe descriptors and completion metadata cross this
+//! link (unix(7) `SCM_RIGHTS`), never the media they describe.
+
+use std::collections::BTreeSet;
+use std::os::fd::{AsFd as _, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ca_api::{
+    ConnectionId, Event, Handler, HlsAnswer, HlsError, HlsRequest, InFlight, LiveBody,
+    LiveBodyError, Outcome, RecordingBody, RecordingBodyError,
+};
+use ca_api_types::command::Command;
+use ca_api_types::error::{ApiError, ErrorCode};
+use ca_api_types::frame::Hello;
+use ca_api_types::hls::HlsCloseReason;
+use ca_core::clock::{Clock, SystemClock};
+use ca_core::id::{HlsId, LiveId, RecordingId};
+use ca_core::task::spawn_named;
+use ca_ipc::{Channel, IpcError, Receiver, Sender};
+use futures_util::{FutureExt as _, StreamExt as _};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::{Settings, Supervisor, hls::Windows};
+
+/// Each request with a reply carries the other end of its socketpair.
+#[derive(Serialize, Deserialize)]
+enum Request {
+    /// Dispatch on behalf of this client.
+    Command(u64, Box<Command>),
+    /// Drop a subscription, returning any final event.
+    Cancel(u64, u64),
+    /// Session cleanup, including during a pending create.
+    Closed(u64),
+    /// Fetch a recording and the final byte count.
+    Recording(String),
+    /// Fetch unframed live video.
+    Live(String),
+    /// Fetch one shared framed live output.
+    Window(String),
+    /// End an invalid or overflowing window.
+    Failed(String, HlsCloseReason),
+    /// Touch an HLS session and name its window.
+    Touch(String),
+    /// HTTP metrics.
+    Metrics,
+    /// Close all clients before orderly shutdown.
+    Shutdown,
+}
+
+/// The first reply to a command. Subscriptions then receive events to EOF.
+#[derive(Serialize, Deserialize)]
+enum Reply {
+    /// Failed command.
+    Error(ApiError),
+    /// Payload and subscription flag.
+    Result(Value, bool),
+}
+
+/// Encode trusted API values as JSON since command options include arbitrary
+/// JSON objects. Split large list results at the IPC frame cap.
+async fn send<T: Serialize + Sync>(tx: &mut Sender, value: &T) -> Result<(), IpcError> {
+    let bytes = serde_json::to_vec(value).map_err(|e| IpcError::Encode(e.to_string()))?;
+    for chunk in bytes.chunks(ca_ipc::MAX_MESSAGE_BYTES) {
+        tx.send(chunk, &[]).await?;
+    }
+    tx.send(&[], &[]).await
+}
+
+/// End of channel before the empty delimiter discards the whole reply.
+async fn receive<T: serde::de::DeserializeOwned>(rx: &mut Receiver) -> Option<T> {
+    let mut data = Vec::new();
+    loop {
+        let frame = rx.recv().await.ok()??;
+        if frame.payload.is_empty() {
+            return serde_json::from_slice(&data).ok();
+        }
+        data.extend_from_slice(&frame.payload);
+        if data.len() > ca_api::OUTBOUND_BUDGET_BYTES {
+            return None;
+        }
+    }
+}
+
+/// Deliver a command result before its events. A slow consumer blocks
+/// only this subscription and remains subject to its existing queue cap.
+async fn respond(mut tx: Sender, result: Outcome) -> Result<(), IpcError> {
+    let (reply, events) = match result {
+        Outcome::Error(error) => (Reply::Error(error), None),
+        Outcome::Result(value) => (Reply::Result(value, false), None),
+        Outcome::Subscribed(events) => (Reply::Result(serde_json::json!({}), true), Some(events)),
+        Outcome::SubscribedWith { result, events } => (Reply::Result(result, true), Some(events)),
+    };
+    send(&mut tx, &reply).await?;
+    if let Some(mut events) = events {
+        while let Some(event) = events.recv().await {
+            send(&mut tx, &event).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Start the operation before reading another request. A waiting live create
+/// thus registers its subscription before the next cancel can arrive.
+async fn dispatch(s: &Supervisor, request: Request, mut tx: Sender) -> Result<(), IpcError> {
+    match request {
+        Request::Command(id, command) => {
+            respond(tx, s.handle(ConnectionId(id), *command).await).await
+        }
+        Request::Cancel(id, sub) => send(&mut tx, &s.unsubscribed(ConnectionId(id), sub)).await,
+        Request::Recording(id) => {
+            let body = s.shared.lock().take_recording_body(&id);
+            tx.send_msg(&body.as_ref().err().copied(), &[]).await?;
+            if let Ok(pipe) = body {
+                tx.send_reader(&(), pipe.reader).await?;
+                tracing::info!(event = "recording_fetched", recording.id = %id, "recording pipe handed to core");
+                if let Ok(count) = pipe.written.await {
+                    tx.send_msg(&count, &[]).await?;
+                }
+            }
+            Ok(())
+        }
+        Request::Live(id) => {
+            let body = s.shared.lock().take_live_body(&id);
+            tx.send_msg(&body.as_ref().err().copied(), &[]).await?;
+            if let Ok(pipe) = body {
+                tx.send_reader(&pipe.mime, pipe.reader).await?;
+            }
+            Ok(())
+        }
+        Request::Touch(id) => {
+            let output = s.shared.lock().touch(&id, s.shared.clock.now());
+            tx.send_msg(&output, &[]).await
+        }
+        Request::Window(id) => {
+            let reader = s.shared.lock().take_window(&id);
+            if let Some(reader) = reader {
+                tx.send_reader(&(), reader).await?;
+            }
+            Ok(())
+        }
+        Request::Metrics => send(&mut tx, &s.metrics_snapshot().await).await,
+        Request::Shutdown => {
+            s.close_sessions();
+            tx.send_msg(&(), &[]).await
+        }
+        Request::Failed(..) | Request::Closed(..) => Ok(()),
+    }
+}
+
+/// One core lifetime. Cancellation drops every pending call before orphaning
+/// its sessions. In particular, no create can run after connection cleanup.
+async fn connected(
+    s: &Arc<Supervisor>,
+    socket: UnixStream,
+    ready: &mut Option<oneshot::Sender<()>>,
+) -> Result<(), IpcError> {
+    let (mut tx, mut rx) = Channel::from_fd(socket.into_std()?.into())?.split();
+    let mut clients = BTreeSet::new();
+    let mut pending = futures_util::stream::FuturesUnordered::new();
+    send(&mut tx, &s.hello()).await?;
+    if rx.recv_msg::<()>().await?.is_none() {
+        return Ok(());
+    }
+    if let Some(ready) = ready.take() {
+        let _sent = ready.send(());
+    }
+    let result = loop {
+        let frame = tokio::select! {
+            Some(()) = pending.next() => continue,
+            frame = rx.recv() => match frame {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
+            },
+        };
+        let Ok(request) = serde_json::from_slice::<Request>(&frame.payload) else {
+            break Err(IpcError::Decode("core request".into()));
+        };
+        match request {
+            Request::Closed(id) => {
+                clients.remove(&id);
+                s.connection_closed(ConnectionId(id));
+                continue;
+            }
+            Request::Failed(id, reason) => {
+                s.shared.lock().close_hls_output(&id, reason);
+                continue;
+            }
+            Request::Command(id, _) => {
+                clients.insert(id);
+            }
+            _ => {}
+        }
+        let Ok([fd]): Result<[OwnedFd; 1], _> = frame.fds.try_into() else {
+            break Err(IpcError::FdsTruncated);
+        };
+        let channel = match Channel::from_fd(fd) {
+            Ok(channel) => channel,
+            Err(e) => break Err(e.into()),
+        };
+        let (reply, mut closed) = channel.split();
+        let mut work = Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = dispatch(s, request, reply) => {}
+                _ = closed.recv() => {}
+            }
+        });
+        if work.as_mut().now_or_never().is_none() {
+            pending.push(work);
+        }
+    };
+    drop(pending);
+    for id in clients {
+        s.connection_closed(ConnectionId(id));
+    }
+    let mut state = s.shared.lock();
+    state.core_writer = None;
+    drop(state);
+    result
+}
+
+/// Supervisor accepts one authenticated core at a time.
+pub(crate) async fn listen(
+    listener: UnixListener,
+    s: Arc<Supervisor>,
+    stop: CancellationToken,
+    ready: oneshot::Sender<()>,
+) -> Result<(), ca_api::ServeError> {
+    let mut ready = Some(ready);
+    s.shared.lock().hls.remote = true;
+    loop {
+        let stream = tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            result = listener.accept() => match result {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    tracing::warn!(%error, "core accept failed");
+                    SystemClock.sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+        };
+        if !same_user(&stream) {
+            continue;
+        }
+        tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            result = connected(&s, stream, &mut ready) => if let Err(error) = result {
+                tracing::warn!(%error, "core disconnected");
+            }
+        }
+    }
+}
+
+/// Both endpoints run with the service UID.
+fn same_user(socket: &UnixStream) -> bool {
+    socket
+        .peer_cred()
+        .is_ok_and(|cred| cred.uid() == rustix::process::geteuid().as_raw())
+}
+
+/// Ordered, bounded queue to the current supervisor. Abandon an overloaded
+/// link rather than lose cleanup messages or leak subscriptions.
+#[derive(Clone)]
+pub(crate) struct Link {
+    /// Request and optional reply socket.
+    requests: mpsc::Sender<(Request, Option<OwnedFd>)>,
+    /// End every connection on loss of this generation.
+    gone: CancellationToken,
+}
+
+impl Link {
+    /// Losing an ordered request invalidates the generation.
+    fn push(&self, request: Request, fd: Option<OwnedFd>) -> Option<()> {
+        if self.requests.try_send((request, fd)).is_err() {
+            self.gone.cancel();
+            return None;
+        }
+        Some(())
+    }
+
+    /// Dropping the receiver cancels the corresponding remote operation.
+    fn call(&self, request: Request) -> Option<Receiver> {
+        let (channel, fd) = Channel::pair().ok()?;
+        self.push(request, Some(fd))?;
+        Some(channel.split().1)
+    }
+
+    /// Stop window readers when their supervisor disappears.
+    pub(crate) async fn disconnected(&self) {
+        self.gone.cancelled().await;
+    }
+
+    /// One framed media reader per shared output.
+    pub(crate) async fn window(&self, id: &str) -> Option<tokio::net::unix::pipe::Receiver> {
+        Some(
+            self.call(Request::Window(id.to_owned()))?
+                .recv_reader::<()>()
+                .await
+                .ok()??
+                .1,
+        )
+    }
+
+    /// End the output at its owner when parsing fails.
+    pub(crate) fn failed(&self, id: String, reason: HlsCloseReason) {
+        let _queued = self.push(Request::Failed(id, reason), None);
+    }
+
+    /// Notify the supervisor of every LL-HLS request for its idle clock.
+    async fn touch(&self, id: &str) -> Option<String> {
+        self.call(Request::Touch(id.to_owned()))?
+            .recv_msg::<Option<String>>()
+            .await
+            .ok()??
+            .0
+    }
+}
+
+/// Authenticate the supervisor before forwarding any client input.
+async fn connect(path: &Path) -> Option<(Hello, Sender, Receiver)> {
+    let socket = UnixStream::connect(path).await.ok()?;
+    if !same_user(&socket) {
+        return None;
+    }
+    let (tx, mut rx) = Channel::from_fd(socket.into_std().ok()?.into())
+        .ok()?
+        .split();
+    Some((receive(&mut rx).await?, tx, rx))
+}
+
+/// One channel writer per generation. No other task can interrupt a frame.
+async fn pump(
+    mut tx: Sender,
+    mut rx: Receiver,
+    mut queue: mpsc::Receiver<(Request, Option<OwnedFd>)>,
+    gone: &CancellationToken,
+) {
+    let writing = async {
+        while let Some((request, fd)) = queue.recv().await {
+            let Ok(payload) = serde_json::to_vec(&request) else {
+                break;
+            };
+            let fds = fd.as_ref().map(|fd| [fd.as_fd()]);
+            if tx
+                .send(&payload, fds.as_ref().map_or(&[], |fds| fds.as_slice()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = writing => {},
+        _ = rx.recv() => {},
+        () = gone.cancelled() => {}
+    }
+    gone.cancel();
+}
+
+/// Core's handler keeps transport concerns and all media consumption local.
+struct Core {
+    /// Both children are the same executable and use the same build features.
+    hello: Hello,
+    /// Published anew after a supervisor restart.
+    current: watch::Receiver<Link>,
+    /// Local LL-HLS windows.
+    windows: Arc<Windows>,
+}
+
+impl Core {
+    /// Clone before awaiting so no watch lock crosses a suspension.
+    fn link(&self) -> Link {
+        self.current.borrow().clone()
+    }
+
+    /// Forward calls and retain subscription sockets until cancellation.
+    async fn command(&self, id: ConnectionId, command: Command) -> Option<Outcome> {
+        let link = self.link();
+        let mut rx = link.call(Request::Command(id.0, Box::new(command)))?;
+        let (result, sub) = match receive(&mut rx).await? {
+            Reply::Error(e) => return Some(Outcome::Error(e)),
+            Reply::Result(result, sub) => (result, sub),
+        };
+        if !sub {
+            return Some(Outcome::Result(result));
+        }
+        let session = result
+            .get("hls_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let windows = self.windows.clone();
+        if let Some(key) = &session {
+            let output = link.touch(key).await?;
+            windows.join(key.clone(), output, link.clone());
+        }
+        let (events, receiver) = mpsc::channel(32);
+        let _task = spawn_named("core.events", async move {
+            loop {
+                tokio::select! {
+                    () = events.closed() => break,
+                    () = link.gone.cancelled() => break,
+                    event = receive::<Event>(&mut rx) => {
+                        let Some(event) = event else { break };
+                        if events.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(key) = session {
+                windows.remove(&key);
+            }
+        });
+        Some(Outcome::SubscribedWith {
+            result,
+            events: receiver,
+        })
+    }
+}
+
+impl Handler for Core {
+    fn hello(&self) -> Hello {
+        self.hello.clone()
+    }
+    fn disconnected(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.link().gone.cancelled_owned()
+    }
+    async fn handle(&self, id: ConnectionId, command: Command) -> Outcome {
+        self.command(id, command).await.unwrap_or_else(|| {
+            Outcome::Error(ApiError::new(
+                ErrorCode::InternalError,
+                "supervisor unavailable",
+            ))
+        })
+    }
+    async fn cancel_subscription(&self, id: ConnectionId, sub: u64) -> Option<Event> {
+        receive(&mut self.link().call(Request::Cancel(id.0, sub))?).await?
+    }
+    fn connection_closed(&self, id: ConnectionId) {
+        let _queued = self.link().push(Request::Closed(id.0), None);
+    }
+    async fn metrics_snapshot(&self) -> Option<ca_api_types::Metrics> {
+        receive(&mut self.link().call(Request::Metrics)?).await?
+    }
+    async fn fetch_recording(&self, id: RecordingId) -> Result<RecordingBody, RecordingBodyError> {
+        let missing = RecordingBodyError::NotFound;
+        let mut rx = self
+            .link()
+            .call(Request::Recording(id.to_string()))
+            .ok_or(missing)?;
+        if let Some(error) = rx
+            .recv_msg::<Option<RecordingBodyError>>()
+            .await
+            .ok()
+            .flatten()
+            .ok_or(missing)?
+            .0
+        {
+            return Err(error);
+        }
+        let ((), reader) = rx.recv_reader::<()>().await.ok().flatten().ok_or(missing)?;
+        let (mut report, written) = oneshot::channel();
+        let _task = spawn_named("core.written", async move {
+            tokio::select! {
+                () = report.closed() => {}
+                result = rx.recv_msg::<u64>() => if let Ok(Some((count, _))) = result {
+                    let _sent = report.send(count);
+                }
+            }
+        });
+        Ok(RecordingBody {
+            reader: Box::new(reader),
+            written,
+        })
+    }
+    async fn fetch_live(&self, id: LiveId) -> Result<LiveBody, LiveBodyError> {
+        let missing = LiveBodyError::NotFound;
+        let mut rx = self
+            .link()
+            .call(Request::Live(id.to_string()))
+            .ok_or(missing)?;
+        if let Some(error) = rx
+            .recv_msg::<Option<LiveBodyError>>()
+            .await
+            .ok()
+            .flatten()
+            .ok_or(missing)?
+            .0
+        {
+            return Err(error);
+        }
+        let (mime, reader) = rx.recv_reader().await.ok().flatten().ok_or(missing)?;
+        Ok(LiveBody {
+            reader: Box::new(reader),
+            mime,
+        })
+    }
+    async fn hls(&self, id: &HlsId, request: HlsRequest) -> HlsAnswer {
+        self.link()
+            .touch(id.as_str())
+            .await
+            .ok_or_else(|| (HlsError::NotFound, InFlight::default()))?;
+        self.windows.serve(id, request).await
+    }
+}
+
+/// Reconnect without replacing the API listeners or accepting queued
+/// commands from a previous generation.
+pub(crate) async fn frontend(
+    server: ca_api::Server,
+    path: PathBuf,
+    settings: Settings,
+    shutdown: CancellationToken,
+) {
+    let close = CancellationToken::new();
+    let mut server = Some(server);
+    let (mut publish, mut api) = (None::<watch::Sender<Link>>, None);
+    loop {
+        let connected = tokio::select! {
+            () = shutdown.cancelled() => break,
+            value = connect(&path) => value,
+        };
+        let Some((hello, mut tx, rx)) = connected else {
+            SystemClock.sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let (requests, queue) = mpsc::channel(256);
+        let gone = CancellationToken::new();
+        let link = Link {
+            requests,
+            gone: gone.clone(),
+        };
+        if let Some(sender) = &mut publish {
+            sender.send_replace(link.clone());
+        } else {
+            let (sender, current) = watch::channel(link.clone());
+            publish = Some(sender);
+            let windows = Arc::new(Windows::new(
+                settings.limits.hls.unwrap_or(crate::HlsLimits::DEFAULT),
+                settings.limits.live.start_timeout,
+            ));
+            let handler = Arc::new(Core {
+                hello,
+                current,
+                windows,
+            });
+            let Some(listener) = server.take() else {
+                break;
+            };
+            api = Some(spawn_named(
+                "core.api",
+                listener.serve(handler, Arc::new(SystemClock), close.clone()),
+            ));
+        }
+        if tx.send_msg(&(), &[]).await.is_err() {
+            gone.cancel();
+            continue;
+        }
+        let task = spawn_named("core.link", async move {
+            pump(tx, rx, queue, &gone).await;
+        });
+        tokio::select! {
+            () = shutdown.cancelled() => {
+                if let Some(mut reply) = link.call(Request::Shutdown) {
+                    tokio::select! {
+                        _ = reply.recv() => {},
+                        () = SystemClock.sleep(Duration::from_millis(300)) => {}
+                    }
+                }
+                break;
+            }
+            _ = task => {}
+        }
+    }
+    close.cancel();
+    if let Some(task) = api {
+        let _ended = task.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::missing_docs_in_private_items,
+        reason = "test code"
+    )]
+
+    use super::*;
+    use crate::test_support::{environment, settings};
+
+    fn pair() -> (Sender, Receiver) {
+        let (left, right) = Channel::pair().unwrap();
+        (left.split().0, Channel::from_fd(right).unwrap().split().1)
+    }
+
+    #[tokio::test]
+    async fn replies_cross_frame_boundaries_without_consuming_the_next_event() {
+        let (tx, mut rx) = pair();
+        let (events, stream) = mpsc::channel(1);
+        let event = Event {
+            class: ca_api::EventClass::Signaling,
+            payload: serde_json::json!({"type":"closed"}),
+        };
+        events.send(event.clone()).await.unwrap();
+        drop(events);
+        let value = Value::String("x".repeat(ca_ipc::MAX_MESSAGE_BYTES));
+        let sending = respond(
+            tx,
+            Outcome::SubscribedWith {
+                result: value.clone(),
+                events: stream,
+            },
+        );
+        let reading = async {
+            assert!(matches!(receive(&mut rx).await,Some(Reply::Result(v,true)) if v==value));
+            assert_eq!(receive::<Event>(&mut rx).await, Some(event));
+            assert!(rx.recv().await.unwrap().is_none());
+        };
+        let (result, ()) = tokio::join!(sending, reading);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_and_over_budget_replies_never_publish_a_result() {
+        let (mut tx, mut rx) = pair();
+        tx.send(b"true", &[]).await.unwrap();
+        drop(tx);
+        assert_eq!(receive::<bool>(&mut rx).await, None);
+        let (mut tx, mut rx) = pair();
+        let too_large = "x".repeat(ca_api::OUTBOUND_BUDGET_BYTES);
+        let (_, result) = tokio::join!(send(&mut tx, &too_large), receive::<String>(&mut rx));
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn losing_a_cleanup_message_retires_the_link_and_drops_reply_sockets() {
+        let (requests, queue) = mpsc::channel(1);
+        let link = Link {
+            requests,
+            gone: CancellationToken::new(),
+        };
+        let mut response = link.call(Request::Metrics).unwrap();
+        assert!(!link.gone.is_cancelled());
+        assert!(link.push(Request::Closed(1), None).is_none());
+        assert!(link.gone.is_cancelled());
+        drop(queue);
+        assert!(response.recv().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_outputs_and_cancelled_calls_leave_the_next_request_usable() {
+        let supervisor = Arc::new(Supervisor::new(
+            settings("test.sock".into()),
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+        ));
+        let (left, right) = UnixStream::pair().unwrap();
+        let (mut tx, mut rx) = Channel::from_fd(right.into_std().unwrap().into())
+            .unwrap()
+            .split();
+        let mut signal = None;
+        let client = async {
+            let hello = receive::<Hello>(&mut rx).await.unwrap();
+            tx.send_msg(&(), &[]).await.unwrap();
+            let (requests, queue) = mpsc::channel(8);
+            let gone = CancellationToken::new();
+            let link = Link {
+                requests,
+                gone: gone.clone(),
+            };
+            let (_sender, current) = watch::channel(link.clone());
+            let core = Core {
+                hello,
+                current,
+                windows: Arc::new(Windows::new(
+                    crate::HlsLimits::DEFAULT,
+                    Duration::from_secs(1),
+                )),
+            };
+            let actions = async {
+                drop(link.call(Request::Metrics));
+                assert!(matches!(
+                    core.fetch_live(LiveId::new("unknown").unwrap()).await,
+                    Err(LiveBodyError::NotFound)
+                ));
+                assert!(matches!(
+                    core.fetch_recording(RecordingId::new("unknown").unwrap())
+                        .await,
+                    Err(RecordingBodyError::NotFound)
+                ));
+                assert!(link.window("missing").await.is_none());
+                link.failed("missing".into(), HlsCloseReason::InternalError);
+                assert!(core.cancel_subscription(ConnectionId(1), 2).await.is_none());
+                assert!(core.metrics_snapshot().await.is_some());
+                gone.cancel();
+            };
+            tokio::join!(pump(tx, rx, queue, &gone), actions);
+            core.disconnected().await;
+        };
+        let (result, ()) = tokio::join!(connected(&supervisor, left, &mut signal), client);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_requests_and_missing_descriptors_end_only_the_current_link() {
+        let supervisor = Arc::new(Supervisor::new(
+            settings("test.sock".into()),
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+        ));
+        for request in [
+            b"?".to_vec(),
+            serde_json::to_vec(&Request::Metrics).unwrap(),
+        ] {
+            let (left, right) = UnixStream::pair().unwrap();
+            let (mut tx, mut rx) = Channel::from_fd(right.into_std().unwrap().into())
+                .unwrap()
+                .split();
+            let (ready, wait) = oneshot::channel();
+            let mut signal = Some(ready);
+            let client = async {
+                assert!(receive::<Hello>(&mut rx).await.is_some());
+                tx.send_msg(&(), &[]).await.unwrap();
+                wait.await.unwrap();
+                tx.send(&request, &[]).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(connected(&supervisor, left, &mut signal), client);
+            if request == b"?" {
+                assert!(matches!(result, Err(IpcError::Decode(_))));
+            } else {
+                assert!(matches!(result, Err(IpcError::FdsTruncated)));
+            }
+        }
+    }
+}

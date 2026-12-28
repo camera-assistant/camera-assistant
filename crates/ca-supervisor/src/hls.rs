@@ -1,14 +1,12 @@
-//! LL-HLS sessions as the supervisor keeps them: the live outputs whose
-//! records it reads into an LL-HLS window itself, the sessions that play
-//! them, and the answers to their HTTP requests (`ca_api_types::hls`,
-//! `ca_api::hls`).
+//! The supervisor owns LL-HLS sessions and output demand. Core fills the
+//! shared windows and serves HTTP from them (`ca_api_types::hls`, `ca_api::hls`).
 //!
 //! An HLS output is a framed live output (`ca_ipc::fragments`) with no
 //! owner: it is created as `live/create` creates one, its start handed to
 //! the stream's connection with the write end of a pipe, and it is demand
-//! on that connection as a viewer is. The supervisor reads the pipe from the
-//! start (`hls.reader`), and once the worker's `Started` comes it tells the
-//! worker a reader took it, at once and with no fetch deadline. The first
+//! on that connection as a viewer is. The supervisor acknowledges the
+//! worker's `Started` without an HTTP fetch deadline. Core takes the pipe
+//! for the first session and reads it until the worker closes it. The first
 //! record makes the window ([`Window::new`]), each later one is pushed into
 //! it; the window's making and a push that publishes a part wake the
 //! blocked requests. The
@@ -52,7 +50,7 @@
 //! session ends while it waits is answered as one for no session.
 //!
 //! The windows hold at most [`HlsLimits::max_outputs`] times
-//! [`HlsLimits::window_bytes`] of media in the supervisor, the init segments
+//! [`HlsLimits::window_bytes`] of media in core, the init segments
 //! besides; the responses in flight hold at most
 //! [`HlsLimits::max_requests`] resources more, each one a window held.
 
@@ -426,7 +424,9 @@ pub(crate) struct HlsOutput {
     /// The worker's warning, for the sessions that join later.
     warning: Option<(LiveWarningCode, String)>,
     /// Its reader, aborted when the output ends.
-    _reader: RecordingTimer,
+    _reader: Option<RecordingTimer>,
+    /// Unregistered until handed to core on its first session.
+    handoff: Option<std::io::PipeReader>,
 }
 
 /// One LL-HLS session.
@@ -485,6 +485,8 @@ impl HlsSession {
 pub(crate) struct Hls {
     /// The limits; `None` without LL-HLS.
     pub(crate) limits: Option<HlsLimits>,
+    /// In the server tree only core reads and stores the media.
+    pub(crate) remote: bool,
     /// The outputs, by their live output's id.
     outputs: BTreeMap<String, HlsOutput>,
     /// The sessions, by id.
@@ -512,6 +514,7 @@ impl Hls {
     pub(crate) fn new(limits: Option<HlsLimits>) -> Self {
         Self {
             limits,
+            remote: false,
             outputs: BTreeMap::new(),
             sessions: BTreeMap::new(),
             last: 0,
@@ -1049,7 +1052,7 @@ fn register(
 }
 
 /// Starts an LL-HLS output of `stream_id` on its `source` connection: a
-/// framed live output whose pipe the supervisor reads itself; what a
+/// framed live output with one reader shared by its sessions; what a
 /// session joins of it.
 fn start_output(
     shared: &Arc<Shared>,
@@ -1071,7 +1074,14 @@ fn start_output(
     } = source;
     let live_id = ulid(shared.clock.wall_now()).map_err(internal)?;
     let (reader, writer) = std::io::pipe().map_err(internal)?;
-    let reader = pipe::Receiver::from_owned_fd(reader.into()).map_err(internal)?;
+    let (local, handoff) = if state.hls.remote {
+        (None, Some(reader))
+    } else {
+        (
+            Some(pipe::Receiver::from_owned_fd(reader.into()).map_err(internal)?),
+            None,
+        )
+    };
     let spec = LiveSpec {
         live_id: live_id.clone(),
         audio,
@@ -1099,23 +1109,26 @@ fn start_output(
         },
     );
     let feed = Arc::new(Feed::new());
-    let reader = spawn_named(
-        "hls.reader",
-        read(
-            Arc::clone(shared),
-            live_id.clone(),
-            Box::new(reader),
-            Arc::clone(&feed),
-            limits.window(),
-        ),
-    );
+    let reader = local.map(|reader| {
+        spawn_named(
+            "hls.reader",
+            read(
+                Arc::clone(shared),
+                live_id.clone(),
+                Box::new(reader),
+                Arc::clone(&feed),
+                limits.window(),
+            ),
+        )
+    });
     let output = HlsOutput {
         stream_id: stream_id.as_str().to_owned(),
         audio,
         feed,
         start: watch::Sender::new(Start::Starting),
         warning: None,
-        _reader: RecordingTimer(reader.abort_handle()),
+        _reader: reader.map(|task| RecordingTimer(task.abort_handle())),
+        handoff,
     };
     let joined = Joined::of(&live_id, &output);
     state.hls.outputs.insert(live_id.clone(), output);
@@ -1168,9 +1181,26 @@ async fn read(
     feed: Arc<Feed>,
     config: Config,
 ) {
+    let ended = consume(&live_id, &mut pipe, &feed, config).await;
+    match ended {
+        Ok(()) => tracing::debug!(live.id = %live_id, "LL-HLS output's pipe ended"),
+        Err(reason) => {
+            tracing::warn!(live.id = %live_id, reason = reason.as_str(), "LL-HLS output ended by its reader");
+            shared.lock().close_hls_output(&live_id, reason);
+        }
+    }
+}
+
+/// Decode frames in the consuming process without relaying payloads.
+async fn consume(
+    live_id: &str,
+    pipe: &mut (dyn AsyncRead + Unpin + Send),
+    feed: &Feed,
+    config: Config,
+) -> Result<(), HlsCloseReason> {
     let mut decoder = Decoder::new();
     let mut buffer = vec![0_u8; READ_BYTES];
-    let ended = loop {
+    loop {
         let want = decoder.wants().min(READ_BYTES);
         let room = buffer.get_mut(..want).unwrap_or_default();
         let read = match pipe.read(room).await {
@@ -1193,13 +1223,6 @@ async fn read(
             .try_for_each(|record| feed.take(record, config))
         {
             break Err(reason);
-        }
-    };
-    match ended {
-        Ok(()) => tracing::debug!(live.id = %live_id, "LL-HLS output's pipe ended"),
-        Err(reason) => {
-            tracing::warn!(live.id = %live_id, reason = reason.as_str(), "LL-HLS output ended by its reader");
-            shared.lock().close_hls_output(&live_id, reason);
         }
     }
 }
@@ -1262,12 +1285,25 @@ impl State {
         })
     }
 
+    /// Touch a remote session and return the output it shares.
+    pub(crate) fn touch(&mut self, id: &str, now: Instant) -> Option<String> {
+        let session = self.hls.sessions.get_mut(id)?;
+        session.touched = now;
+        Some(session.output.clone())
+    }
+
+    /// Transfer the framed pipe exactly once per output.
+    pub(crate) fn take_window(&mut self, id: &str) -> Option<std::io::PipeReader> {
+        self.hls.outputs.get_mut(id)?.handoff.take()
+    }
+}
+
+impl Caps {
     /// The refusal of a request of `hls_id` that would be in flight or
     /// block past `cap`, its warning rate-limited.
-    fn hls_request_refused(&mut self, cap: Cap, hls_id: &HlsId) -> HlsError {
-        let now = self.signaling.clock.now();
+    fn refused(&mut self, cap: Cap, hls_id: &HlsId, now: Instant) -> HlsError {
         let limit = cap.as_str();
-        if let Some(count) = self.hls.caps.of(cap).hit(now) {
+        if let Some(count) = self.of(cap).hit(now) {
             tracing::warn!(hls.id = %hls_id, limit, count, "LL-HLS request refused at its limit");
         }
         match cap {
@@ -1311,8 +1347,28 @@ pub(crate) async fn serve(shared: &Arc<Shared>, hls_id: &HlsId, request: HlsRequ
     let now = shared.clock.now();
     let none = |error| (error, InFlight::default());
     let asked = shared.lock().hls_asked(hls_id, now).map_err(none)?;
-    let in_flight = InFlight::new(take(shared, hls_id, &asked.in_flight).map_err(none)?);
-    match answer(shared, hls_id, request, &asked).await {
+    respond(shared.clock.as_ref(), hls_id, request, &asked, |cap| {
+        shared
+            .lock()
+            .hls
+            .caps
+            .refused(cap, hls_id, shared.clock.now())
+    })
+    .await
+}
+
+/// Keep the in-flight permits through the HTTP response, including errors.
+async fn respond(
+    clock: &dyn ca_core::clock::Clock,
+    hls_id: &HlsId,
+    request: HlsRequest,
+    asked: &Asked,
+    refused: impl Fn(Cap) -> HlsError + Sync,
+) -> HlsAnswer {
+    let in_flight = InFlight::new(
+        take(&asked.in_flight, &refused).map_err(|error| (error, InFlight::default()))?,
+    );
+    match answer(&refused, clock, hls_id, request, asked).await {
         Ok(reply) => Ok((reply, in_flight)),
         Err(error) => Err((error, in_flight)),
     }
@@ -1320,7 +1376,8 @@ pub(crate) async fn serve(shared: &Arc<Shared>, hls_id: &HlsId, request: HlsRequ
 
 /// The answer to `request` from the window `asked` names, once it has one.
 async fn answer(
-    shared: &Arc<Shared>,
+    refused: &(impl Fn(Cap) -> HlsError + Sync),
+    clock: &dyn ca_core::clock::Clock,
     hls_id: &HlsId,
     request: HlsRequest,
     asked: &Asked,
@@ -1329,8 +1386,8 @@ async fn answer(
     if let Answer::Done(answer) = asked.feed.answer(request) {
         return answer;
     }
-    let _blocked = take(shared, hls_id, &asked.blocked)?;
-    let deadline = shared.clock.sleep(asked.feed.block_bound(asked.before));
+    let _blocked = take(&asked.blocked, refused)?;
+    let deadline = clock.sleep(asked.feed.block_bound(asked.before));
     tokio::pin!(deadline);
     loop {
         tokio::select! {
@@ -1352,12 +1409,10 @@ async fn answer(
 /// A place among `places` of the session and of all, or the refusal of a
 /// request over either, its warning rate-limited.
 fn take(
-    shared: &Arc<Shared>,
-    hls_id: &HlsId,
     places: &Places,
+    refused: &impl Fn(Cap) -> HlsError,
 ) -> Result<Vec<tokio::sync::OwnedSemaphorePermit>, HlsError> {
     let (session_cap, all_cap) = places.caps;
-    let refused = |cap: Cap| shared.lock().hls_request_refused(cap, hls_id);
     let session = Arc::clone(&places.session)
         .try_acquire_owned()
         .map_err(|_| refused(session_cap))?;
@@ -1365,6 +1420,126 @@ fn take(
         .try_acquire_owned()
         .map_err(|_| refused(all_cap))?;
     Ok(vec![session, all])
+}
+
+/// Core retains request permits through response completion, even after close.
+pub(crate) struct Windows {
+    /// Bounds for the windows and clients.
+    limits: HlsLimits,
+    /// Rate-limited warnings for refused requests.
+    caps: Mutex<Caps>,
+    /// All active sessions, removed with their subscriptions.
+    sessions: Mutex<BTreeMap<String, Arc<Asked>>>,
+    /// Output lifetime follows pipe EOF. The last local session can go
+    /// away while the supervisor is already admitting another to the pipe.
+    feeds: Arc<Mutex<BTreeMap<String, Arc<Feed>>>>,
+    /// Global request budget.
+    requests: Arc<Semaphore>,
+    /// Global blocking budget.
+    blocked: Arc<Semaphore>,
+    /// Bound on waiting before the first part.
+    before: Duration,
+}
+
+impl Windows {
+    /// Empty on every new core process.
+    pub(crate) fn new(limits: HlsLimits, before: Duration) -> Self {
+        Self {
+            limits,
+            before,
+            caps: Mutex::default(),
+            sessions: Mutex::default(),
+            feeds: Arc::default(),
+            requests: places(limits.max_requests),
+            blocked: places(limits.max_blocked),
+        }
+    }
+
+    /// Each session joins an output or starts its one reader.
+    pub(crate) fn join(&self, id: String, output: String, link: crate::bridge::Link) {
+        let feed = self
+            .feeds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(output.clone())
+            .or_insert_with(|| {
+                let feed = Arc::new(Feed::new());
+                let target = feed.clone();
+                let feeds = self.feeds.clone();
+                let config = self.limits.window();
+                let _reader = spawn_named("core.hls.reader", async move {
+                    let read = async {
+                        let mut reader = link
+                            .window(&output)
+                            .await
+                            .ok_or(HlsCloseReason::InternalError)?;
+                        consume(&output, &mut reader, &target, config).await
+                    };
+                    tokio::select! {
+                        () = link.disconnected() => {},
+                        result = read => if let Err(reason) = result {
+                            link.failed(output.clone(), reason);
+                        }
+                    }
+                    feeds
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&output);
+                });
+                feed
+            })
+            .clone();
+        let asked = Asked {
+            feed,
+            before: self.before,
+            gone: CancellationToken::new(),
+            in_flight: Places {
+                session: places(self.limits.max_requests_per_session),
+                all: self.requests.clone(),
+                caps: (Cap::RequestsPerSession, Cap::Requests),
+            },
+            blocked: Places {
+                session: places(self.limits.max_blocked_per_session),
+                all: self.blocked.clone(),
+                caps: (Cap::BlockedPerSession, Cap::Blocked),
+            },
+        };
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, Arc::new(asked));
+    }
+
+    /// Wake blocked requests as soon as the subscription closes.
+    pub(crate) fn remove(&self, id: &str) {
+        let removed = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        if let Some(asked) = removed {
+            asked.gone.cancel();
+        }
+    }
+
+    /// Serve only local media, retaining the same blocking and flight limits.
+    pub(crate) async fn serve(&self, id: &HlsId, request: HlsRequest) -> HlsAnswer {
+        let asked = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id.as_str())
+            .cloned()
+            .ok_or_else(|| (HlsError::NotFound, InFlight::default()))?;
+        let clock = ca_core::clock::SystemClock;
+        respond(&clock, id, request, &asked, |cap| {
+            self.caps
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .refused(cap, id, ca_core::clock::Clock::now(&clock))
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

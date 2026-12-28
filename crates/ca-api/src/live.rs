@@ -86,7 +86,9 @@ impl fmt::Debug for LiveBody {
 }
 
 /// Why the handler has no body for a live output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize,
+)]
 pub enum LiveBodyError {
     /// No open live output has the id: answered 404 `live_not_found`.
     #[error("no open live output has this id")]
@@ -117,7 +119,7 @@ pub(crate) async fn fetch<H: Handler>(
         body: &body,
     };
     let handler = Arc::clone(&state.handler);
-    answer(&request, &|live_id| handler.live_body(live_id))
+    answer(&request, |id| handler.fetch_live(id)).await
 }
 
 /// Any other method on a live output's path, HEAD included: 405 with
@@ -165,9 +167,9 @@ pub fn live_id_of(path: &str) -> Option<LiveId> {
 
 /// The answer to `request`, the output taken from `lookup`: not generic
 /// over the handler, so every handler's route shares it.
-fn answer(
+async fn answer<F: Future<Output = Result<LiveBody, LiveBodyError>> + Send>(
     request: &Request<'_>,
-    lookup: &dyn Fn(&LiveId) -> Result<LiveBody, LiveBodyError>,
+    lookup: impl FnOnce(LiveId) -> F,
 ) -> Response {
     let peer = request.peer;
     if request.headers.contains_key(header::ORIGIN) {
@@ -212,7 +214,7 @@ fn answer(
         tracing::debug!(%peer, "live body refused: the path names no live id");
         return live_not_found();
     };
-    match lookup(&live_id) {
+    match lookup(live_id.clone()).await {
         Err(LiveBodyError::NotFound) => {
             tracing::debug!(%peer, live.id = %live_id, "live body refused: no open live output has this id");
             live_not_found()

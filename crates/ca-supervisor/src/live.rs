@@ -5,9 +5,8 @@
 //! mapping of a worker's live reports onto the API's events
 //! (`ca_api_types::live`).
 //!
-//! The worker makes the output; the supervisor owns its signaling and its
-//! body, and never sees a byte of it: the bytes go from the worker's write
-//! end to the body through the kernel. A live output is demand on its
+//! The supervisor owns signaling and transfers the reader to core on GET.
+//! The worker writes directly to that reader. A live output is demand on its
 //! connection, as a viewer is, from `live/create` until it ends. Its id is a
 //! ULID the supervisor generates, so no client can make two outputs share one.
 //!
@@ -36,11 +35,11 @@
 
 use std::time::Duration;
 
-use ca_api::{ConnectionId, Event, EventClass, LiveBody, LiveBodyError};
+use ca_api::{ConnectionId, Event, EventClass, LiveBodyError};
 use ca_api_types::live::{LiveCloseReason, LiveEvent, LiveWarningCode};
 use ca_core::text::plain;
 use ca_ipc::{LiveReport, STOPPED_AS_ASKED};
-use tokio::net::unix::pipe;
+
 use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::sync::oneshot;
 
@@ -148,7 +147,7 @@ pub(crate) struct LiveEntry {
     /// The MIME type, once started.
     pub(crate) mime: Option<String>,
     /// The body, until its `GET` takes it.
-    pub(crate) body: Option<pipe::Receiver>,
+    pub(crate) body: Option<std::io::PipeReader>,
     /// The slot reserved in the driver's queue for the fetch.
     pub(crate) fetch_slot: Option<OwnedPermit<DriverCommand>>,
     /// The slot reserved in the driver's queue for the stop: a full queue
@@ -294,6 +293,15 @@ impl LiveEntry {
             }));
         }
     }
+}
+
+/// The one consumer's live read end and the worker's validated MIME type.
+#[derive(Debug)]
+pub(crate) struct LivePipe {
+    /// Pipe ready to leave the registry.
+    pub(crate) reader: std::io::PipeReader,
+    /// Content type of the fragmented MP4.
+    pub(crate) mime: String,
 }
 
 impl State {
@@ -501,7 +509,7 @@ impl State {
 
     /// The body of live output `live_id` for its one `GET`: the worker is
     /// told a reader took it, and the fetch deadline ends.
-    pub(crate) fn take_live_body(&mut self, live_id: &str) -> Result<LiveBody, LiveBodyError> {
+    pub(crate) fn take_live_body(&mut self, live_id: &str) -> Result<LivePipe, LiveBodyError> {
         let entry = self.lives.get_mut(live_id).ok_or(LiveBodyError::NotFound)?;
         // Not started yet: the result that names it has not gone out.
         let mime = entry.mime.clone().ok_or(LiveBodyError::NotFound)?;
@@ -513,10 +521,7 @@ impl State {
             }));
         }
         tracing::info!(event = "live_fetched", live.id = live_id, "live body taken");
-        Ok(LiveBody {
-            reader: Box::new(reader),
-            mime,
-        })
+        Ok(LivePipe { reader, mime })
     }
 
     /// `connection`'s worker is gone: its live outputs end now, as their

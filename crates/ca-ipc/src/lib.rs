@@ -1,7 +1,7 @@
 //! Supervisor-worker messages, length-prefixed framing on a stream
 //! socketpair, fd passing (`SCM_RIGHTS`) and, from M5, memfd bulk transfer.
 //!
-//! Used by the supervisor and the worker only. On the supervisor side a
+//! Used by the supervisor, workers and core services for pipe handoff. On the supervisor side a
 //! worker's messages are untrusted input: typed (`postcard`), size-capped
 //! ([`MAX_MESSAGE_BYTES`]) and fuzzed (`ipc_message`). The message types
 //! are plain data on purpose: this crate knows nothing of `ca-core`, so

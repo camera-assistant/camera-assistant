@@ -1648,8 +1648,6 @@ impl Supervisor {
                 .map_err(internal)?,
         };
         let (reader, writer) = std::io::pipe().map_err(internal)?;
-        let reader =
-            tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).map_err(internal)?;
         let mut state = self.shared.lock();
         let limits = state.recording_limits;
         check_recording_request(&state, start, limits)?;
@@ -1681,8 +1679,8 @@ impl Supervisor {
         state.last_recording = serial;
         let (events, rx) = mpsc::channel(RECORDING_QUEUE);
         let (written, report) = oneshot::channel();
-        let body = RecordingBody {
-            reader: Box::new(reader),
+        let body = crate::recording::RecordingPipe {
+            reader,
             written: report,
         };
         let owner = RecordingOwner {
@@ -1752,8 +1750,7 @@ impl Supervisor {
         let live_id = LiveId::new(&ulid(self.shared.clock.wall_now()).map_err(internal)?)
             .map_err(internal)?;
         let (reader, writer) = std::io::pipe().map_err(internal)?;
-        let reader =
-            tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).map_err(internal)?;
+
         let (events, rx) = mpsc::channel(LIVE_QUEUE);
         let (waiting, started) = oneshot::channel();
         let limits = {
@@ -2090,7 +2087,18 @@ impl Handler for Supervisor {
     /// Hands out the read end of a live output's pipe once, with its MIME
     /// type; the worker is told a reader took it.
     fn live_body(&self, live_id: &LiveId) -> Result<LiveBody, LiveBodyError> {
-        let body = self.shared.lock().take_live_body(live_id.as_str());
+        let body = self
+            .shared
+            .lock()
+            .take_live_body(live_id.as_str())
+            .and_then(|body| {
+                let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(body.reader.into())
+                    .map_err(|_| LiveBodyError::NotFound)?;
+                Ok(LiveBody {
+                    reader: Box::new(reader),
+                    mime: body.mime,
+                })
+            });
         if let Err(error) = &body {
             tracing::debug!(live.id = %live_id, %error, "live body refused");
         }
@@ -2120,7 +2128,15 @@ impl Handler for Supervisor {
         let body = self
             .shared
             .lock()
-            .take_recording_body(recording_id.as_str());
+            .take_recording_body(recording_id.as_str())
+            .and_then(|pipe| {
+                let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(pipe.reader.into())
+                    .map_err(|_| RecordingBodyError::NotFound)?;
+                Ok(RecordingBody {
+                    reader: Box::new(reader),
+                    written: pipe.written,
+                })
+            });
         match &body {
             Ok(_) => {
                 tracing::info!(event = "recording_fetched", recording.id = %recording_id, "recording body handed out");

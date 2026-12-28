@@ -18,6 +18,7 @@ hmac = { workspace = true }
 md-5 = { workspace = true } # the TURN long-term key of the MD5 password algorithm (RFC 8489 §9.2.2)
 nix = { workspace = true, features = ["net", "process"] } # getifaddrs(3) for host candidates and waitid(2) for orphaned children
 signal-hook = { workspace = true }
+serde = { workspace = true } # private core control envelopes
 serde_json = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true } # MESSAGE-INTEGRITY-SHA256, the SHA-256 password algorithm and USERHASH (RFC 8489 §14.6, §18.5.1.2, §14.4)

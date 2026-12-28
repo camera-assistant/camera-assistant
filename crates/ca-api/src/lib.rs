@@ -2,9 +2,8 @@
 //! the opt-in mutual-TLS listener ([`tls`]) with its server identity,
 //! and WebSocket command and subscription dispatch.
 //!
-//! Runs in the supervisor. Defines the [`Handler`] trait the supervisor
-//! implements, so this crate never depends on the supervisor (dependency
-//! inversion). Its own accept loops authenticate the peer before any byte
+//! Runs in core services. The [`Handler`] implementation forwards control
+//! commands and obtains pipe readers from the supervisor. Its own accept loops authenticate the peer before any byte
 //! is read (the uid on the socket, the certificate pin over TLS) and serve
 //! each connection on hyper's HTTP/1.1 with its own
 //! upgrade limits (`axum::serve` sets none): a 16 KiB request head, 32
@@ -79,7 +78,7 @@ pub mod tls;
 
 pub use clients::{ClientsError, PinsError, RoleName, parse_pins, render_pins};
 pub use hls::{HlsAnswer, HlsError, HlsReply, HlsRequest, InFlight};
-pub use listener::{BindError, PeerInfo};
+pub use listener::{BindError, PeerInfo, bind_unix};
 pub use live::{LiveBody, LiveBodyError, live_id_of};
 pub use owners::Owners;
 pub use recording::{RecordingBody, RecordingBodyError};
@@ -181,7 +180,7 @@ type LimitLines = CallSites<Limit>;
 pub struct ConnectionId(pub u64);
 
 /// How an event may be shed under backpressure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EventClass {
     /// Never dropped: answers, candidates, `closed`.
     Signaling,
@@ -203,7 +202,7 @@ pub enum EventClass {
 }
 
 /// One event of a subscription, as the handler produces it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     /// How it may be shed.
     pub class: EventClass,
@@ -263,6 +262,36 @@ pub trait Handler: Send + Sync + 'static {
     fn unsubscribed(&self, connection: ConnectionId, subscription: u64) -> Option<Event> {
         let _ = (connection, subscription);
         None
+    }
+
+    /// A remote owner can acknowledge cancellation asynchronously.
+    fn cancel_subscription(
+        &self,
+        connection: ConnectionId,
+        subscription: u64,
+    ) -> impl Future<Output = Option<Event>> + Send {
+        std::future::ready(self.unsubscribed(connection, subscription))
+    }
+
+    /// Resolve a recording pipe after the HTTP request has passed admission.
+    fn fetch_recording(
+        &self,
+        id: RecordingId,
+    ) -> impl Future<Output = Result<RecordingBody, RecordingBodyError>> + Send {
+        std::future::ready(self.recording_body(&id))
+    }
+
+    /// Resolve a live pipe after the HTTP request has passed admission.
+    fn fetch_live(
+        &self,
+        id: LiveId,
+    ) -> impl Future<Output = Result<LiveBody, LiveBodyError>> + Send {
+        std::future::ready(self.live_body(&id))
+    }
+
+    /// Disconnect stale clients when a remote registry is replaced.
+    fn disconnected(&self) -> impl Future<Output = ()> + Send + 'static {
+        std::future::pending()
     }
 
     /// The connection is gone; its sessions are now orphaned.
@@ -422,7 +451,7 @@ impl Server {
     /// 0177 around the bind. With [`Config::tls`], also loads or makes the
     /// server identity and binds the TLS listener ([`tls`]).
     pub fn bind(config: Config) -> Result<Self, BindError> {
-        let unix = listener::bind_unix(&config.socket, config.owners)?;
+        let unix = bind_unix(&config.socket, config.owners)?;
         let tls = config
             .tls
             .as_ref()
@@ -439,10 +468,7 @@ impl Server {
     /// Bind after dropping privileges. The administrator socket keeps its
     /// original owner, directory and peer policy.
     pub fn bind_core(&mut self, path: &Path) -> Result<(), BindError> {
-        self.core = Some(listener::bind_unix(
-            path,
-            Owners::only(self.config.owners.drop_to),
-        )?);
+        self.core = Some(bind_unix(path, Owners::only(self.config.owners.drop_to))?);
         Ok(())
     }
 

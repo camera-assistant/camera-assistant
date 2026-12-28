@@ -484,6 +484,8 @@ async fn serve<H: Handler>(
     };
     connection.send(Class::Signaling, &connection.state.handler.hello());
 
+    let disconnected = connection.state.handler.disconnected();
+    tokio::pin!(disconnected);
     let closed_by = loop {
         tokio::select! {
             // In this order, so a removal or a shutdown wins over a command
@@ -497,6 +499,7 @@ async fn serve<H: Handler>(
             // part of one just started runs before the next frame is read.
             // A removal or a shutdown refuses it here, through
             // [`unless_closing`], before the branches below close.
+            () = &mut disconnected => break "supervisor gone",
             Some(answered) = connection.waiting.next() => connection.answer(answered),
             // One line: the removal's break counts as covered in a copy of
             // this loop whose connection is never removed (the coverage gate
@@ -858,7 +861,11 @@ impl<H: Handler> Connection<H> {
                 self.waiting_ids.insert(subscription, true);
                 tracing::debug!(subscription, "unsubscribe of a command still waiting");
                 // No subscription opened, so a last event has nowhere to go.
-                let _last = self.state.handler.unsubscribed(self.id, subscription);
+                let _last = self
+                    .state
+                    .handler
+                    .cancel_subscription(self.id, subscription)
+                    .await;
                 self.send(Class::Signaling, &Success::new(id, Empty::default()));
             }
             Command::Unsubscribe(unsubscribe) => {
@@ -866,7 +873,12 @@ impl<H: Handler> Connection<H> {
                     Some(task) => {
                         task.abort();
                         let subscription = unsubscribe.subscription;
-                        if let Some(last) = self.state.handler.unsubscribed(self.id, subscription) {
+                        if let Some(last) = self
+                            .state
+                            .handler
+                            .cancel_subscription(self.id, subscription)
+                            .await
+                        {
                             // An overflow wakes the loop, which logs it.
                             let _overflowed = deliver(&self.outbox, subscription, last);
                         }

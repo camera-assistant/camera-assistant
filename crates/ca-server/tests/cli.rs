@@ -92,7 +92,7 @@ fn serve_logs_its_config_reports_ready_and_stops_on_sigterm() {
     assert_eq!(code, Some(0), "clean exit\n{}", rest.join("\n"));
     let stopping = rest
         .iter()
-        .find(|line| line.contains("shutting down"))
+        .find(|line| line.contains("\"message\":\"shutting down\""))
         .unwrap_or_else(|| panic!("no shutdown line\n{}", rest.join("\n")));
     assert_eq!(json(stopping)["reason"], "sigterm");
     assert!(rest.iter().any(|line| line.contains("ca-server exited")));
@@ -286,7 +286,8 @@ fn the_control_tls_listener_starts_with_its_identity_and_identity_prints_its_pin
     assert_eq!(code, Some(0), "clean exit\n{}", rest.join("\n"));
     assert!(
         rest.iter()
-            .any(|line| line.contains("shutting down") && json(line)["reason"] == "sigint")
+            .any(|line| line.contains("\"message\":\"shutting down\"")
+                && json(line)["reason"] == "sigint")
     );
     assert!(rest.iter().any(|line| line.contains("ca-server exited")));
 

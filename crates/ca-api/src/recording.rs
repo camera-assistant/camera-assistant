@@ -101,7 +101,9 @@ impl fmt::Debug for RecordingBody {
 }
 
 /// Why the handler has no body for a recording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize,
+)]
 pub enum RecordingBodyError {
     /// No open recording has the id: answered 404 `recording_not_found`.
     #[error("no open recording has this id")]
@@ -329,9 +331,7 @@ pub(crate) async fn fetch<H: Handler>(
         clock: &state.clock,
     };
     let handler = Arc::clone(&state.handler);
-    answer(&request, &|recording_id| {
-        handler.recording_body(recording_id)
-    })
+    answer(&request, |id| handler.fetch_recording(id)).await
 }
 
 /// Whether `peer` is a TLS listener's client that `clients` no longer
@@ -380,9 +380,9 @@ struct Request<'a> {
 
 /// The answer to `request`, the recording taken from `lookup`: not generic
 /// over the handler, so every handler's route shares it.
-fn answer(
+async fn answer<F: Future<Output = Result<RecordingBody, RecordingBodyError>> + Send>(
     request: &Request<'_>,
-    lookup: &dyn Fn(&RecordingId) -> Result<RecordingBody, RecordingBodyError>,
+    lookup: impl FnOnce(RecordingId) -> F,
 ) -> Response {
     let peer = request.peer;
     if request.headers.contains_key(header::ORIGIN) {
@@ -436,7 +436,7 @@ fn answer(
         tracing::debug!(%peer, "recording body refused: the path names no recording id");
         return recording_not_found();
     };
-    match lookup(&recording_id) {
+    match lookup(recording_id.clone()).await {
         Err(RecordingBodyError::NotFound) => {
             tracing::debug!(%peer, recording.id = %recording_id, "recording body refused: no open recording has this id");
             recording_not_found()
@@ -659,6 +659,7 @@ mod tests {
 
     use super::*;
     use crate::tests::state;
+    use futures_util::FutureExt as _;
 
     /// A log writer that keeps every line.
     #[derive(Clone, Default)]
@@ -763,7 +764,9 @@ mod tests {
             body,
             clock: &clock,
         };
-        answer(&request, lookup)
+        answer(&request, |id| std::future::ready(lookup(&id)))
+            .now_or_never()
+            .unwrap()
     }
 
     async fn status_and_code(response: Response) -> (u16, serde_json::Value) {

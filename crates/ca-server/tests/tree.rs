@@ -280,7 +280,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("supervisor startup failed"))
+                .any(|line| line.contains("core startup failed"))
         );
         assert_eq!(std::fs::read_to_string(socket).unwrap(), "keep");
     }

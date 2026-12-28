@@ -26,7 +26,7 @@ fn new_rig() -> Rig {
     let (events_tx, events) = mpsc::channel(LIVE_QUEUE);
     let (waiting, started) = oneshot::channel();
     let (reader, _writer) = std::io::pipe().unwrap();
-    let body = pipe::Receiver::from_owned_fd(reader.into()).unwrap();
+    let body = reader;
     state.lives.insert(
         "l1".into(),
         LiveEntry {
