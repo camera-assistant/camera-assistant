@@ -1119,6 +1119,9 @@ impl TrackSet {
             forward_to,
             Arc::clone(&self.prerecord_shared),
         ));
+        if id.kind() == Kind::Audio {
+            self.prerecord_shared.register_audio(&track);
+        }
         self.tracks
             .write()
             .unwrap_or_else(PoisonError::into_inner)

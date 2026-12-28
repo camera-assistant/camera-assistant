@@ -627,7 +627,30 @@ pub struct Worker {
     killed: bool,
 }
 
+/// A cancelled write may have left a partial frame on the inherited socket.
+struct ControlWrite<'a> {
+    /// Owner of the inherited socket.
+    worker: &'a mut Worker,
+    /// Cleared when the write or its internal deadline completes.
+    pending: bool,
+}
+
+impl Drop for ControlWrite<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.worker.stalled = true;
+            self.worker.kill("control write cancelled");
+        }
+    }
+}
+
 impl Worker {
+    /// Fill an unread test socket without invoking the cancellation policy.
+    #[cfg(test)]
+    pub(crate) async fn fill_socket(&mut self, filler: &str) -> Result<(), IpcError> {
+        self.control.send(filler.as_bytes(), &[]).await
+    }
+
     /// The process id.
     pub const fn pid(&self) -> u32 {
         self.pid
@@ -664,18 +687,28 @@ impl Worker {
             return Err(IpcError::Stalled { deadline_ms });
         }
         let deadline = self.clock.sleep(CONTROL_WRITE_DEADLINE);
+        let mut guard = ControlWrite {
+            worker: self,
+            // stop consumes the worker and owns the kill on its shorter
+            // deadline. No command can follow its Shutdown frame.
+            pending: !matches!(message, ToWorker::Shutdown { .. }),
+        };
         tokio::select! {
             biased;
-            sent = self.control.send_msg(message, fds) => sent,
+            sent = guard.worker.control.send_msg(message, fds) => {
+                guard.pending = false;
+                sent
+            },
             () = deadline => {
-                self.stalled = true;
+                guard.pending = false;
+                guard.worker.stalled = true;
                 tracing::warn!(
-                    pid = self.pid,
+                    pid = guard.worker.pid,
                     kind = message.name(),
                     deadline_ms,
                     "worker took no control message within the deadline; its channel is given up on"
                 );
-                self.kill("control write timed out");
+                guard.worker.kill("control write timed out");
                 Err(IpcError::Stalled { deadline_ms })
             }
         }
@@ -695,7 +728,7 @@ impl Worker {
             )));
         }
         let deadline_ms = crate::millis(CONTROL_WRITE_DEADLINE);
-        let Some((tx, _)) = &mut stream.channel else {
+        let Some((mut tx, rx)) = stream.channel.take() else {
             return Err(if stream.stalled {
                 IpcError::Stalled { deadline_ms }
             } else {
@@ -704,10 +737,13 @@ impl Worker {
         };
         tokio::select! {
             biased;
-            sent = tx.send_msg(message, fds) => sent,
+            sent = tx.send_msg(message, fds) => {
+                sent?;
+                stream.channel = Some((tx, rx));
+                Ok(())
+            },
             () = self.clock.sleep(CONTROL_WRITE_DEADLINE) => {
                 stream.stalled = true;
-                stream.channel = None;
                 tracing::warn!(pid = self.pid, kind = message.name(), deadline_ms, "attached control write timed out, closing connection");
                 Err(IpcError::Stalled { deadline_ms })
             }
@@ -2035,6 +2071,63 @@ mod tests {
         let mut config = crate::test_support::environment("/bin/sh").worker;
         config.binary = script;
         WorkerManager::new(config, None, clock).spawn(&[]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_write_retires_only_the_affected_channel() {
+        use crate::test_support::{fill_control, settled};
+        let dir = crate::test_support::private_dir("cancel-control");
+        let mut worker = deaf_worker(&dir, Arc::new(FakeClock::default()));
+        let (channel, fd) = Channel::pair().unwrap();
+        let mut stream = Attached {
+            owner: worker.relay_owner(),
+            stalled: false,
+            channel: Some(channel.split()),
+            trims: Trims::default(),
+        };
+        let message = ToWorker::Reoffer {
+            session_id: "s".into(),
+            sdp: "x".repeat(128 * 1024),
+        };
+        {
+            let mut write = std::pin::pin!(async {
+                loop {
+                    worker.send_to(&mut stream, &message, &[]).await.unwrap();
+                }
+            });
+            assert!(
+                settled(&mut write, Duration::from_millis(100))
+                    .await
+                    .is_none()
+            );
+        }
+        assert!(stream.channel.is_none());
+        worker.grant_connect().await.unwrap();
+        fill_control(&mut worker).await;
+        let spec = SourceSpec {
+            connection_id: "c1".into(),
+            target: ca_ipc::SourceTarget::Url("fake://cam/".into()),
+            options: "{}".into(),
+            peer_host: "cam".into(),
+            peer_addrs: vec![],
+            backoff: ca_ipc::BackoffPosition::default(),
+            prerecord_ms: 0,
+        };
+        {
+            let mut write = std::pin::pin!(worker.attach(&spec));
+            assert!(
+                settled(&mut write, Duration::from_millis(100))
+                    .await
+                    .is_none()
+            );
+        }
+        assert!(worker.killed);
+        assert!(matches!(
+            worker.grant_connect().await,
+            Err(IpcError::Stalled { .. })
+        ));
+        drop((worker, fd));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Regression: a worker that stopped reading its control channel held

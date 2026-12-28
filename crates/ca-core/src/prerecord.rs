@@ -311,6 +311,8 @@ impl Drop for PrerecordShare {
 /// lock is never held for more than a copy, and the count is atomic.
 #[derive(Debug, Default)]
 pub(crate) struct PrerecordShared {
+    /// Audio rings that can yield space to a video start on this connection.
+    audio: Mutex<Vec<std::sync::Weak<crate::track::Track>>>,
     /// Includes charges from other connections, even after they stop.
     budget: Arc<PrerecordBudget>,
     /// The oldest capture time of any keyframe the connection's leading
@@ -326,6 +328,13 @@ pub(crate) struct PrerecordShared {
 }
 
 impl PrerecordShared {
+    /// Remember audio in declaration order without extending track lifetimes.
+    pub(crate) fn register_audio(&self, track: &Arc<crate::track::Track>) {
+        let mut audio = self.audio.lock().unwrap_or_else(PoisonError::into_inner);
+        audio.retain(|entry| entry.strong_count() != 0);
+        audio.push(Arc::downgrade(track));
+    }
+
     /// The video ring's floor, `None` while it holds nothing.
     pub(crate) fn floor(&self) -> Option<Instant> {
         *self.floor.lock().unwrap_or_else(PoisonError::into_inner)
@@ -689,13 +698,28 @@ impl Prerecord {
         // Reading the floor may itself trigger a push on another track.
         let audio_floor = if self.video { None } else { floor() };
         let shared = Arc::clone(&self.shared);
+        // Always acquire track locks before admission, video then audio in
+        // declaration order. Audio writers never acquire a video lock.
+        let audio: Vec<_> =
+            if self.video && frame.keyframe && shared.budget.enabled.load(Ordering::SeqCst) > 1 {
+                shared
+                    .audio
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let mut rings: Vec<_> = audio.iter().map(|track| track.lock_prerecord()).collect();
         let _admission = shared
             .budget
             .admission
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.video {
-            self.push_video(frame, window, cap)
+            self.push_video(frame, window, cap, &mut rings)
         } else {
             self.push_audio(frame, window, cap, audio_floor);
             None
@@ -722,6 +746,7 @@ impl Prerecord {
         frame: &Arc<MediaFrame>,
         window: Duration,
         cap: usize,
+        audio: &mut [std::sync::MutexGuard<'_, crate::track::Fed>],
     ) -> Option<Truncation> {
         let cost = cost(frame);
         if frame.keyframe {
@@ -738,7 +763,7 @@ impl Prerecord {
             self.push_floor_key(frame);
             let start = self.window_start(frame.arrival, window);
             self.drop_front(start);
-            self.trim_start(cap);
+            self.trim_start(cap, audio);
             return None;
         }
         // Before the first keyframe there is nothing a recording could start
@@ -795,7 +820,7 @@ impl Prerecord {
             }),
         };
         self.drop_front(stale);
-        self.trim_start(cap);
+        self.trim_start(cap, &mut []);
     }
 
     /// Where an audio ring starts by the video ring's `floor`: the stale
@@ -984,10 +1009,32 @@ impl Prerecord {
 
     /// Only a standalone ring may keep a single oversized start. A
     /// sibling's snapshot can consume the remaining budget after it stops.
-    fn trim_start(&mut self, cap: usize) {
+    fn trim_start(
+        &mut self,
+        cap: usize,
+        audio: &mut [std::sync::MutexGuard<'_, crate::track::Fed>],
+    ) {
         let (start, held, limit) = self.fitting_start(cap);
         self.drop_front(start);
-        if held > limit && (limit < cap || self.shared.budget.enabled.load(Ordering::SeqCst) > 1) {
+        if held <= limit || (limit == cap && self.shared.budget.enabled.load(Ordering::SeqCst) <= 1)
+        {
+            return;
+        }
+        // Preserve audio if even dropping all of it cannot admit the keyframe.
+        // A snapshot can keep the charge alive after eviction.
+        let available = audio
+            .iter()
+            .flat_map(|track| &track.ring.frames)
+            .map(RingFrame::frees)
+            .fold(0usize, usize::saturating_add);
+        if available >= held.saturating_sub(limit) {
+            for track in audio {
+                while self.shared.held() > limit && !track.ring.frames.is_empty() {
+                    track.ring.drop_front(1);
+                }
+            }
+        }
+        if self.shared.held() > limit {
             self.clear();
         }
     }

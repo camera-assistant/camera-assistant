@@ -958,9 +958,9 @@ impl Feeds {
 /// in the critical section where it reaches the ring, the descriptor and
 /// the broadcast, so each lands wholly before a switch or not at all.
 #[derive(Debug)]
-struct Fed {
+pub(crate) struct Fed {
     /// The pre-record ring.
-    ring: Prerecord,
+    pub(crate) ring: Prerecord,
     /// The tag ([`Feeds`]) of the source whose writes the track takes:
     /// the track's own at first, the standby's from the switch to it on.
     source: u8,
@@ -1481,7 +1481,7 @@ impl Track {
     }
 
     /// The pre-record ring and the source the track takes, locked.
-    fn lock_prerecord(&self) -> std::sync::MutexGuard<'_, Fed> {
+    pub(crate) fn lock_prerecord(&self) -> std::sync::MutexGuard<'_, Fed> {
         self.prerecord
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -3310,6 +3310,15 @@ mod tests {
         sub.set_enabled(true);
         assert_eq!(prerecord(&video, t0), [0, 1]);
         assert_eq!(prerecord(&audio, t0), Vec::<i64>::new());
+        video.set_prerecord(None);
+        video.set_prerecord(Some(Duration::from_secs(10)));
+        for ms in 2..4 {
+            assert!(audio.publish_frame(timed(t0, ms, false, 10)));
+        }
+        assert_eq!(prerecord(&audio, t0), [2, 3]);
+        assert!(video.publish_frame(timed(t0, 4, true, 10)));
+        assert_eq!(prerecord(&video, t0), [4]);
+        assert_eq!(prerecord(&audio, t0), [3]);
     }
 
     #[test]
