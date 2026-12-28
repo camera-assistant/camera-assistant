@@ -369,6 +369,22 @@ fn ipc_socket(
     }
 }
 
+/// A short control filename can fit in `sockaddr_un` while its generated
+/// siblings do not. Address those through the same directory using Linux
+/// `proc_pid_fd(5)`. Keep the descriptor alive through every reconnect.
+fn socket_address(
+    path: std::path::PathBuf,
+) -> anyhow::Result<(std::path::PathBuf, Option<std::fs::File>)> {
+    use std::os::fd::AsRawFd as _;
+    if std::os::unix::net::SocketAddr::from_pathname(&path).is_ok() {
+        return Ok((path, None));
+    }
+    let dir = std::fs::File::open(path.parent().context("missing private socket directory")?)?;
+    let alias = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        .join(path.file_name().context("missing private socket name")?);
+    Ok((alias, Some(dir)))
+}
+
 /// Only the service account creates the fallback directory. Never follow
 /// a planted symlink. The listener checks owner and mode before binding.
 fn prepare_core_socket(
@@ -446,6 +462,10 @@ fn run_core(
     follow_parent(parent)?;
     if settings.supervisor.owners.starting == 0 {
         prepare_core_socket(&socket, settings.supervisor.owners)?;
+    }
+    let (socket, _service_dir) = socket_address(socket)?;
+    let (private, _ipc_dir) = socket_address(private)?;
+    if settings.supervisor.owners.starting == 0 {
         server.bind_core(&socket).context("core socket")?;
     }
     tracing::info!(
@@ -519,7 +539,9 @@ fn serve(args: &ServeArgs, matches: &ArgMatches, core: bool) -> anyhow::Result<(
     disable_core_dumps()?;
     follow_parent(parent)?;
     prepare_core_socket(&private, settings.supervisor.owners)?;
+    let (private, directory) = socket_address(private)?;
     let listeners = ports.attach(&private).context("core IPC socket")?;
+    drop(directory);
     let binary = std::path::PathBuf::from("/proc/self/exe");
     let profile = Profile::Supervisor {
         binary: binary.clone(),
@@ -605,6 +627,29 @@ mod tests {
         for name in ["CA_UNRELATED", "CA_SOCKET_SUFFIX", "HOME", "PATH", ""] {
             assert!(!core_uses_variable(serve, name.as_ref()), "{name}");
         }
+    }
+
+    #[test]
+    fn long_socket_directory_keeps_private_listeners_reachable() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        // unix(7) allows 107 pathname bytes plus the terminating NUL.
+        let dir = std::path::PathBuf::from(format!("/tmp/ca-long-{:0>92}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let admin = dir.join("a");
+        let _control = UnixListener::bind(&admin).unwrap();
+        let service = dir.join("core-1234567.sock");
+        for path in [ipc_socket(&admin, &service, 1_234_567), service] {
+            let (bind, _server_dir) = socket_address(path.clone()).unwrap();
+            assert_ne!(bind, path);
+            let listener = UnixListener::bind(bind).unwrap();
+            let (connect, _client_dir) = socket_address(path.clone()).unwrap();
+            for _ in 0..2 {
+                let _client = UnixStream::connect(&connect).unwrap();
+                let _accepted = listener.accept().unwrap();
+            }
+            assert!(path.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

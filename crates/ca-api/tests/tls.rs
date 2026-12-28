@@ -50,7 +50,7 @@ const TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 /// the handler is still awaiting. Its recordings: `c1` is four bytes, `open`
 /// four bytes and then nothing, never ending, and `kept` four bytes,
 /// counted in [`KEPT_TAKEN`] each time it is handed out.
-struct Minimal;
+struct Minimal(CancellationToken);
 
 /// Notified each time [`Minimal`] begins a `metrics/get`.
 static STALLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -85,6 +85,10 @@ impl AsyncRead for Recording {
 static MEDIA_HELD: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 impl Handler for Minimal {
+    fn disconnected(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.0.clone().cancelled_owned()
+    }
+
     async fn fetch_recording(
         &self,
         id: ca_core::id::RecordingId,
@@ -190,6 +194,7 @@ struct Running {
     addr: SocketAddr,
     server_pin: Fingerprint,
     shutdown: CancellationToken,
+    disconnected: CancellationToken,
     server: JoinHandle<Result<(), ServeError>>,
     clock: Arc<FakeClock>,
 }
@@ -294,11 +299,12 @@ fn start_with(
         .unwrap()
         .pin();
     let shutdown = CancellationToken::new();
+    let disconnected = CancellationToken::new();
     let clock = Arc::new(FakeClock::default());
     let task = ca_core::task::spawn_named(
         "test.server",
         server.serve(
-            Arc::new(Minimal),
+            Arc::new(Minimal(disconnected.clone())),
             Arc::<FakeClock>::clone(&clock),
             shutdown.clone(),
         ),
@@ -309,6 +315,7 @@ fn start_with(
         addr,
         server_pin,
         shutdown,
+        disconnected,
         server: task,
         clock,
     }
@@ -1447,6 +1454,36 @@ where
 
 /// Signalled only after the TLS client's unsubscribe reached the handler.
 static STALLED_UNSUBSCRIBE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[tokio::test(flavor = "current_thread")]
+async fn supervisor_disconnect_interrupts_inline_commands_and_unsubscribe() {
+    for unsubscribe in [false, true] {
+        let client = ClientIdentity::generate().unwrap();
+        let running = start_enrolled("link-loss", vec![], &[client.pin]);
+        let mut ws = remote(&running, &client).await;
+        if unsubscribe {
+            let reply = call(
+                &mut ws,
+                serde_json::json!({"id":1,"type":"stream/subscribe"}),
+            )
+            .await;
+            assert_eq!(reply["success"], true);
+            let cancel = serde_json::json!({"id":2,"type":"unsubscribe","subscription":1});
+            ws.send(Message::Text(cancel.to_string().into()))
+                .await
+                .unwrap();
+            within_5_s(STALLED_UNSUBSCRIBE.notified()).await;
+        } else {
+            stall(&mut ws, 1).await;
+        }
+        running.disconnected.cancel();
+        assert_eq!(
+            within_5_s(close_frame(&mut ws)).await,
+            (1001, "closed".to_owned())
+        );
+        within_5_s(running.finish()).await;
+    }
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn removal_interrupts_a_stalled_unsubscribe() {

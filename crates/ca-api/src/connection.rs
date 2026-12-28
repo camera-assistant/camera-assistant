@@ -452,41 +452,13 @@ async fn run<H: Handler>(
     serve(socket, state, peer, slot, id).instrument(span).await;
 }
 
-/// [`run`]'s body, for connection `id`.
-async fn serve<H: Handler>(
-    socket: WebSocket,
-    state: AppState<H>,
-    peer: PeerInfo,
-    slot: ConnectionSlot,
-    id: ConnectionId,
-) {
-    tracing::info!(%peer, "control connection opened");
-
-    let (sink, mut stream) = socket.split();
-    let outbox = Arc::new(Outbox::new(OUTBOUND_BUDGET_BYTES));
-    let mut writer = ca_core::task::spawn_named(
-        "api.writer",
-        write_loop(sink, Arc::clone(&outbox)).in_current_span(),
-    );
-    let removed = attach(state.clients.as_deref(), &peer, id);
-    let mut connection = Connection {
-        id,
-        state,
-        outbox,
-        last_id: None,
-        subscriptions: HashMap::new(),
-        peer,
-        removed,
-        pending: None,
-        waiting: FuturesUnordered::new(),
-        waiting_ids: HashMap::new(),
-        refusals: HashMap::new(),
-    };
-    connection.send(Class::Signaling, &connection.state.handler.hello());
-
-    let disconnected = connection.state.handler.disconnected();
-    tokio::pin!(disconnected);
-    let closed_by = loop {
+/// Drive a connected peer until a close condition wins or the supervisor
+/// link is lost and the caller drops this future.
+async fn drive<H: Handler>(
+    connection: &mut Connection<H>,
+    stream: &mut futures_util::stream::SplitStream<WebSocket>,
+) -> &'static str {
+    loop {
         tokio::select! {
             // In this order, so a removal or a shutdown wins over a command
             // already received, a pending one too. A client removing itself
@@ -499,7 +471,6 @@ async fn serve<H: Handler>(
             // part of one just started runs before the next frame is read.
             // A removal or a shutdown refuses it here, through
             // [`unless_closing`], before the branches below close.
-            () = &mut disconnected => break "supervisor gone",
             Some(answered) = connection.waiting.next() => connection.answer(answered),
             // One line: the removal's break counts as covered in a copy of
             // this loop whose connection is never removed (the coverage gate
@@ -533,6 +504,48 @@ async fn serve<H: Handler>(
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
             },
         }
+    }
+}
+
+/// [`run`]'s body, for connection `id`.
+async fn serve<H: Handler>(
+    socket: WebSocket,
+    state: AppState<H>,
+    peer: PeerInfo,
+    slot: ConnectionSlot,
+    id: ConnectionId,
+) {
+    tracing::info!(%peer, "control connection opened");
+
+    let (sink, mut stream) = socket.split();
+    let outbox = Arc::new(Outbox::new(OUTBOUND_BUDGET_BYTES));
+    let mut writer = ca_core::task::spawn_named(
+        "api.writer",
+        write_loop(sink, Arc::clone(&outbox)).in_current_span(),
+    );
+    let removed = attach(state.clients.as_deref(), &peer, id);
+    let mut connection = Connection {
+        id,
+        state,
+        outbox,
+        last_id: None,
+        subscriptions: HashMap::new(),
+        peer,
+        removed,
+        pending: None,
+        waiting: FuturesUnordered::new(),
+        waiting_ids: HashMap::new(),
+        refusals: HashMap::new(),
+    };
+    connection.send(Class::Signaling, &connection.state.handler.hello());
+
+    // Monitor the original link throughout the command loop, including
+    // inline awaits such as unsubscribe on a stalled reply socket.
+    let disconnected = connection.state.handler.disconnected();
+    let closed_by = tokio::select! {
+        biased;
+        () = disconnected => "supervisor gone",
+        reason = drive(&mut connection, &mut stream) => reason,
     };
 
     for (_, task) in connection.subscriptions.drain() {
