@@ -222,6 +222,8 @@ impl fmt::Debug for PrerecordSnapshot {
 /// closes or shrinks, so the other rings must also fit the total.
 #[derive(Debug, Default)]
 pub struct PrerecordBudget {
+    /// Live sets to trim when another connection enables its window.
+    sets: Mutex<Vec<std::sync::Weak<crate::source::TrackSet>>>,
     /// Connections with a nonzero window, regardless of their track count.
     enabled: AtomicUsize,
     /// Charges across all connections, including snapshots.
@@ -252,10 +254,32 @@ impl PrerecordShare {
             self.enabled = enabled;
             if enabled {
                 self.budget.enabled.fetch_add(1, Ordering::SeqCst);
+                let sets = self
+                    .budget
+                    .sets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                for set in sets.iter().filter_map(std::sync::Weak::upgrade) {
+                    for track in set.tracks() {
+                        track.rebalance_prerecord();
+                    }
+                }
             } else {
                 self.budget.enabled.fetch_sub(1, Ordering::SeqCst);
             }
         }
+    }
+
+    /// Register native tracks only. A standby forwards into these rings.
+    pub(crate) fn register(&self, set: std::sync::Weak<crate::source::TrackSet>) {
+        let mut sets = self
+            .budget
+            .sets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        sets.retain(|s| s.strong_count() != 0);
+        sets.push(set);
     }
 
     /// The accounting shared by the connection's native and staging tracks.
@@ -943,6 +967,16 @@ impl Prerecord {
             .take_while(|(_, held)| newest.saturating_duration_since(held.frame.arrival) >= window)
             .last()
             .map_or(0, |(index, _)| index)
+    }
+
+    /// Apply a reduced share even when this stream has stopped publishing.
+    /// If the newest GOP alone exceeds it, resume at the next keyframe.
+    pub(crate) fn rebalance(&mut self, cap: usize) {
+        let (start, left, limit) = self.fitting_start(cap);
+        self.drop_front(start);
+        if left > limit {
+            self.clear();
+        }
     }
 
     /// Where the ring starts so that the connection's pre-record frames,

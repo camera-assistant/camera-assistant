@@ -1497,6 +1497,15 @@ impl Track {
         self.tag == 0 && self.id == TrackId::new(Kind::Video, 0)
     }
 
+    /// Reclaim this ring's excess immediately on a camera budget change.
+    pub(crate) fn rebalance_prerecord(&self) {
+        let mut fed = self.lock_prerecord();
+        fed.ring.rebalance(self.limits.prerecord_bytes);
+        if self.leads_prerecord() {
+            self.prerecord_shared.set_floor(fed.ring.oldest());
+        }
+    }
+
     /// Sets how far back, by arrival, the pre-record ring holds this track's
     /// frames; `None` frees it at once. A longer window fills forward from
     /// now, a shorter one trims at the next keyframe (the next frame, on
@@ -3266,6 +3275,48 @@ mod tests {
     #[test]
     fn the_pre_record_is_bounded_to_512_mib_per_connection_by_default() {
         assert_eq!(TrackLimits::default().prerecord_bytes, 536_870_912);
+    }
+
+    #[test]
+    fn an_idle_connection_releases_its_excess_when_another_window_opens() {
+        use crate::prerecord::PrerecordShare;
+        let t0 = SystemClock.now();
+        let budget = Arc::default();
+        let mut main = PrerecordShare::new(Arc::clone(&budget));
+        let mut sub = PrerecordShare::new(budget);
+        let limits = TrackLimits {
+            prerecord_bytes: 4 * (10 + PRERECORD_FRAME_OVERHEAD),
+            ..TrackLimits::default()
+        };
+        let a = crate::source::TrackSet::with_prerecord(limits, t0, &main);
+        let b = crate::source::TrackSet::with_prerecord(limits, t0, &sub);
+        let codec = Codec::H264 {
+            profile_level_id: None,
+            sps: None,
+            pps: None,
+        };
+        let video = a.publisher().declare(Kind::Video, codec.clone(), 90_000);
+        let second = b.publisher().declare(Kind::Video, codec, 90_000);
+        main.set_enabled(true);
+        video.set_prerecord(Some(Duration::from_secs(10)));
+        for ms in 0..4 {
+            assert!(video.publish_frame(timed(t0, ms, true, 10)));
+        }
+        assert_eq!(prerecord(&video, t0), [0, 1, 2, 3]);
+        sub.set_enabled(true);
+        assert_eq!(prerecord(&video, t0), [2, 3]);
+        second.set_prerecord(Some(Duration::from_secs(10)));
+        for ms in 0..2 {
+            assert!(second.publish_frame(timed(t0, ms, true, 10)));
+        }
+        assert_eq!(prerecord(&second, t0), [0, 1]);
+        sub.set_enabled(false);
+        second.set_prerecord(None);
+        for ms in 4..7 {
+            assert!(video.publish_frame(timed(t0, ms, ms == 4, 10)));
+        }
+        sub.set_enabled(true);
+        assert_eq!(prerecord(&video, t0), Vec::<i64>::new());
     }
 
     #[test]

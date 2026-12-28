@@ -345,14 +345,30 @@ impl Recordings {
     }
 
     /// Starts `start`'s recording, its start the clock's reading now.
+    #[cfg(test)]
     pub(crate) fn start(&mut self, start: RecordingStart) {
+        self.start_reserved(
+            start,
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        );
+    }
+
+    /// Starts a recording holding one of the worker's slots.
+    pub(crate) fn start_reserved(
+        &mut self,
+        start: RecordingStart,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
         let started = start.clock.now();
         let (stop, requested) = watch::channel(None);
         let recording_id = start.spec.recording_id.clone();
-        let task = spawn_named(
-            "recording",
-            run(start, started, requested, self.reports.clone()),
-        );
+        let reports = self.reports.clone();
+        let task = spawn_named("recording", async move {
+            run(start, started, requested, reports).await;
+            drop(permit);
+        });
         self.running.insert(recording_id, Handle { stop, task });
     }
 

@@ -935,16 +935,19 @@ impl TrackSet {
         share: &PrerecordShare,
     ) -> Arc<Self> {
         let (ready, _rx) = watch::channel(false);
-        Arc::new_cyclic(|weak| Self {
-            limits,
-            origin,
-            tracks: RwLock::new(Vec::new()),
-            ready,
-            ingest: Arc::default(),
-            feeds: Arc::new(Feeds::new(weak.clone())),
-            tag: 0,
-            live: None,
-            prerecord_shared: share.shared(),
+        Arc::new_cyclic(|weak| {
+            share.register(weak.clone());
+            Self {
+                limits,
+                origin,
+                tracks: RwLock::new(Vec::new()),
+                ready,
+                ingest: Arc::default(),
+                feeds: Arc::new(Feeds::new(weak.clone())),
+                tag: 0,
+                live: None,
+                prerecord_shared: share.shared(),
+            }
         })
     }
 

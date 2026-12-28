@@ -564,10 +564,8 @@ fn source_error(code: &str, message: &str) -> SourceError {
 pub struct Attached {
     /// Ties writes and timeout handling to the correct worker incarnation.
     owner: RelayOwner,
-    /// Addressed commands use the worker's normal write deadline.
-    tx: Sender,
-    /// Only this connection's reports.
-    rx: Receiver,
+    /// Retire both halves together after a possibly partial write.
+    channel: Option<(Sender, Receiver)>,
     /// Bound each untrusted report just as on the inherited channel.
     trims: Trims,
 }
@@ -576,7 +574,10 @@ impl Attached {
     /// Reads a validated report. No attached connection can supply a
     /// process memory descriptor.
     pub async fn next_event(&mut self) -> WorkerEvent {
-        match self.rx.recv_msg::<ToSupervisor>().await {
+        let Some((_, rx)) = &mut self.channel else {
+            return WorkerEvent::ChannelClosed;
+        };
+        match rx.recv_msg::<ToSupervisor>().await {
             Ok(Some((message, _))) => map_message(message, None, &mut self.trims),
             Ok(None) => WorkerEvent::ChannelClosed,
             Err(err) => WorkerEvent::ChannelError(err.to_string()),
@@ -649,7 +650,26 @@ impl Worker {
     /// as [`WorkerEvent::Exited`], which counts as a crash. A caller is
     /// thus held up by at most the deadline.
     async fn send(&mut self, message: &ToWorker, fds: &[BorrowedFd<'_>]) -> Result<(), IpcError> {
-        self.send_on(None, message, fds).await
+        let deadline_ms = crate::millis(CONTROL_WRITE_DEADLINE);
+        if self.stalled {
+            return Err(IpcError::Stalled { deadline_ms });
+        }
+        let deadline = self.clock.sleep(CONTROL_WRITE_DEADLINE);
+        tokio::select! {
+            biased;
+            sent = self.control.send_msg(message, fds) => sent,
+            () = deadline => {
+                self.stalled = true;
+                tracing::warn!(
+                    pid = self.pid,
+                    kind = message.name(),
+                    deadline_ms,
+                    "worker took no control message within the deadline; its channel is given up on"
+                );
+                self.kill("control write timed out");
+                Err(IpcError::Stalled { deadline_ms })
+            }
+        }
     }
 
     /// Addresses a command and its descriptors to a particular stream.
@@ -665,33 +685,16 @@ impl Worker {
                 "connection belongs to another worker",
             )));
         }
-        self.send_on(Some(&mut stream.tx), message, fds).await
-    }
-
-    /// Keep one deadline and failure policy for every control socket.
-    async fn send_on(
-        &mut self,
-        stream: Option<&mut Sender>,
-        message: &ToWorker,
-        fds: &[BorrowedFd<'_>],
-    ) -> Result<(), IpcError> {
         let deadline_ms = crate::millis(CONTROL_WRITE_DEADLINE);
-        if self.stalled {
+        let Some((tx, _)) = &mut stream.channel else {
             return Err(IpcError::Stalled { deadline_ms });
-        }
-        let deadline = self.clock.sleep(CONTROL_WRITE_DEADLINE);
+        };
         tokio::select! {
             biased;
-            sent = stream.unwrap_or(&mut self.control).send_msg(message, fds) => sent,
-            () = deadline => {
-                self.stalled = true;
-                tracing::warn!(
-                    pid = self.pid,
-                    kind = message.name(),
-                    deadline_ms,
-                    "worker took no control message within the deadline; its channel is given up on"
-                );
-                self.kill("control write timed out");
+            sent = tx.send_msg(message, fds) => sent,
+            () = self.clock.sleep(CONTROL_WRITE_DEADLINE) => {
+                stream.channel = None;
+                tracing::warn!(pid = self.pid, kind = message.name(), deadline_ms, "attached control write timed out, closing connection");
                 Err(IpcError::Stalled { deadline_ms })
             }
         }
@@ -723,8 +726,7 @@ impl Worker {
         let (tx, rx) = channel.split();
         Ok(Attached {
             owner: self.relay_owner,
-            tx,
-            rx,
+            channel: Some((tx, rx)),
             trims: Trims::default(),
         })
     }
@@ -1607,6 +1609,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stalled_attachment_closes_both_halves_and_spares_the_worker() {
+        let dir = crate::test_support::private_dir("worker-stalled-attachment");
+        let clock = Arc::new(FakeClock::default());
+        let mut worker = deaf_worker(&dir, clock.clone());
+        let (channel, fd) = Channel::pair().unwrap();
+        let mut stream = Attached {
+            owner: worker.relay_owner(),
+            channel: Some(channel.split()),
+            trims: Trims::default(),
+        };
+        let message = ToWorker::Reoffer {
+            session_id: "s".into(),
+            sdp: "x".repeat(128 * 1024),
+        };
+        let advance = async {
+            loop {
+                tokio::task::yield_now().await;
+                clock.advance(CONTROL_WRITE_DEADLINE);
+            }
+        };
+        tokio::select! {
+            () = advance => panic!("clock stopped"),
+            () = async {
+                while worker.send_to(&mut stream, &message, &[]).await.is_ok() {}
+            } => {}
+        }
+        assert!(stream.channel.is_none());
+        assert_eq!(stream.next_event().await, WorkerEvent::ChannelClosed);
+        assert!(matches!(
+            worker.send_to(&mut stream, &message, &[]).await,
+            Err(IpcError::Stalled { .. })
+        ));
+        worker.grant_connect().await.unwrap();
+        assert!(!worker.killed);
+        drop((worker, fd));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn an_attached_channel_targets_commands_and_validates_reports() {
         let dir = crate::test_support::private_dir("worker-attached");
         let mut worker = deaf_worker(&dir, Arc::new(SystemClock));
@@ -1614,8 +1655,7 @@ mod tests {
         let (tx, rx) = channel.split();
         let mut stream = Attached {
             owner: RelayOwner::next(),
-            tx,
-            rx,
+            channel: Some((tx, rx)),
             trims: Trims::default(),
         };
         let (mut reports, mut commands) = Channel::from_fd(fd).unwrap().split();

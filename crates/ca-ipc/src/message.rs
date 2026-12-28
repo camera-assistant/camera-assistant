@@ -70,7 +70,10 @@ pub enum ToWorker {
         /// The id of the probe, as its `ProbeConnecting` named it.
         probe: u64,
     },
-    /// Open a viewer session on this connection's tracks.
+    /// Open a WebRTC viewer session on the primary connection's tracks.
+    /// The shared UDP and ICE router belongs to that channel. Attached
+    /// streams support live pipes and recordings, and refuse this command
+    /// with `operation_unsupported` until the router supports multiple sources.
     OpenSession(SessionSpec),
     /// A trickle candidate from the browser; empty means end of candidates.
     RemoteCandidate {

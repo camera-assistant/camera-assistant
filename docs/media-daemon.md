@@ -43,7 +43,10 @@ is designed with.
   on separate control sockets. Each has its own tracks, reconnect schedule
   and pre-record window. Only streams with pre-record enabled share the
   worker's pre-record budget, in equal parts. A detection-only stream keeps
-  its live GOP cache without taking a pre-record share.
+  its live GOP cache without taking a pre-record share. All connections
+  share the worker's recording limit. Attached connections support recording
+  and live output pipes. WebRTC viewer sessions use the primary connection,
+  which owns the shared UDP socket and ICE router.
 - **Least privilege by default.** The container image starts unprivileged
   and needs no capability. On a root launch only main keeps root so a new
   supervisor can bind the same sockets. Both children drop privileges before
