@@ -327,6 +327,23 @@ mod tests {
     }
 
     #[test]
+    fn a_second_copy_is_detected_before_it_can_report_ready() {
+        let dir = private_dir("helper-duplicate");
+        let mut core = launch(&dir);
+        ready(&dir, "first", None);
+        let output = command("first", getpid())
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(dir.join("duplicate").exists());
+        assert_eq!(starts(&dir, "first").len(), 1);
+        kill_process(Pid::from_child(&core.0), Signal::TERM).unwrap();
+        assert!(core.0.wait().unwrap().success());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn helpers_die_with_core_before_it_is_replaced() {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
         let dir = private_dir("helper-death");
