@@ -425,6 +425,8 @@ pub(crate) struct HlsOutput {
     warning: Option<(LiveWarningCode, String)>,
     /// Its reader, aborted when the output ends.
     _reader: Option<RecordingTimer>,
+    /// Core saw EOF before the worker supplied the final close reason.
+    retired: bool,
     /// Unregistered until handed to core on its first session.
     handoff: Option<std::io::PipeReader>,
 }
@@ -629,7 +631,8 @@ impl State {
             .outputs
             .iter()
             .find(|(live_id, output)| {
-                output.stream_id == stream_id
+                !output.retired
+                    && output.stream_id == stream_id
                     && output.audio == audio
                     && self
                         .lives
@@ -1128,6 +1131,7 @@ fn start_output(
         start: watch::Sender::new(Start::Starting),
         warning: None,
         _reader: reader.map(|task| RecordingTimer(task.abort_handle())),
+        retired: false,
         handoff,
     };
     let joined = Joined::of(&live_id, &output);
@@ -1292,6 +1296,23 @@ impl State {
         Some(session.output.clone())
     }
 
+    /// Exclude a drained pipe from new creates without inventing a close
+    /// reason. Wait outside the registry lock for the worker's actual close.
+    pub(crate) fn retire_window(&mut self, id: &str) -> impl Future<Output = ()> + use<> {
+        let start = self.hls.outputs.get_mut(id).map(|output| {
+            output.retired = true;
+            tracing::debug!(live.id = id, "LL-HLS pipe ended, awaiting output close");
+            output.start.subscribe()
+        });
+        async move {
+            if let Some(mut start) = start {
+                let _ended = start
+                    .wait_for(|state| matches!(state, Start::Ended(_)))
+                    .await;
+            }
+        }
+    }
+
     /// Transfer the framed pipe exactly once per output.
     pub(crate) fn take_window(&mut self, id: &str) -> Option<std::io::PipeReader> {
         self.hls.outputs.get_mut(id)?.handoff.take()
@@ -1441,6 +1462,10 @@ fn take(
     Ok(vec![session, all])
 }
 
+/// An entry without a feed reserves a drained output until the supervisor
+/// confirms closure. A pipe can be handed over only once.
+type Feeds = Arc<Mutex<BTreeMap<String, Option<Arc<Feed>>>>>;
+
 /// Core retains request permits through response completion, even after close.
 pub(crate) struct Windows {
     /// Bounds for the windows and clients.
@@ -1451,7 +1476,7 @@ pub(crate) struct Windows {
     sessions: Mutex<BTreeMap<String, Arc<Asked>>>,
     /// Output lifetime follows pipe EOF. The last local session can go
     /// away while the supervisor is already admitting another to the pipe.
-    feeds: Arc<Mutex<BTreeMap<String, Arc<Feed>>>>,
+    feeds: Feeds,
     /// Global request budget.
     requests: Arc<Semaphore>,
     /// Global blocking budget.
@@ -1474,9 +1499,9 @@ impl Windows {
         }
     }
 
-    /// Each session joins an output or starts its one reader.
-    pub(crate) fn join(&self, id: String, output: String, link: crate::bridge::Link) {
-        let feed = self
+    /// Refuse a create that raced EOF, otherwise share or start the one reader.
+    pub(crate) fn join(&self, id: String, output: String, link: crate::bridge::Link) -> bool {
+        let Some(feed) = self
             .feeds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1492,7 +1517,14 @@ impl Windows {
                             .window(&output)
                             .await
                             .ok_or(HlsCloseReason::InternalError)?;
-                        consume(&output, &mut reader, &target, config).await
+                        consume(&output, &mut reader, &target, config).await?;
+                        drop(reader);
+                        feeds
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(output.clone(), None);
+                        link.retire(output.clone()).await;
+                        Ok(())
                     };
                     tokio::select! {
                         () = link.disconnected() => {},
@@ -1505,9 +1537,12 @@ impl Windows {
                         .unwrap_or_else(PoisonError::into_inner)
                         .remove(&output);
                 });
-                feed
+                Some(feed)
             })
-            .clone();
+            .clone()
+        else {
+            return false;
+        };
         let asked = Asked {
             feed,
             before: self.before,
@@ -1527,6 +1562,7 @@ impl Windows {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, Arc::new(asked));
+        true
     }
 
     /// Wake blocked requests as soon as the subscription closes.

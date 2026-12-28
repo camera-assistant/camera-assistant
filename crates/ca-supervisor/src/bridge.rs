@@ -45,6 +45,8 @@ enum Request {
     Live(String),
     /// Fetch one shared framed live output.
     Window(String),
+    /// The pipe ended. Stop admitting joins and hold the reply until close.
+    Retire(String),
     /// End an invalid or overflowing window.
     Failed(String, HlsCloseReason),
     /// Touch an HLS session and name its window.
@@ -144,6 +146,12 @@ async fn dispatch(s: &Supervisor, request: Request, mut tx: Sender) -> Result<()
             if let Some(reader) = reader {
                 tx.send_reader(&(), reader).await?;
             }
+            Ok(())
+        }
+        Request::Retire(id) => {
+            let ended = s.shared.lock().retire_window(&id);
+            ended.await;
+            drop(tx);
             Ok(())
         }
         Request::Metrics => send(&mut tx, &s.metrics_snapshot().await).await,
@@ -311,6 +319,16 @@ impl Link {
         )
     }
 
+    /// EOF has no close reason. Keep the output reserved until its owner
+    /// drops the reply socket after processing the worker's final report.
+    pub(crate) async fn retire(&self, id: String) {
+        if let Some(mut reply) = self.call(Request::Retire(id)) {
+            let _closed = reply.recv().await;
+        } else {
+            self.gone.cancel();
+        }
+    }
+
     /// End the output at its owner when parsing fails.
     pub(crate) fn failed(&self, id: String, reason: HlsCloseReason) {
         let _queued = self.push(Request::Failed(id, reason), None);
@@ -387,6 +405,7 @@ impl Core {
     /// Forward calls and retain subscription sockets until cancellation.
     async fn command(&self, id: ConnectionId, command: Command) -> Option<Outcome> {
         let link = self.link();
+        let subscription = command.id();
         let mut rx = link.call(Request::Command(id.0, Box::new(command)))?;
         let (result, sub) = match receive(&mut rx).await? {
             Reply::Error(e) => return Some(Outcome::Error(e)),
@@ -402,7 +421,17 @@ impl Core {
         let windows = self.windows.clone();
         if let Some(key) = &session {
             let output = link.touch(key).await?;
-            windows.join(key.clone(), output, link.clone());
+            if !windows.join(key.clone(), output, link.clone()) {
+                // The supervisor accepted this create just before it saw EOF.
+                // Release only its subscription, preserving the original sessions.
+                if link.call(Request::Cancel(id.0, subscription)).is_none() {
+                    link.gone.cancel();
+                }
+                return Some(Outcome::Error(ApiError::new(
+                    ErrorCode::SourceNotLive,
+                    "the LL-HLS output ended during creation",
+                )));
+            }
         }
         let (events, receiver) = mpsc::channel(32);
         let _task = spawn_named("core.events", async move {
@@ -776,6 +805,7 @@ mod tests {
                     Err(RecordingBodyError::NotFound)
                 ));
                 assert!(link.window("missing").await.is_none());
+                link.retire("missing".into()).await;
                 link.failed("missing".into(), HlsCloseReason::InternalError);
                 assert!(core.cancel_subscription(ConnectionId(1), 2).await.is_none());
                 assert!(core.metrics_snapshot().await.is_some());
@@ -823,6 +853,74 @@ mod tests {
                 assert!(matches!(result, Err(IpcError::FdsTruncated)));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_create_racing_pipe_eof_cancels_only_its_own_subscription() {
+        use crate::handler::tests::within;
+
+        let (requests, mut queue) = mpsc::channel(8);
+        let link = Link {
+            requests,
+            gone: CancellationToken::new(),
+        };
+        let supervisor = Supervisor::new(
+            settings("test.sock".into()),
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+        );
+        let (publish, current) = watch::channel(link.clone());
+        let core = Core {
+            hello: supervisor.hello(),
+            current,
+            windows: Arc::new(Windows::new(
+                crate::HlsLimits::DEFAULT,
+                Duration::from_secs(1),
+            )),
+        };
+        assert!(
+            core.windows
+                .join("first".into(), "output".into(), link.clone())
+        );
+        let (request, fd) = within(queue.recv()).await.unwrap();
+        assert!(matches!(request, Request::Window(key) if key == "output"));
+        let (mut tx, _) = Channel::from_fd(fd.unwrap()).unwrap().split();
+        let (reader, writer) = std::io::pipe().unwrap();
+        tx.send_reader(&(), reader).await.unwrap();
+        drop(writer);
+        let (request, held) = within(queue.recv()).await.unwrap();
+        assert!(matches!(request, Request::Retire(key) if key == "output"));
+        let create = serde_json::from_value(serde_json::json!({
+            "type":"hls/create", "id":7, "stream_id":"front"
+        }))
+        .unwrap();
+        let replies = async {
+            let (request, fd) = within(queue.recv()).await.unwrap();
+            assert!(matches!(request, Request::Command(4, _)));
+            let (mut tx, _) = Channel::from_fd(fd.unwrap()).unwrap().split();
+            send(
+                &mut tx,
+                &Reply::Result(serde_json::json!({"hls_id":"late"}), true),
+            )
+            .await
+            .unwrap();
+            let (request, fd) = within(queue.recv()).await.unwrap();
+            assert!(matches!(request, Request::Touch(key) if key == "late"));
+            let (mut tx, _) = Channel::from_fd(fd.unwrap()).unwrap().split();
+            tx.send_msg(&Some("output"), &[]).await.unwrap();
+        };
+        let (outcome, ()) = tokio::join!(core.handle(ConnectionId(4), create), replies);
+        assert!(matches!(outcome, Outcome::Error(error) if error.code == ErrorCode::SourceNotLive));
+        assert!(matches!(
+            queue.try_recv(),
+            Ok((Request::Cancel(4, 7), Some(_)))
+        ));
+        assert!(queue.try_recv().is_err());
+        drop(held.unwrap());
+        drop(core);
+        drop(publish);
+        drop(link);
+        assert!(within(queue.recv()).await.is_none());
     }
 
     #[tokio::test]

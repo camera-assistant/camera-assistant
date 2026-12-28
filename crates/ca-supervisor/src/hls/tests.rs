@@ -1061,3 +1061,38 @@ async fn a_pipe_whose_read_fails_ends_its_output() {
     s.shutdown().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn remote_eof_stops_joins_but_only_the_worker_ends_existing_sessions() {
+    let dir = private_dir("hls-retired");
+    let (s, mut commands) = rig(&dir, HlsLimits::DEFAULT, Arc::new(SystemClock)).await;
+    s.shared.lock().hls.remote = true;
+    let (output, pipe, id, mut events) = first_session(&s, &mut commands).await;
+    let (_, mut other) = started(within(spawn_create(&s, 3, true)).await.unwrap());
+    let ended = {
+        let mut state = s.shared.lock();
+        assert_eq!(
+            state.touch(id.as_str(), SystemClock.now()),
+            Some(output.clone())
+        );
+        assert!(state.take_window(&output).is_some());
+        assert!(state.take_window(&output).is_none());
+        drop(pipe);
+        let ended = state.retire_window(&output);
+        assert!(state.hls_output_of("front", true).is_none());
+        drop(state);
+        ended
+    };
+    let mut ended = std::pin::pin!(ended);
+    assert!(futures_util::FutureExt::now_or_never(ended.as_mut()).is_none());
+    assert!(events.try_recv().is_err());
+    live_report(&s, &output, live_closed("codec_changed"));
+    within(ended).await;
+    for receiver in [&mut events, &mut other] {
+        assert_eq!(next(receiver).await["reason"], "codec_changed");
+    }
+    let missing = s.shared.lock().retire_window(&output);
+    within(missing).await;
+    s.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
