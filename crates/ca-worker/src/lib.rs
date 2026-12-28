@@ -6612,10 +6612,7 @@ mod tests {
             ToSupervisor::SourceState(SourceState::Connecting { .. })
         ));
         tx.send_msg(&ToWorker::ConnectGranted, &[]).await.unwrap();
-        while !matches!(
-            next(&mut rx).await,
-            ToSupervisor::SourceState(SourceState::Live)
-        ) {}
+        let mut saw_live = false;
         let mut saw_sub_stats = false;
         within(async {
             loop {
@@ -6625,13 +6622,14 @@ mod tests {
                         if matches!(report, ToSupervisor::SourceState(SourceState::Reconnecting { .. })) {
                             break;
                         }
+                        saw_live |= matches!(report, ToSupervisor::SourceState(SourceState::Live));
                         if let ToSupervisor::Stats(stats) = report {
                             assert!(stats.tracks.iter().any(|(id, _)| id == "v0"));
                             assert!(video_prerecord(&stats).is_none());
                             saw_sub_stats = true;
                         }
                     },
-                    () = tokio::task::yield_now() => h.clock.advance(Duration::from_millis(20)),
+                    () = tokio::task::yield_now(), if saw_live => h.clock.advance(Duration::from_millis(20)),
                 }
             }
         })
