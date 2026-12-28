@@ -39,7 +39,7 @@ use std::net::SocketAddr;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::time::Duration;
 
 use axum::routing::get;
@@ -809,17 +809,17 @@ struct Accepted {
     /// The TLS listener's clients, to close a recording body's connection once
     /// its client is removed.
     clients: Option<Arc<clients::ClientStore>>,
-    /// Numbers the connection once it sends a recording's body.
+    /// Numbers the connection on its first media registration.
     next_id: Arc<AtomicU64>,
 }
 
 /// Drives one connection from accept to the upgrade, after which the
 /// connection task in [`connection`] owns it. Closes it at `deadline` or
 /// on shutdown if it has not upgraded by then, and returns the pending
-/// slot either way. A connection whose response is a recording's body leaves
-/// the slot and the deadline when the body begins, is registered with the
-/// TLS listener's clients as an upgraded connection is, and is driven
-/// until the body ends or its client is removed ([`recording::send_body`]).
+/// slot either way. A media connection leaves the slot and the deadline
+/// when the body begins. Its registration with the TLS listener spans
+/// lookup and delivery for recordings and live outputs. Removal stops
+/// delivery ([`recording::send_body`]).
 async fn handshake(
     mut connection: BoxFuture<'static, hyper::Result<()>>,
     deadline: BoxFuture<'static, ()>,
@@ -859,19 +859,17 @@ async fn handshake(
     };
     if sends_a_recording {
         drop(slot);
-        // A removal since the route's check cancels the token at once.
-        let id = ConnectionId(next_id.fetch_add(1, Ordering::AcqRel));
-        let removed = connection::attach(clients.as_deref(), &peer, id);
+        // Reuse the registration made before a recording or live lookup.
+        let removed = body.register(clients.as_ref(), &peer, &next_id);
         recording::send_body(
             connection,
             sending,
             clock.as_ref(),
             &shutdown,
-            &removed,
+            removed,
             &peer,
         )
         .await;
-        connection::detach(clients.as_deref(), id);
     }
     // The body's sender, which `send_body`'s receiver needs, lives until here.
     drop(body);
@@ -904,6 +902,7 @@ mod tests {
     use ca_api_types::frame::HelloTag;
 
     use super::*;
+    use std::sync::atomic::Ordering;
 
     /// A handler that keeps every default.
     pub(crate) struct Minimal;

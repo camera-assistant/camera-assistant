@@ -82,7 +82,31 @@ impl AsyncRead for Recording {
     }
 }
 
+static MEDIA_HELD: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 impl Handler for Minimal {
+    async fn fetch_recording(
+        &self,
+        id: ca_core::id::RecordingId,
+    ) -> Result<RecordingBody, RecordingBodyError> {
+        if id.as_str() == "pending" {
+            MEDIA_HELD.notify_one();
+            return std::future::pending().await;
+        }
+        self.recording_body(&id)
+    }
+
+    async fn fetch_live(
+        &self,
+        id: ca_core::id::LiveId,
+    ) -> Result<ca_api::LiveBody, ca_api::LiveBodyError> {
+        if id.as_str() == "pending" {
+            MEDIA_HELD.notify_one();
+            return std::future::pending().await;
+        }
+        self.live_body(&id)
+    }
+
     fn hello(&self) -> Hello {
         Hello {
             kind: HelloTag::default(),
@@ -1588,6 +1612,26 @@ async fn rfc9110_15_5_4_a_client_removed_after_its_handshake_is_refused_a_record
     );
     drop(admin);
     running.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rfc9110_15_5_4_removal_cancels_pending_media_lookups() {
+    for path in ["/v0/recording/pending", "/v0/live/pending"] {
+        let client = ClientIdentity::generate().unwrap();
+        let running = start_enrolled("remove-while-fetching", vec![], &[client.pin]);
+        let mut admin = local(&running).await;
+        let connected = connect(running.addr, running.config(ClientCert::Own(&client))).await;
+        let removal = async {
+            within_5_s(MEDIA_HELD.notified()).await;
+            let answer = call(&mut admin, remove(1, client.pin)).await;
+            assert_eq!(answer["success"], true, "{answer}");
+        };
+        let ((status, body), ()) = tokio::join!(request_once(connected, "GET", path), removal);
+        assert_eq!(status, 403, "{path} {body}");
+        assert_eq!(code_of(&body), "not_permitted");
+        drop(admin);
+        within_5_s(running.finish()).await;
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

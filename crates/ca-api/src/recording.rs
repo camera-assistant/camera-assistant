@@ -23,11 +23,12 @@
 //! [`CLOSE_TIMEOUT`] after shutdown began, or the removal of the TLS
 //! listener's client that takes it (`clients/remove`), which closes its
 //! WebSocket connections alike: the connection is registered with the
-//! client store while its body is sent. The server waits for it when it
-//! stops.
+//! client store before lookup and throughout delivery. The server waits
+//! for it when it stops.
 //!
 //! Refusals carry the error body of the WebSocket's results, and none
-//! takes the recording: 403 for a request carrying `Origin` (RFC 6455 §10.2, as
+//! takes the recording unless removal races an outstanding fetch. The
+//! refusals are 403 for a request carrying `Origin` (RFC 6455 §10.2, as
 //! the upgrade refuses it), 503 `shutting_down` (RFC 9110 §15.6.4), 403
 //! `not_permitted` (RFC 9110 §15.5.4) for a TLS client removed since its
 //! handshake, on a connection that then closes, 505 `invalid_request` (RFC
@@ -46,7 +47,8 @@
 use std::fmt;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -137,6 +139,23 @@ impl BodyState {
     }
 }
 
+/// One revocation registration from the first lookup until the connection
+/// ends, including when a pending request is dropped at its deadline.
+struct MediaClient {
+    /// The listener's store for TLS clients.
+    clients: Option<Arc<ClientStore>>,
+    /// Unique across WebSocket sessions and media connections.
+    id: crate::ConnectionId,
+    /// Stays cancelled even if the same pin is later enrolled again.
+    removed: CancellationToken,
+}
+
+impl Drop for MediaClient {
+    fn drop(&mut self) {
+        crate::connection::detach(self.clients.as_deref(), self.id);
+    }
+}
+
 /// A connection's [`BodyState`], shared by the route, the body it sends
 /// and the connection's task. Holding one keeps the task's receiver
 /// open.
@@ -148,6 +167,8 @@ impl BodyState {
 /// back only then, or when the connection is dropped.
 #[derive(Clone)]
 pub(crate) struct BodyWatch {
+    /// Shared by the route and connection task, including across keep-alive requests.
+    client: Arc<OnceLock<MediaClient>>,
     /// The body's state.
     state: Arc<watch::Sender<BodyState>>,
     /// Kept only to be dropped as the last clone is, so erased: nothing
@@ -167,9 +188,31 @@ impl BodyWatch {
     /// A connection without a recording body.
     pub(crate) fn new() -> Self {
         Self {
+            client: Arc::default(),
             state: Arc::new(watch::Sender::new(BodyState::Idle)),
             held: Arc::default(),
         }
+    }
+
+    /// Register under the client-store lock before asking for a pipe.
+    /// The connection task reuses the token when it takes over the body.
+    pub(crate) fn register(
+        &self,
+        clients: Option<&Arc<ClientStore>>,
+        peer: &PeerInfo,
+        next_id: &AtomicU64,
+    ) -> &CancellationToken {
+        &self
+            .client
+            .get_or_init(|| {
+                let id = crate::ConnectionId(next_id.fetch_add(1, Ordering::AcqRel));
+                MediaClient {
+                    clients: clients.cloned(),
+                    id,
+                    removed: crate::connection::attach(clients.map(Arc::as_ref), peer, id),
+                }
+            })
+            .removed
     }
 
     /// Records what the body does now.
@@ -319,7 +362,7 @@ pub(crate) async fn fetch<H: Handler>(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let removed = client_removed(state.clients.as_deref(), &peer);
+    let removed = body.register(state.clients.as_ref(), &peer, &state.next_id);
     let request = Request {
         peer: &peer,
         removed,
@@ -332,6 +375,19 @@ pub(crate) async fn fetch<H: Handler>(
     };
     let handler = Arc::clone(&state.handler);
     answer(&request, |id| handler.fetch_recording(id)).await
+}
+
+/// Revocation wins over a ready lookup. Recheck after polling it in case
+/// another runtime thread removed the client during that poll.
+pub(crate) async fn authorized<T>(
+    removed: &CancellationToken,
+    lookup: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = removed.cancelled() => None,
+        result = lookup => (!removed.is_cancelled()).then_some(result),
+    }
 }
 
 /// Whether `peer` is a TLS listener's client that `clients` no longer
@@ -363,7 +419,7 @@ struct Request<'a> {
     peer: &'a PeerInfo,
     /// Whether the TLS listener's client that asks was removed since its
     /// handshake.
-    removed: bool,
+    removed: &'a CancellationToken,
     /// The request's HTTP version.
     version: Version,
     /// The request's header fields.
@@ -376,6 +432,23 @@ struct Request<'a> {
     body: &'a BodyWatch,
     /// Times the producer's report.
     clock: &'a Arc<dyn Clock>,
+}
+
+/// RFC 9110 §15.5.4. The removed client must reconnect to authenticate.
+fn revoked(peer: &PeerInfo) -> Response {
+    tracing::warn!(%peer, "recording body refused: its client was removed");
+    let mut response = refuse(
+        StatusCode::FORBIDDEN,
+        ErrorCode::NotPermitted,
+        "the client was removed",
+    );
+    // RFC 9112 §9.6: the connection serves the removed client nothing
+    // else.
+    response.headers_mut().insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("close"),
+    );
+    response
 }
 
 /// The answer to `request`, the recording taken from `lookup`: not generic
@@ -400,20 +473,8 @@ async fn answer<F: Future<Output = Result<RecordingBody, RecordingBodyError>> + 
             "shutting down",
         );
     }
-    if request.removed {
-        tracing::warn!(%peer, "recording body refused: its client was removed");
-        let mut response = refuse(
-            StatusCode::FORBIDDEN,
-            ErrorCode::NotPermitted,
-            "the client was removed",
-        );
-        // RFC 9112 §9.6: the connection serves the removed client nothing
-        // else.
-        response.headers_mut().insert(
-            header::CONNECTION,
-            header::HeaderValue::from_static("close"),
-        );
-        return response;
+    if request.removed.is_cancelled() {
+        return revoked(peer);
     }
     // RFC 9112 §6.1: no chunked response to a request before HTTP/1.1, and
     // a close-delimited one (§6.3) would end alike whole or cut.
@@ -436,7 +497,10 @@ async fn answer<F: Future<Output = Result<RecordingBody, RecordingBodyError>> + 
         tracing::debug!(%peer, "recording body refused: the path names no recording id");
         return recording_not_found();
     };
-    match lookup(recording_id.clone()).await {
+    let Some(result) = authorized(request.removed, lookup(recording_id.clone())).await else {
+        return revoked(peer);
+    };
+    match result {
         Err(RecordingBodyError::NotFound) => {
             tracing::debug!(%peer, recording.id = %recording_id, "recording body refused: no open recording has this id");
             recording_not_found()
@@ -588,11 +652,12 @@ pub(crate) async fn send_body(
     peer: &PeerInfo,
 ) {
     tokio::select! {
-        sent = connection => {
-            tracing::debug!(%peer, error = ?sent.err(), "recording body: connection closed");
-        }
+        biased;
         () = removed.cancelled() => {
             tracing::info!(%peer, "recording body dropped: its client was removed");
+        }
+        sent = connection => {
+            tracing::debug!(%peer, error = ?sent.err(), "recording body: connection closed");
         }
         () = stalled(&mut body, clock) => {
             let timeout_ms = BODY_STALL_TIMEOUT.as_millis();
@@ -660,6 +725,23 @@ mod tests {
     use super::*;
     use crate::tests::state;
     use futures_util::FutureExt as _;
+
+    #[tokio::test]
+    async fn revocation_during_the_lookup_poll_drops_the_returned_pipe() {
+        use std::io::Write as _;
+        let (reader, mut writer) = io::pipe().unwrap();
+        let removed = CancellationToken::new();
+        let result = authorized(&removed, async {
+            removed.cancel();
+            reader
+        })
+        .await;
+        assert!(result.is_none());
+        assert_eq!(
+            writer.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
 
     /// A log writer that keeps every line.
     #[derive(Clone, Default)]
@@ -754,9 +836,13 @@ mod tests {
     ) -> Response {
         let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
         let peer = peer();
+        let token = CancellationToken::new();
+        if removed {
+            token.cancel();
+        }
         let request = Request {
             peer: &peer,
-            removed,
+            removed: &token,
             version,
             headers,
             path,

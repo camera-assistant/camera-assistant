@@ -63,9 +63,13 @@ fn answer_as(
     lookup: &dyn Fn(&LiveId) -> Result<LiveBody, LiveBodyError>,
 ) -> Response {
     let peer = peer();
+    let token = CancellationToken::new();
+    if removed {
+        token.cancel();
+    }
     let request = Request {
         peer: &peer,
-        removed,
+        removed: &token,
         version,
         headers,
         path,
