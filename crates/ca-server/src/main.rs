@@ -353,6 +353,8 @@ fn start_tree(settings: &config::Settings, text: Option<&str>) -> anyhow::Result
     .collect::<Vec<_>>();
     let core = [
         "core-services".into(),
+        // A valid RUST_LOG target can begin with a hyphen.
+        "--".into(),
         parent.into(),
         settings.sandbox.uid.to_string().into(),
         settings.sandbox.gid.to_string().into(),

@@ -511,16 +511,18 @@ fn daemon_at(test: &str, level: &str, env: &[(&str, &str)]) -> (SocketDir, Daemo
 }
 
 #[test]
-fn rust_log_reaches_the_workers_and_is_reported_as_the_effective_level() {
+fn rust_log_with_a_leading_hyphen_reaches_core_and_workers() {
     // Observed 2026-10-01: `RUST_LOG=info,ca_codec=debug ca-server serve`
     // gave no debug lines from workers, which got `--log-level info`.
-    let (dir, mut daemon) = daemon_at("rust-log", "error", &[("RUST_LOG", "info")]);
+    let filter = "-custom=debug,info";
+    let (dir, mut daemon) = daemon_at("rust-log", "error", &[("RUST_LOG", filter)]);
     let config = json(&daemon.wait_for("\"setting\":\"log.level\""));
     assert_eq!(
         (config["value"].as_str(), config["source"].as_str()),
-        (Some("info"), Some("env"))
+        (Some(filter), Some("env"))
     );
-    daemon.wait_for("\"event\":\"ready\"");
+    daemon.first("core services ready");
+    daemon.first("\"event\":\"ready\"");
     put_and_wait_live(&dir.join("ca-server.sock"));
     // `error` alone would hide it: the worker logs at RUST_LOG's level.
     let starting = json(&daemon.wait_for("worker starting"));
