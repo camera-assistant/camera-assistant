@@ -2861,6 +2861,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_camera_only_change_rebinds_an_otherwise_identical_stream() {
+        let s = supervisor("/bin/sh", Arc::new(SystemClock));
+        let mut command = json!({"id":1, "type":"stream/put", "stream_id":"main",
+            "sources":[{"protocol":"fake","url":"fake://cam:554/main"}]});
+        for camera in [Some("front"), Some("rear"), None] {
+            command["camera_id"] = json!(camera);
+            result(call(&s, &command.to_string()).await);
+            let state = s.shared.lock();
+            let connection = &state.streams["main"].sources[0].connection;
+            assert_eq!(state.connections[connection].key.camera.as_deref(), camera);
+            assert_eq!(state.connections.len(), 1);
+        }
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn stream_put_validates_and_enforces_the_limit() {
         let s = supervisor("/bin/sh", Arc::new(SystemClock));
         let bad_camera = json!({"id":1, "type":"stream/put", "camera_id":"bad id!",
