@@ -55,12 +55,16 @@ is designed with.
   share the worker's recording limit, UDP socket and ICE router. The
   `stream_id` in `webrtc/offer` selects the viewer's tracks. A viewer stays
   on that stream until the client closes the session.
-- **Core recovery.** Core services send one `stream/reconcile` command
+- **Core recovery.** Core services send a `stream/reconcile` snapshot
   with the complete `stream_ids` list and a `definitions` array of
   `stream/put` payloads without the command type. A known stream can be
   claimed by ID alone. Core includes all definitions on reconnect so a
   fresh supervisor can rebuild its registry. The supervisor validates the
   full snapshot before changing any source, pre-record window or claim.
+  Snapshots larger than 64 KiB use consecutive command IDs on one socket.
+  Each part carries its own IDs and definitions. Set `more: true` on every
+  part except the last. The supervisor stages up to `max_streams` entries
+  per connection and discards unfinished work on disconnect.
   Core waits for acknowledgement before sending the next update. Once
   the supervisor accepts a snapshot on a newer connection, it rejects
   late snapshots from older connections. A source that moves between
@@ -76,7 +80,12 @@ is designed with.
 - **Least privilege by default.** The container image starts unprivileged
   and needs no capability. On a root launch only main keeps root so a new
   supervisor can bind the same sockets. Both children drop privileges before
-  their runtimes start. The supervisor and workers apply every available sandbox
+  their runtimes start. On root launches the administrator socket remains
+  root-owned. After dropping privileges the supervisor binds a separate
+  `core-<main-pid>.sock` (0600) for the service UID. It uses the socket
+  directory if owned by the service, otherwise a private directory
+  `/tmp/ca-core-<uid>` (0700). Provide writable `/tmp` in the latter case.
+  The supervisor and workers apply every available sandbox
   layer and report missing protections at startup. C code that decodes camera bytes is to
   run in a throwaway decoder process with no network and no files; none
   exists yet, as nothing decodes camera bytes in C: the one C library,

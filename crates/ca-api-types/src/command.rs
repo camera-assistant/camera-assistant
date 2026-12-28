@@ -181,6 +181,9 @@ pub struct StreamReconcile {
     /// command IDs and preload flags do not affect independent clients.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub definitions: Vec<StreamPut>,
+    /// Stage this part on the current socket. Only the final part commits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
 }
 
 /// `stream/delete`; idempotent.

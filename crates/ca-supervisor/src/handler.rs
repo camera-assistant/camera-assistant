@@ -869,9 +869,51 @@ impl Supervisor {
         Outcome::Result(serde_json::to_value(StreamList { streams }).unwrap_or_default())
     }
 
+    /// Accumulate at most one bounded transaction per connection. Take the
+    /// pending part before checking the next one so refusal discards it.
+    fn stream_reconcile(
+        &self,
+        writer: ConnectionId,
+        mut part: ca_api_types::command::StreamReconcile,
+    ) -> Outcome {
+        let mut state = self.shared.lock();
+        let limit = usize::try_from(self.settings.limits.max_streams).unwrap_or(usize::MAX);
+        let previous = state.core_parts.remove(&writer);
+        if part.more && part.stream_ids.is_empty() {
+            return Outcome::Error(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "empty continuation",
+            ));
+        }
+        if let Some(mut batch) = previous {
+            if batch.id.checked_add(1) != Some(part.id) {
+                return Outcome::Error(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "out of order snapshot",
+                ));
+            }
+            batch.stream_ids.append(&mut part.stream_ids);
+            batch.definitions.append(&mut part.definitions);
+            part.stream_ids = batch.stream_ids;
+            part.definitions = batch.definitions;
+        }
+        if part.definitions.len() > limit || (part.more && part.stream_ids.len() > limit) {
+            return Outcome::Error(ApiError::new(
+                ErrorCode::LimitReached,
+                "snapshot exceeds stream limit",
+            ));
+        }
+        if part.more {
+            state.core_parts.insert(writer, part);
+            return Outcome::Result(serde_json::json!({}));
+        }
+        drop(state);
+        self.commit_snapshot(writer, part)
+    }
+
     /// Replace the complete set under one lock. A failed replay cannot
     /// release a ring, and a shared connection never sees a transient zero.
-    fn stream_reconcile(
+    fn commit_snapshot(
         &self,
         writer: ConnectionId,
         snapshot: ca_api_types::command::StreamReconcile,
@@ -2015,6 +2057,7 @@ impl Handler for Supervisor {
     fn connection_closed(&self, connection: ConnectionId) {
         let orphans = {
             let mut state = self.shared.lock();
+            state.core_parts.remove(&connection);
             state.recordings_connection_closed(connection);
             state.lives_connection_closed(connection);
             state.hls_connection_closed(connection);
@@ -3201,6 +3244,51 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn chunks_commit_together_and_refusal_or_disconnect_discards_staging() {
+        let s = supervisor("/bin/true", Arc::new(SystemClock));
+        let part = |id, name: &str, more| {
+            json!({"id":id,"type":"stream/reconcile","stream_ids":[name],
+            "definitions":[definition(name,name)],"more":more})
+        };
+        result(call_on(&s, 1, &part(1, "front", true)).await);
+        assert!(s.shared.lock().streams.is_empty());
+        s.connection_closed(ConnectionId(1));
+        assert!(s.shared.lock().core_parts.is_empty());
+        result(call_on(&s, 2, &part(1, "front", true)).await);
+        assert_eq!(
+            error(call_on(&s, 2, &part(3, "rear", false)).await).code,
+            ErrorCode::InvalidRequest
+        );
+        result(call_on(&s, 2, &part(4, "front", true)).await);
+        result(call_on(&s, 2, &part(5, "rear", false)).await);
+        assert_eq!(s.shared.lock().streams.len(), 2);
+        result(call_on(&s, 2, &part(6, "side", true)).await);
+        assert_eq!(
+            error(call_on(&s, 2, &part(7, "bad id", false)).await).code,
+            ErrorCode::InvalidStreamId
+        );
+        assert!(s.shared.lock().streams.contains_key("front"));
+        result(call_on(&s, 2, &part(8, "one", true)).await);
+        result(call_on(&s, 2, &part(9, "two", true)).await);
+        assert_eq!(
+            error(call_on(&s, 2, &part(10, "three", true)).await).code,
+            ErrorCode::LimitReached
+        );
+        assert!(s.shared.lock().core_parts.is_empty());
+        let excess = json!({"id":11,"type":"stream/reconcile","stream_ids":["one","two","three"],"more":true});
+        assert_eq!(
+            error(call_on(&s, 2, &excess).await).code,
+            ErrorCode::LimitReached
+        );
+        let empty = json!({"id":12,"type":"stream/reconcile","stream_ids":[],"more":true});
+        assert_eq!(
+            error(call_on(&s, 2, &empty).await).code,
+            ErrorCode::InvalidRequest
+        );
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_late_snapshot_cannot_replace_a_newer_connections_claims() {
         let s = supervisor("/bin/true", Arc::new(SystemClock));
         let update =
@@ -3237,7 +3325,11 @@ pub(crate) mod tests {
             );
             let state = s.shared.lock();
             assert_eq!(state.next_connection, 2);
-            for id in ["front", "rear"] {
+            for (id, path) in [("front", front), ("rear", rear)] {
+                assert_eq!(
+                    state.streams[id].sources[0].connection,
+                    if path == "a" { "c1" } else { "c2" }
+                );
                 let source = &state.streams[id].sources[0];
                 let connection = &state.connections[&source.connection];
                 assert_eq!(

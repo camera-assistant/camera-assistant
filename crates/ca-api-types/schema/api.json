@@ -560,6 +560,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "more": {
+              "description": "Stage this part on the current socket. Only the final part commits.",
+              "type": "boolean"
+            },
             "stream_ids": {
               "description": "Configured streams to keep connected across control disconnects.",
               "items": {

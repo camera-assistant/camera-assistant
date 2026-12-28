@@ -386,6 +386,8 @@ pub(crate) struct State {
     pub(crate) connections: BTreeMap<String, ConnectionEntry>,
     /// The last complete core demand survives the control socket and its subscriptions.
     pub(crate) core_demand: BTreeSet<String>,
+    /// Incomplete snapshots, bounded by the connection and stream limits.
+    pub(crate) core_parts: BTreeMap<ConnectionId, ca_api_types::command::StreamReconcile>,
     /// Newer control connections fence delayed replays after a timeout.
     pub(crate) core_writer: Option<ConnectionId>,
     /// Definitions created by core and never claimed by a standalone put.

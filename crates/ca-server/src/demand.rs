@@ -57,18 +57,42 @@ pub(crate) async fn follow(socket: PathBuf, mut demand: Demand) {
     }
 }
 
-/// Send one snapshot so failed or interrupted replays never leave partial puts.
-async fn replay(socket: &Path, streams: &[StreamPut]) -> Option<Client> {
-    let mut client = Client::connect(socket).await.ok()?;
-    let ids: Vec<_> = streams.iter().map(|stream| &stream.stream_id).collect();
-    let commit = json!({"type":"stream/reconcile","stream_ids":ids,"definitions":streams});
-    client
-        .call(commit)
-        .await
-        .ok()?
-        .get("success")?
-        .as_bool()?
-        .then_some(client)
+/// Keep every encoded request within the control frame limit, including the
+/// command ID, escaping and array delimiters. Each retry uses a fresh socket.
+async fn replay(socket: &Path, mut streams: &[StreamPut]) -> Option<Client> {
+    let stream = tokio::net::UnixStream::connect(socket).await.ok()?;
+    if stream.peer_cred().ok()?.uid() != rustix::process::geteuid().as_raw() {
+        return None;
+    }
+    let mut client = Client::upgrade(stream).await.ok()?;
+    let mut id = 1_u64;
+    loop {
+        // Even minimal definitions cannot fill more than a frame at a time.
+        // Cap the first candidate to avoid serializing the entire registry.
+        let mut count = streams.len().min(256);
+        let command = loop {
+            let part = streams.get(..count)?;
+            let ids: Vec<_> = part.iter().map(|stream| &stream.stream_id).collect();
+            let request = json!({"id":id,"type":"stream/reconcile","stream_ids":ids,
+                "definitions":part,"more":count < streams.len()});
+            if request.to_string().len() <= ca_api_types::limits::MAX_MESSAGE_BYTES {
+                break request;
+            }
+            if count <= 1 {
+                tracing::error!("single stream definition exceeds the control frame limit");
+                return None;
+            }
+            count /= 2;
+        };
+        if !client.call(command).await.ok()?.get("success")?.as_bool()? {
+            return None;
+        }
+        streams = streams.get(count..)?;
+        if streams.is_empty() {
+            return Some(client);
+        }
+        id = id.checked_add(1)?;
+    }
 }
 
 #[cfg(test)]
@@ -102,6 +126,36 @@ mod tests {
         let result = json!({"type":"result","id":id,"success":success});
         ws.send(Message::text(result.to_string())).await.unwrap();
         command
+    }
+
+    #[tokio::test]
+    async fn oversized_replay_uses_bounded_frames_and_one_final_commit() {
+        let socket = std::env::temp_dir().join(format!("ca-chunks-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let streams: Vec<StreamPut> = (0..40)
+            .map(|n| {
+                serde_json::from_value(json!({
+            "id":1,"stream_id":format!("s{n}"),"sources":[{"protocol":"rtsp",
+            "url":format!("rtsp://cam/{n}/{}", "a".repeat(2000))}]}))
+                .unwrap()
+            })
+            .collect();
+        let server = async {
+            let mut ws = accept(&listener).await;
+            let mut received = Vec::new();
+            for id in 1..=2 {
+                let frame = request(&mut ws, id, true).await;
+                assert!(frame.to_string().len() <= ca_api_types::limits::MAX_MESSAGE_BYTES);
+                assert_eq!(frame["more"], id == 1);
+                received.extend(
+                    serde_json::from_value::<Vec<StreamPut>>(frame["definitions"].clone()).unwrap(),
+                );
+            }
+            assert_eq!(received, streams);
+        };
+        let (client, ()) = tokio::join!(replay(&socket, &streams), server);
+        assert!(client.is_some());
+        std::fs::remove_file(socket).unwrap();
     }
 
     #[tokio::test]

@@ -704,6 +704,12 @@ impl Client {
         let stream = UnixStream::connect(socket)
             .await
             .with_context(|| format!("connecting to {}", socket.display()))?;
+        Self::upgrade(stream).await
+    }
+
+    /// Core passes a stream whose peer credentials it checked before
+    /// entrusting it with camera definitions.
+    pub(crate) async fn upgrade(stream: UnixStream) -> anyhow::Result<Self> {
         let (ws, _response) =
             tokio_tungstenite::client_async(format!("ws://camera-assistant{WS_PATH}"), stream)
                 .await
