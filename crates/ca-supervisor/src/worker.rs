@@ -1063,12 +1063,9 @@ impl Worker {
         }
     }
 
-    /// Count one process failure across all of its affected drivers.
-    pub(crate) fn first_exit(&self) -> bool {
-        match &self.child {
-            Lifetime::Process(_) => true,
-            Lifetime::Stream(camera) => camera.first_exit(),
-        }
+    /// Only a standalone driver owns the process crash counter.
+    pub(crate) fn owns_process(&self) -> bool {
+        matches!(self.child, Lifetime::Process(_))
     }
 
     /// A stream stops at EOF. Its final reports must drain for the peer to close.

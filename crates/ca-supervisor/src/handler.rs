@@ -3592,6 +3592,74 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn camera_put(preload: bool) -> String {
+        let mut command: Value =
+            serde_json::from_str(&put("front", "fake://127.0.0.1:1/", preload)).unwrap();
+        command["camera_id"] = json!("door");
+        command.to_string()
+    }
+
+    #[tokio::test]
+    async fn camera_exit_before_ready_updates_connection_and_process_health() {
+        let s = supervisor("/usr/bin/true", Arc::new(SystemClock));
+        let mut events = subscription(call(&s, r#"{"id":1,"type":"stream/subscribe"}"#).await);
+        result(call(&s, &camera_put(true)).await);
+        for expected in ["idle", "connecting", "restarting"] {
+            assert_eq!(next(&mut events).await["state"], expected);
+        }
+        {
+            let state = s.shared.lock();
+            let snapshot = &state.connections.values().next().unwrap().snapshot;
+            assert_eq!(snapshot.crashes, 1);
+            assert!(snapshot.last_crash.is_some());
+            assert_eq!(state.worker_restarts, 1);
+        }
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_camera_startup_reaps_the_child_without_waiting_for_ready() {
+        let dir = private_dir("cancel-camera");
+        let binary = blocking_worker(&dir);
+        let marker = dir.join("pid");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let s = supervisor(&binary, Arc::new(SystemClock));
+        for shutdown in [false, true] {
+            result(call(&s, &camera_put(true)).await);
+            let deadline = SystemClock.now() + Duration::from_secs(3);
+            let pid = loop {
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                {
+                    break pid;
+                }
+                assert!(SystemClock.now() < deadline);
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            };
+            std::fs::remove_file(&marker).unwrap();
+            if shutdown {
+                s.shutdown().await;
+            } else {
+                result(call(&s, &camera_put(false)).await);
+            }
+            let proc = PathBuf::from(format!("/proc/{pid}"));
+            while proc.exists() {
+                assert!(SystemClock.now() < deadline, "camera child still alive");
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(s.shared.lock().worker_restarts, 0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_running_worker_is_stopped_when_demand_goes_and_at_shutdown() {
         let dir = private_dir("stop");

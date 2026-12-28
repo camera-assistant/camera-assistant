@@ -454,6 +454,7 @@ async fn grouped_demand_stops_either_source_and_the_last_release_stops_the_camer
     result(call(&s, grouped("front", "sub", true)).await);
     let pid = camera_state(&s, "sub", "live").await["pid"].clone();
     assert!(pid.is_number());
+    SystemClock.sleep(Duration::from_millis(100)).await;
     result(call(&s, grouped("front", "main", true)).await);
     assert_eq!(camera_state(&s, "main", "live").await["pid"], pid);
     let metrics = result(call(&s, json!({"id":2,"type":"metrics/get"})).await);
@@ -462,6 +463,15 @@ async fn grouped_demand_stops_either_source_and_the_last_release_stops_the_camer
         result(call(&s, grouped("front", stop, false)).await);
         assert!(camera_state(&s, stop, "idle").await.is_null());
         assert_eq!(camera_state(&s, keep, "live").await["pid"], pid);
+        let metrics = result(call(&s, json!({"id":2,"type":"metrics/get"})).await);
+        let worker = metrics["workers"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert!(worker["uptime_ms"].as_u64().unwrap() >= 100);
+        assert_eq!(worker["restarts"], 0);
         result(call(&s, grouped("front", stop, true)).await);
         assert_eq!(camera_state(&s, stop, "live").await["pid"], pid);
     }

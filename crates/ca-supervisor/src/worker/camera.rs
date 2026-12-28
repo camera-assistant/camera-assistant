@@ -3,16 +3,13 @@
 //! Dropping the last lease closes the request queue and stops the process.
 
 use std::collections::BTreeMap;
-use std::sync::{
-    Arc, Mutex, PoisonError, Weak,
-    atomic::{AtomicBool, Ordering},
-};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Instant;
 
+use crate::registry::Shared;
 use ca_core::task::spawn_named;
 use ca_ipc::{Channel, SourceSpec, ToWorker};
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio_util::task::TaskTracker;
 
 use super::{SpawnError, Worker, WorkerEvent, WorkerManager};
 
@@ -23,12 +20,14 @@ pub(super) struct Pool(Mutex<BTreeMap<String, Weak<Camera>>>);
 /// The lifetime of one worker generation, shared by its active drivers.
 #[derive(Debug)]
 pub(super) struct Camera {
-    /// Each driver's request carries the lease into its reply.
+    /// Each waiting or active driver holds a lease.
     requests: mpsc::Sender<Open>,
     /// A silent worker must be killed by its process owner.
     kill: Arc<Notify>,
-    /// Report a single crash even when all streams observe EOF.
-    counted: AtomicBool,
+    /// Last demand disappeared while waiting for readiness.
+    idle: Arc<Notify>,
+    /// Shared by all attachments, even after the first driver leaves.
+    started: Instant,
     /// Ports allowed at sandbox installation.
     ports: Vec<u16>,
 }
@@ -36,7 +35,7 @@ pub(super) struct Camera {
 /// A resolved connection and the driver waiting for its private channel.
 struct Open {
     /// The camera generation to which this request belongs.
-    camera: Arc<Camera>,
+    camera: Weak<Camera>,
     /// The source and its reconnect position.
     spec: SourceSpec,
     /// The new driver handle.
@@ -50,8 +49,7 @@ impl WorkerManager {
         id: &str,
         ports: Vec<u16>,
         spec: SourceSpec,
-        tracker: &TaskTracker,
-        budget: Duration,
+        shared: &Arc<Shared>,
     ) -> Result<Worker, SpawnError> {
         let camera = {
             let mut pool = self
@@ -78,7 +76,8 @@ impl WorkerManager {
                 let camera = Arc::new(Camera {
                     requests,
                     kill: Arc::default(),
-                    counted: AtomicBool::new(false),
+                    idle: Arc::default(),
+                    started: worker.clock.now(),
                     ports,
                 });
                 pool.insert(id.to_owned(), Arc::downgrade(&camera));
@@ -86,7 +85,13 @@ impl WorkerManager {
                 tracing::info!(camera.id = id, pid = worker.pid, "camera worker started");
                 let _task = spawn_named(
                     "camera.owner",
-                    tracker.track_future(own(worker, rx, Arc::clone(&camera.kill), budget)),
+                    shared.tracker.track_future(own(
+                        worker,
+                        rx,
+                        Arc::clone(&camera.kill),
+                        Arc::clone(&camera.idle),
+                        Arc::clone(shared),
+                    )),
                 );
                 camera
             }
@@ -95,13 +100,15 @@ impl WorkerManager {
         camera
             .requests
             .send(Open {
-                camera: Arc::clone(&camera),
+                camera: Arc::downgrade(&camera),
                 spec,
                 reply,
             })
             .await
             .map_err(|_| SpawnError::Gone)?;
-        ready.await.map_err(|_| SpawnError::Gone)?
+        let result = ready.await.map_err(|_| SpawnError::Gone)?;
+        drop(camera);
+        result
     }
 }
 
@@ -110,10 +117,11 @@ impl Camera {
     pub(super) fn kill(&self) {
         self.kill.notify_one();
     }
+}
 
-    /// The first driver observing this generation's exit reports it.
-    pub(super) fn first_exit(&self) -> bool {
-        !self.counted.swap(true, Ordering::SeqCst)
+impl Drop for Camera {
+    fn drop(&mut self) {
+        self.idle.notify_one();
     }
 }
 
@@ -122,13 +130,22 @@ async fn own(
     mut worker: Worker,
     mut requests: mpsc::Receiver<Open>,
     kill: Arc<Notify>,
-    budget: Duration,
+    idle: Arc<Notify>,
+    shared: Arc<Shared>,
 ) {
+    let budget = shared.shutdown_budget;
     let clock = Arc::clone(&worker.clock);
     let ready = tokio::select! {
+        biased;
+        () = idle.notified() => {
+            worker.kill("camera demand ended before readiness");
+            let _status = worker.stop(budget).await;
+            return;
+        }
         event = worker.next_event() => Some(event),
         () = clock.sleep(crate::driver::WORKER_SILENCE_LIMIT) => None,
     };
+    let mut failed = true;
     if let Some(WorkerEvent::Ready { memory, .. }) = ready
         && worker.send_pending_sockets().await.is_ok()
         && worker.send(&ToWorker::Camera, &[]).await.is_ok()
@@ -145,7 +162,9 @@ async fn own(
                     break;
                 }
                 request = requests.recv() => {
-                    let Some(Open {camera, spec, reply}) = request else { break };
+                    let Some(Open {camera, spec, reply}) = request else { failed = false; break };
+                    let Some(camera) = camera.upgrade() else { continue };
+                    if reply.is_closed() { continue; }
                     let result = worker.stream_handle(camera, &spec, memory.clone()).await;
                     let _sent = reply.send(result);
                 }
@@ -155,10 +174,21 @@ async fn own(
         worker.kill("camera worker failed startup");
     }
     requests.close();
+    if failed {
+        shared.count_crash();
+    }
     let _status = worker.stop(budget).await;
 }
 
 impl Worker {
+    /// The process start, independent of source attachment time.
+    pub(crate) fn started(&self) -> Instant {
+        match &self.child {
+            super::Lifetime::Stream(camera) => camera.started,
+            super::Lifetime::Process(_) => self.clock.now(),
+        }
+    }
+
     /// Adapt a source socket to the same command and report path used by
     /// standalone drivers. Only the owner above can reap the actual child.
     async fn stream_handle(
@@ -194,41 +224,5 @@ impl Worker {
             pending_sockets: None,
             killed: false,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(
-        clippy::arithmetic_side_effects,
-        clippy::missing_docs_in_private_items,
-        reason = "test code"
-    )]
-
-    use super::*;
-
-    #[tokio::test]
-    async fn a_process_exiting_before_ready_releases_its_waiting_driver() {
-        let manager = WorkerManager::new(
-            crate::test_support::environment("/usr/bin/true").worker,
-            None,
-            Arc::new(ca_core::clock::SystemClock),
-        );
-        let tracker = TaskTracker::new();
-        let spec = SourceSpec {
-            connection_id: "c1".into(),
-            target: ca_ipc::SourceTarget::Url("fake://cam/".into()),
-            options: "{}".into(),
-            peer_host: "cam".into(),
-            peer_addrs: vec![],
-            backoff: ca_ipc::BackoffPosition::default(),
-            prerecord_ms: 0,
-        };
-        let result = manager
-            .camera_stream("front", vec![], spec, &tracker, Duration::from_secs(1))
-            .await;
-        assert!(matches!(result, Err(SpawnError::Gone)));
-        tracker.close();
-        tracker.wait().await;
     }
 }

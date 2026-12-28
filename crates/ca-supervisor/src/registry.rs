@@ -1427,8 +1427,7 @@ impl State {
                 existing.streams.dedup();
                 existing.sessions = existing.sessions.saturating_add(metrics.sessions);
                 existing.restarts = existing.restarts.max(metrics.restarts);
-                existing.process.uptime_ms =
-                    existing.process.uptime_ms.max(metrics.process.uptime_ms);
+                debug_assert_eq!(existing.process.uptime_ms, metrics.process.uptime_ms);
                 existing.send_failures = existing.send_failures.max(metrics.send_failures);
                 existing.relay_unbound = existing.relay_unbound.max(metrics.relay_unbound);
             } else {

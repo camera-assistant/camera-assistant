@@ -122,7 +122,7 @@ use crate::registry::{CloseBy, ConnectionSnapshot, Shared, WorkerProcess};
 use crate::signaling::{
     LIMIT_REACHED, MAX_ENDED_SIGNALS, MAX_PENDING_OPENS, OPEN_EXPIRY, SIGNAL_WAIT, SignalFrom,
 };
-use crate::worker::{Worker, WorkerEvent};
+use crate::worker::{SpawnError, Worker, WorkerEvent};
 
 /// Session messages a driver holds, queued or in flight, besides the
 /// close each open session reserves (`SessionEntry::close_slot`): a
@@ -443,6 +443,8 @@ impl fmt::Debug for DriverSpec {
 enum Pending {
     /// Nothing.
     Nothing,
+    /// Wait for the camera owner without blocking demand or shutdown.
+    Opening(BoxFuture<'static, Result<Worker, SpawnError>>),
     /// The host lookup.
     Resolving(BoxFuture<'static, Result<Vec<SocketAddr>, String>>),
     /// The wait before the lookup is retried.
@@ -459,6 +461,7 @@ impl Pending {
     async fn wait(&mut self) -> Wake {
         match self {
             Self::Nothing => std::future::pending().await,
+            Self::Opening(open) => Wake::Opened(Box::new(open.await)),
             Self::Resolving(lookup) => Wake::Resolved(lookup.await),
             Self::Retry(sleep) => {
                 sleep.await;
@@ -475,6 +478,10 @@ impl Pending {
 
 /// What woke the driver.
 enum Wake {
+    /// The previous source has finished draining.
+    Stopped,
+    /// A grouped worker started or failed during startup.
+    Opened(Box<Result<Worker, SpawnError>>),
     /// Demand changed, or the registry dropped the connection (`None`).
     Demand(Option<Demand>),
     /// The worker said something or exited.
@@ -581,8 +588,10 @@ pub(crate) struct Driver {
     /// The deadline for the running worker's next message; `None` while
     /// there is no worker, or its exit is expected.
     silence: Option<BoxFuture<'static, ()>>,
-    /// The host lookup or its retry.
+    /// The host lookup, its retry, or an in-flight camera attachment.
     pending: Pending,
+    /// A replacement must wait until the previous attachment releases its id.
+    stopping: Option<tokio::task::JoinHandle<()>>,
     /// The connection's place at the connect gate.
     connect: ConnectSlot,
     /// The standby source's place at the connect gate, during a switch.
@@ -672,6 +681,7 @@ impl Driver {
             window: None,
             silence: None,
             pending: Pending::Nothing,
+            stopping: None,
             connect,
             switch_connect,
             probe_connect,
@@ -728,6 +738,7 @@ impl Driver {
             window,
             silence,
             pending,
+            stopping,
             recording_wait,
             signal_wait,
             connect,
@@ -752,7 +763,10 @@ impl Driver {
             () = timer(crash) => Wake::CrashBackoffExpired,
             () = timer(window) => Wake::BackoffWindowExpired,
             () = timer(silence) => Wake::WorkerSilent,
-            wake = pending.wait() => wake,
+            () = async {
+                if let Some(stop) = stopping { let _joined = stop.await; }
+            }, if stopping.is_some() => Wake::Stopped,
+            wake = pending.wait(), if stopping.is_none() => wake,
         }
     }
 
@@ -780,6 +794,11 @@ impl Driver {
     /// Acts on what happened.
     async fn act(&mut self, wake: Wake) {
         match wake {
+            Wake::Stopped => self.stopping = None,
+            Wake::Opened(result) => {
+                self.pending = Pending::Nothing;
+                self.finish_spawn(*result).await;
+            }
             Wake::Demand(Some(demand)) => self.follow(demand),
             Wake::Demand(None)
             | Wake::Connect(SlotWake::LeaseExpired)
@@ -948,7 +967,7 @@ impl Driver {
             self.start_resolving_switch();
         } else {
             match self.pending {
-                Pending::Resolving(_) => self.start_resolving(),
+                Pending::Opening(_) | Pending::Resolving(_) => self.start_resolving(),
                 Pending::Retry(_) => {
                     tracing::debug!(
                         host = self.spec.host,
@@ -987,6 +1006,9 @@ impl Driver {
             "no stream on the connection asks for the camera's backchannel any more"
         };
         let Some(worker) = self.worker.as_mut() else {
+            if matches!(self.pending, Pending::Opening(_)) {
+                self.start_resolving();
+            }
             tracing::info!(
                 backchannel = asks,
                 reason,
@@ -1012,6 +1034,9 @@ impl Driver {
     async fn on_prerecord(&mut self, ms: u32) {
         self.prerecord_ms = ms;
         let Some(worker) = self.worker.as_mut() else {
+            if matches!(self.pending, Pending::Opening(_)) {
+                self.start_resolving();
+            }
             tracing::info!(
                 prerecord_ms = ms,
                 "no worker runs; the next one starts with the pre-record window"
@@ -1509,7 +1534,10 @@ impl Driver {
     /// The worker process exited: its sessions close, the permits go
     /// back, and the machine restarts it with backoff if it crashed.
     fn on_worker_exited(&mut self, status: ExitStatus) {
-        let first_exit = self.worker.take().is_none_or(|worker| worker.first_exit());
+        let owns_process = self
+            .worker
+            .take()
+            .is_none_or(|worker| worker.owns_process());
         self.signals_ended(SignalCloseCode::WorkerGone, "the source's worker exited");
         self.connect.release("worker exited");
         self.switch_connect.release("worker exited");
@@ -1538,7 +1566,7 @@ impl Driver {
         if self.machine.crashes() > crashes {
             self.snapshot.crashes = self.machine.crashes();
             self.snapshot.last_crash = Some(self.shared.clock.wall_now());
-            if first_exit {
+            if owns_process {
                 self.shared.count_crash();
             }
             tracing::error!(
@@ -1602,11 +1630,14 @@ impl Driver {
                     state.lives_worker_gone(&self.spec.connection_id);
                     drop(state);
                     let shared = Arc::clone(&self.shared);
+                    let grouped = !worker.owns_process();
                     let stop = async move {
                         let _status = worker.stop(shared.shutdown_budget).await;
                     };
-                    let _handle =
-                        spawn_named("worker.stop", self.shared.tracker.track_future(stop));
+                    let handle = spawn_named("worker.stop", self.shared.tracker.track_future(stop));
+                    if grouped {
+                        self.stopping = Some(handle);
+                    }
                 }
                 Some(Input::WorkerExited)
             }
@@ -1645,18 +1676,17 @@ impl Driver {
         let spec = self
             .spec
             .source_spec(addrs, self.machine.backoff_position(), self.prerecord_ms);
-        let result = if let Some((id, ports)) = camera {
-            self.shared
-                .manager
-                .camera_stream(
-                    &id,
-                    ports,
-                    spec,
-                    &self.shared.tracker,
-                    self.shared.shutdown_budget,
-                )
-                .await
-        } else {
+        if let Some((id, ports)) = camera {
+            let shared = Arc::clone(&self.shared);
+            self.pending = Pending::Opening(Box::pin(async move {
+                shared
+                    .manager
+                    .camera_stream(&id, ports, spec, &shared)
+                    .await
+            }));
+            return;
+        }
+        let result = {
             let ports: Vec<u16> = self.spec.port.into_iter().collect();
             let started = self.shared.manager.spawn(&ports);
             match started {
@@ -1669,12 +1699,17 @@ impl Driver {
                 Err(error) => Err(error),
             }
         };
+        self.finish_spawn(result).await;
+    }
+
+    /// Publish the handle or record the failed attempt before backing off.
+    async fn finish_spawn(&mut self, result: Result<Worker, SpawnError>) {
         match result {
             Ok(mut worker) => {
                 self.worker_serial = self.worker_serial.wrapping_add(1);
                 self.snapshot.worker = Some(WorkerProcess {
                     pid: worker.pid(),
-                    started: self.shared.clock.now(),
+                    started: worker.started(),
                     memory: None,
                 });
                 // The queued starts leave with their waits: each runs what is left.
@@ -1692,7 +1727,12 @@ impl Driver {
             }
             Err(err) => {
                 tracing::error!(error = %err, "worker could not be started");
+                let crashes = self.machine.crashes();
                 self.feed(Input::WorkerExited);
+                if self.machine.crashes() > crashes {
+                    self.snapshot.crashes = self.machine.crashes();
+                    self.snapshot.last_crash = Some(self.shared.clock.wall_now());
+                }
             }
         }
     }
@@ -3656,6 +3696,50 @@ mod tests {
             clock.advance(shared.shutdown_budget);
             SystemClock.sleep(Duration::from_millis(5)).await;
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_channel_exit_does_not_consume_the_camera_crash() {
+        let dir = private_dir("private-exit");
+        // Announce readiness, then hold the inherited channel open with both
+        // Attach messages queued. Only the owner can terminate this process.
+        let ready = ca_ipc::encode(&ca_ipc::ToSupervisor::Ready { pid: 1 }).unwrap();
+        let mut frame = u32::try_from(ready.len()).unwrap().to_le_bytes().to_vec();
+        frame.extend(ready);
+        let path = dir.join("ready");
+        std::fs::write(&path, frame).unwrap();
+        let shared = shared(&worker_script(
+            &dir,
+            &format!("cat '{}' >&0\nexec sleep 30", path.display()),
+        ));
+        let (_tx, demand) = watch::channel(PRELOAD);
+        let mut driver = driver_on(&shared, demand);
+        driver.follow(PRELOAD);
+        driver.pending = Pending::Nothing;
+        let mut spec = driver
+            .spec
+            .source_spec(vec![], BackoffPosition::default(), 0);
+        let first = shared
+            .manager
+            .camera_stream("front", vec![], spec.clone(), &shared)
+            .await
+            .unwrap();
+        spec.connection_id = "c2".into();
+        let mut sibling = shared
+            .manager
+            .camera_stream("front", vec![], spec, &shared)
+            .await
+            .unwrap();
+        assert_eq!(first.pid(), sibling.pid());
+        driver.finish_spawn(Ok(first)).await;
+        driver.on_worker_exited(ExitStatus::default());
+        assert_eq!(driver.machine.state(), ConnectionState::Restarting);
+        assert_eq!(shared.lock().worker_restarts, 0);
+        sibling.kill("simulate a silent camera");
+        shared.tracker.close();
+        shared.tracker.wait().await;
+        assert_eq!(shared.lock().worker_restarts, 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
