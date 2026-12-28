@@ -3278,6 +3278,41 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_a_share_reclaims_audio_before_the_latest_video_gop() {
+        use crate::prerecord::PrerecordShare;
+        let budget = Arc::default();
+        let mut main = PrerecordShare::new(Arc::clone(&budget));
+        let mut sub = PrerecordShare::new(budget);
+        let t0 = SystemClock.now();
+        let limits = TrackLimits {
+            prerecord_bytes: 4 * (10 + PRERECORD_FRAME_OVERHEAD),
+            ..TrackLimits::default()
+        };
+        let set = crate::source::TrackSet::with_prerecord(limits, t0, &main);
+        let mut publisher = set.publisher();
+        let video = publisher.declare(
+            Kind::Video,
+            Codec::H264 {
+                profile_level_id: None,
+                sps: None,
+                pps: None,
+            },
+            90_000,
+        );
+        let audio = publisher.declare(Kind::Audio, Codec::Opus { channels: 2 }, 48_000);
+        main.set_enabled(true);
+        for track in [&video, &audio] {
+            track.set_prerecord(Some(Duration::from_secs(10)));
+            for ms in 0..2 {
+                assert!(track.publish_frame(timed(t0, ms, ms == 0, 10)));
+            }
+        }
+        sub.set_enabled(true);
+        assert_eq!(prerecord(&video, t0), [0, 1]);
+        assert_eq!(prerecord(&audio, t0), Vec::<i64>::new());
+    }
+
+    #[test]
     fn an_idle_connection_releases_its_excess_when_another_window_opens() {
         use crate::prerecord::PrerecordShare;
         let t0 = SystemClock.now();

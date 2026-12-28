@@ -566,6 +566,8 @@ pub struct Attached {
     owner: RelayOwner,
     /// Retire both halves together after a possibly partial write.
     channel: Option<(Sender, Receiver)>,
+    /// Distinguish an abandoned partial write from peer closure.
+    stalled: bool,
     /// Bound each untrusted report just as on the inherited channel.
     trims: Trims,
 }
@@ -577,11 +579,18 @@ impl Attached {
         let Some((_, rx)) = &mut self.channel else {
             return WorkerEvent::ChannelClosed;
         };
-        match rx.recv_msg::<ToSupervisor>().await {
+        let event = match rx.recv_msg::<ToSupervisor>().await {
             Ok(Some((message, _))) => map_message(message, None, &mut self.trims),
             Ok(None) => WorkerEvent::ChannelClosed,
             Err(err) => WorkerEvent::ChannelError(err.to_string()),
+        };
+        if matches!(
+            event,
+            WorkerEvent::ChannelClosed | WorkerEvent::ChannelError(_)
+        ) {
+            self.channel = None;
         }
+        event
     }
 }
 
@@ -687,12 +696,17 @@ impl Worker {
         }
         let deadline_ms = crate::millis(CONTROL_WRITE_DEADLINE);
         let Some((tx, _)) = &mut stream.channel else {
-            return Err(IpcError::Stalled { deadline_ms });
+            return Err(if stream.stalled {
+                IpcError::Stalled { deadline_ms }
+            } else {
+                IpcError::Io(io::ErrorKind::BrokenPipe.into())
+            });
         };
         tokio::select! {
             biased;
             sent = tx.send_msg(message, fds) => sent,
             () = self.clock.sleep(CONTROL_WRITE_DEADLINE) => {
+                stream.stalled = true;
                 stream.channel = None;
                 tracing::warn!(pid = self.pid, kind = message.name(), deadline_ms, "attached control write timed out, closing connection");
                 Err(IpcError::Stalled { deadline_ms })
@@ -726,6 +740,7 @@ impl Worker {
         let (tx, rx) = channel.split();
         Ok(Attached {
             owner: self.relay_owner,
+            stalled: false,
             channel: Some((tx, rx)),
             trims: Trims::default(),
         })
@@ -1616,6 +1631,7 @@ mod tests {
         let (channel, fd) = Channel::pair().unwrap();
         let mut stream = Attached {
             owner: worker.relay_owner(),
+            stalled: false,
             channel: Some(channel.split()),
             trims: Trims::default(),
         };
@@ -1655,6 +1671,7 @@ mod tests {
         let (tx, rx) = channel.split();
         let mut stream = Attached {
             owner: RelayOwner::next(),
+            stalled: false,
             channel: Some((tx, rx)),
             trims: Trims::default(),
         };
@@ -1687,6 +1704,10 @@ mod tests {
             stream.next_event().await,
             WorkerEvent::ChannelError(_)
         ));
+        assert!(stream.channel.is_none());
+        assert!(
+            matches!(worker.send_to(&mut stream, &grant, &[]).await, Err(IpcError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+        );
         drop((reports, commands));
         assert_eq!(stream.next_event().await, WorkerEvent::ChannelClosed);
         drop(worker);

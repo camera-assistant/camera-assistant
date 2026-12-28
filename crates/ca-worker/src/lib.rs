@@ -435,7 +435,13 @@ impl Role {
                 if serving.connection.is_none() {
                     return Err(Error::InvalidConnection);
                 }
-                let channel = Channel::from_fd(fd).map_err(IpcError::Io)?;
+                let channel = match Channel::from_fd(fd) {
+                    Ok(channel) => channel,
+                    Err(error) => {
+                        tracing::warn!(connection = %spec.connection_id, %error, "attachment socket registration failed, refusing");
+                        return Ok(None);
+                    }
+                };
                 attach
                     .send((spec.clone(), channel))
                     .await
@@ -463,6 +469,30 @@ impl Role {
             _ => {}
         }
         serving.on_decoded(decoded).await
+    }
+
+    /// Finish local shutdown, including its final reports, within the
+    /// attachment's own deadline while the primary continues running.
+    async fn receive(
+        &self,
+        serving: &mut Serving<'_>,
+        message: Option<Decoded<ToWorker>>,
+        sessions: &mut mpsc::Receiver<(String, SessionEvent)>,
+    ) -> Result<Option<ExitReason>, Error> {
+        let Some(decoded) = message else {
+            return serving.on_supervisor_gone().await.map(Some);
+        };
+        if let (Self::Stream { .. }, ToWorker::Shutdown { deadline_ms }) = (self, &decoded.message)
+        {
+            return serving
+                .stop_attachment(*deadline_ms, sessions)
+                .await
+                .map(Some);
+        }
+        match self.dispatch(serving, decoded).await? {
+            Some(reason) => serving.flush(reason, sessions).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Waits for process shutdown on attached connections only.
@@ -546,14 +576,11 @@ async fn drive(
     let mut stats_tick = clock.sleep(STATS_INTERVAL);
     loop {
         tokio::select! {
-            message = rx.recv_decoded::<ToWorker>() => match message? {
-                None => return serving.on_supervisor_gone().await,
-                Some(decoded) => {
-                    if let Some(reason) = role.dispatch(serving, decoded).await? {
-                        return serving.flush(reason, &mut session_rx).await;
-                    }
+            message = rx.recv_decoded::<ToWorker>() => {
+                if let Some(reason) = role.receive(serving, message?, &mut session_rx).await? {
+                    return Ok(reason);
                 }
-            },
+            }
             deadline = role.stopping() => {
                 let Some(by) = deadline else { return serving.on_supervisor_gone().await };
                 let ms = u32::try_from(by.saturating_duration_since(clock.now()).as_millis()).unwrap_or(u32::MAX);
@@ -705,6 +732,30 @@ impl Drop for Serving<'_> {
 }
 
 impl Serving<'_> {
+    /// A local shutdown must also bound the last report write. A partial
+    /// frame retires the socket, and the runner is joined before ID reuse.
+    async fn stop_attachment(
+        &mut self,
+        ms: u32,
+        sessions: &mut mpsc::Receiver<(String, SessionEvent)>,
+    ) -> Result<ExitReason, Error> {
+        let deadline = self.clock.sleep(Duration::from_millis(u64::from(ms)));
+        tokio::select! {
+            biased;
+            result = async {
+                let reason = self.on_shutdown(ms).await?;
+                self.flush(reason, sessions).await
+            } => result,
+            () = deadline => {
+                if let Some(source) = self.running.take() {
+                    source.task.abort();
+                    let _joined = source.task.await;
+                }
+                Err(Error::ShutdownTimeout(u64::from(ms)))
+            }
+        }
+    }
+
     /// The worker is done for `reason`: the last events of the sessions
     /// and the runner, `Stopped` included, still queued, go out first.
     async fn flush(
@@ -1242,7 +1293,7 @@ impl Serving<'_> {
                     .await;
             }
             stop_standby(standby.take(), clock).await;
-            stop_source(running.take(), clock, budget).await?;
+            stop_source(running, clock, budget).await?;
             close_backchannels(backchannels, clock).await;
             Ok::<(), Error>(())
         };
@@ -1263,7 +1314,7 @@ impl Serving<'_> {
         self.lives.abort_all();
         self.sessions.take();
         stop_standby(self.standby.take(), &self.clock).await;
-        stop_source(self.running.take(), &self.clock, Duration::from_secs(1)).await?;
+        stop_source(&mut self.running, &self.clock, Duration::from_secs(1)).await?;
         close_backchannels(&self.backchannels, &self.clock).await;
         Ok(ExitReason::SupervisorGone)
     }
@@ -1848,7 +1899,7 @@ fn start_runner(
 /// that does not stop in time is aborted, as nothing of the connection's
 /// depends on it any more.
 async fn stop_runner(runner: Runner, clock: &Arc<dyn Clock>) {
-    let mut task = runner.task;
+    let mut task = tokio_util::task::AbortOnDropHandle::new(runner.task);
     runner.cancel.cancel();
     tokio::select! {
         _ = &mut task => {}
@@ -1884,20 +1935,24 @@ fn jitter_seed(clock: &dyn Clock) -> u64 {
 
 /// Cancels the runner and waits for it, within `deadline`; closes the tracks.
 async fn stop_source(
-    running: Option<Running>,
+    running: &mut Option<Running>,
     clock: &Arc<dyn Clock>,
     deadline: Duration,
 ) -> Result<(), Error> {
-    let Some(source) = running else {
+    // Keep ownership in Serving until the join completes. Its Drop guard
+    // aborts the task if the whole worker exits during this wait.
+    let Some(source) = running.as_mut() else {
         return Ok(());
     };
     source.cancel.cancel();
-    tokio::select! {
-        _ = source.task => {}
+    let result = tokio::select! {
+        _ = &mut source.task => Ok(()),
         () = clock.sleep(deadline) => {
-            return Err(Error::ShutdownTimeout(u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX)));
+            source.task.abort();
+            let _joined = (&mut source.task).await;
+            Err(Error::ShutdownTimeout(u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX)))
         }
-    }
+    };
     let derived = source
         .tracks
         .derived()
@@ -1906,8 +1961,9 @@ async fn stop_source(
     for track in source.tracks.tracks().tracks().into_iter().chain(derived) {
         track.close();
     }
+    running.take();
     tracing::info!("source stopped");
-    Ok(())
+    result
 }
 
 /// How long the shutdown waits, once the sessions closed and the sources
@@ -5999,9 +6055,8 @@ mod tests {
         h.clock.advance(Duration::from_millis(1));
         let err = ended(h.worker).await.unwrap().unwrap_err();
         assert!(matches!(err, Error::ShutdownTimeout(100)), "{err}");
-        // Let go at last, the source returns to its runner.
-        released.notify_one();
-        within(cancelled.notified()).await;
+        // The timed-out runner is already joined, including its source.
+        assert_eq!(Arc::strong_count(&released), 1);
         assert!(!Stubborn::default().capabilities().backchannel);
         // What a runner reads of its source, never of this one.
         let source = Stubborn::default()
@@ -6669,6 +6724,14 @@ mod tests {
             fds_truncated: true,
         };
         assert_eq!(role.dispatch(&mut state, decoded).await.unwrap(), None);
+        let mut sub = spec("fake://cam/sub", "null");
+        sub.connection_id = "other".into();
+        let invalid = Decoded {
+            message: ToWorker::Attach(sub),
+            fds: vec![std::fs::File::open("/dev/null").unwrap().into()],
+            fds_truncated: false,
+        };
+        assert_eq!(role.dispatch(&mut state, invalid).await.unwrap(), None);
         assert!(state.running.is_some());
         state.on_supervisor_gone().await.unwrap();
     }
@@ -6727,6 +6790,81 @@ mod tests {
         }
         finish_attachments(&mut streams, &FakeClock::default(), Duration::from_secs(1)).await;
         assert_eq!(streams.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn local_shutdown_joins_a_stubborn_attachment_before_the_channel_closes() {
+        let (mut h, cancelled, released) = stubborn_worker();
+        h.tx.send_msg(&ToWorker::RunSource(spec("fake://cam/", "null")), &[])
+            .await
+            .unwrap();
+        until_live(&mut h).await;
+        let (channel, fd) = Channel::pair().unwrap();
+        let mut sub = spec("stubborn://cam/", "null");
+        sub.connection_id = "sub".into();
+        h.tx.send_msg(&ToWorker::Attach(sub), &[fd.as_fd()])
+            .await
+            .unwrap();
+        drop(fd);
+        let (mut tx, mut rx) = channel.split();
+        assert!(within(rx.recv()).await.unwrap().is_some());
+        tx.send_msg(&ToWorker::ConnectGranted, &[]).await.unwrap();
+        while !matches!(
+            within(rx.recv_msg::<ToSupervisor>())
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            ToSupervisor::SourceState(SourceState::Live)
+        ) {}
+        tx.send_msg(&ToWorker::Shutdown { deadline_ms: 100 }, &[])
+            .await
+            .unwrap();
+        within(cancelled.notified()).await;
+        h.clock.advance(Duration::from_millis(100));
+        assert!(within(rx.recv()).await.unwrap().is_none());
+        // Only the factory and this test retain the release signal.
+        assert_eq!(Arc::strong_count(&released), 2);
+        assert!(!h.worker.is_finished());
+        h.tx.send_msg(&ToWorker::Shutdown { deadline_ms: 1000 }, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            ended(h.worker).await.unwrap().unwrap(),
+            ExitReason::Shutdown
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_shutdown_bounds_the_final_flush_on_a_full_socket() {
+        let config = settings();
+        let (mut stream, _old_rx) = serving(&config);
+        let clock = Arc::new(FakeClock::default());
+        stream.clock = clock.clone();
+        let (_peer, fd) = Channel::pair().unwrap();
+        while rustix::net::send(&fd, &[0; 4096], rustix::net::SendFlags::DONTWAIT).is_ok() {}
+        stream.tx = Channel::from_fd(fd).unwrap().split().0;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send((
+            "viewer".into(),
+            SessionEvent::Closed {
+                code: "stopped".into(),
+                message: String::new(),
+            },
+        ))
+        .unwrap();
+        let stop = stream.stop_attachment(100, &mut rx);
+        tokio::pin!(stop);
+        tokio::select! {
+            biased;
+            result = &mut stop => panic!("flush did not block: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        clock.advance(Duration::from_millis(100));
+        assert!(matches!(
+            within(stop).await,
+            Err(Error::ShutdownTimeout(100))
+        ));
     }
 
     #[tokio::test]
@@ -7086,6 +7224,44 @@ mod tests {
         let bytes = recording_bytes(reader).await;
         assert!(bytes.starts_with(b"init video=h264\n"), "{bytes:?}");
         assert!(!bytes.ends_with(b"end\n"), "{bytes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_recording_releases_its_slot_before_waiting_to_send_closed() {
+        let clock = Arc::new(FakeClock::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send((
+            "other".into(),
+            RecordingReport::Warning {
+                code: "queued".into(),
+                message: String::new(),
+            },
+        ))
+        .unwrap();
+        let mut recordings = Recordings::new(tx);
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (reader, writer) = recording_pipe();
+        let_assert!(ToWorker::StartRecording(spec) = start_recording("waiting"));
+        recordings.start_reserved(
+            RecordingStart {
+                spec,
+                pipe: tokio::net::unix::pipe::Sender::from_owned_fd(writer).unwrap(),
+                tracks: TrackSet::new(TrackLimits::default(), clock.now()),
+                factory: Arc::new(FakeRecordingMuxerFactory::default()),
+                settings: RecordingSettings::default(),
+                clock,
+                transcode: ToOpus::new,
+            },
+            Arc::clone(&slots).try_acquire_owned().unwrap(),
+        );
+        assert!(recordings.stop("waiting", EndReason::Stopped));
+        assert_eq!(within(recording_bytes(reader)).await, b"");
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(rx.recv().await.unwrap().0, "other");
+        assert!(matches!(
+            within(rx.recv()).await,
+            Some((_, RecordingReport::Closed { .. }))
+        ));
     }
 
     /// The shutdown passes the recordings' reports on while it waits for them:

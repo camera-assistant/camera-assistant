@@ -222,6 +222,9 @@ impl fmt::Debug for PrerecordSnapshot {
 /// closes or shrinks, so the other rings must also fit the total.
 #[derive(Debug, Default)]
 pub struct PrerecordBudget {
+    /// Serialize admission through eviction. No connection observes a
+    /// sibling's temporary charge while it replaces an old frame.
+    admission: Mutex<()>,
     /// Live sets to trim when another connection enables its window.
     sets: Mutex<Vec<std::sync::Weak<crate::source::TrackSet>>>,
     /// Connections with a nonzero window, regardless of their track count.
@@ -261,7 +264,11 @@ impl PrerecordShare {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
                 for set in sets.iter().filter_map(std::sync::Weak::upgrade) {
-                    for track in set.tracks() {
+                    let mut tracks = set.tracks();
+                    // Audio follows video. Reclaim its history first so a
+                    // fitting video GOP is still available to start a file.
+                    tracks.sort_by_key(|track| track.kind() == crate::codec::Kind::Video);
+                    for track in tracks {
                         track.rebalance_prerecord();
                     }
                 }
@@ -679,6 +686,12 @@ impl Prerecord {
         floor: impl FnOnce() -> Option<Instant>,
     ) -> Option<Truncation> {
         let window = self.window?;
+        let shared = Arc::clone(&self.shared);
+        let _admission = shared
+            .budget
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.video {
             self.push_video(frame, window, cap)
         } else {
@@ -723,8 +736,7 @@ impl Prerecord {
             self.push_floor_key(frame);
             let start = self.window_start(frame.arrival, window);
             self.drop_front(start);
-            let (start, _, _) = self.fitting_start(cap);
-            self.drop_front(start);
+            self.trim_start(cap);
             return None;
         }
         // Before the first keyframe there is nothing a recording could start
@@ -781,8 +793,7 @@ impl Prerecord {
             }),
         };
         self.drop_front(stale);
-        let (start, _, _) = self.fitting_start(cap);
-        self.drop_front(start);
+        self.trim_start(cap);
     }
 
     /// Where an audio ring starts by the video ring's `floor`: the stale
@@ -969,9 +980,25 @@ impl Prerecord {
             .map_or(0, |(index, _)| index)
     }
 
+    /// Only a standalone ring may keep a single oversized start. A
+    /// sibling's snapshot can consume the remaining budget after it stops.
+    fn trim_start(&mut self, cap: usize) {
+        let (start, held, limit) = self.fitting_start(cap);
+        self.drop_front(start);
+        if held > limit && (limit < cap || self.shared.budget.enabled.load(Ordering::SeqCst) > 1) {
+            self.clear();
+        }
+    }
+
     /// Apply a reduced share even when this stream has stopped publishing.
     /// If the newest GOP alone exceeds it, resume at the next keyframe.
     pub(crate) fn rebalance(&mut self, cap: usize) {
+        let shared = Arc::clone(&self.shared);
+        let _admission = shared
+            .budget
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let (start, left, limit) = self.fitting_start(cap);
         self.drop_front(start);
         if left > limit {
@@ -1137,6 +1164,57 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn concurrent_full_rings_keep_their_own_shares_during_replacement() {
+        let budget = Arc::new(PrerecordBudget::default());
+        let mut first = PrerecordShare::new(Arc::clone(&budget));
+        let mut second = PrerecordShare::new(budget);
+        first.set_enabled(true);
+        second.set_enabled(true);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for share in [&first, &second] {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut ring = shared_ring(true, &share.shared());
+                    let recording = Recording::new();
+                    let mut sizes = Vec::new();
+                    for ms in 0..100 {
+                        barrier.wait();
+                        ring.push(&recording.frame(ms, true, 10), 4 * c(10), || None);
+                        if ms > 0 {
+                            sizes.push(held(&ring).len());
+                        }
+                    }
+                    assert_eq!(sizes, [2; 99]);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_snapshot_holding_the_camera_budget_blocks_new_video_and_audio_starts() {
+        let budget = Arc::new(PrerecordBudget::default());
+        let mut a = PrerecordShare::new(Arc::clone(&budget));
+        let mut b = PrerecordShare::new(Arc::clone(&budget));
+        let mut video = shared_ring(true, &a.shared());
+        let recording = Recording::new();
+        a.set_enabled(true);
+        video.push(&recording.frame(0, true, 10), c(10), || None);
+        let snapshot = video.snapshot(recording.at(0)).unwrap();
+        video.clear();
+        a.set_enabled(false);
+        b.set_enabled(true);
+        for kind in [true, false] {
+            let mut ring = shared_ring(kind, &b.shared());
+            ring.push(&recording.frame(1, true, 10), c(10), || None);
+            assert_eq!(held(&ring), Vec::<i64>::new());
+            assert_eq!(budget.held.load(Ordering::SeqCst), c(10));
+        }
+        drop(snapshot);
+        assert_eq!(budget.held.load(Ordering::SeqCst), 0);
     }
 
     #[test]

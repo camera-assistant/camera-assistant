@@ -76,7 +76,7 @@ use ca_ipc::{LiveReport, LiveSpec};
 use tokio::io::Interest;
 use tokio::net::unix::pipe;
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 /// Default of `limits.live_start_timeout_ms`: how long an output waits for
 /// the source's tracks and a video codec it can write, and after its fetch
@@ -185,7 +185,7 @@ struct Handle {
     /// What the worker asks of it.
     asked: watch::Sender<Asked>,
     /// Its task.
-    task: JoinHandle<()>,
+    task: AbortOnDropHandle<()>,
 }
 
 /// The worker's running live outputs by id, and where their reports go.
@@ -222,7 +222,13 @@ impl Lives {
         let (asked, requested) = watch::channel(Asked::default());
         let live_id = start.spec.live_id.clone();
         let task = spawn_named("live", run(start, requested, self.reports.clone()));
-        self.running.insert(live_id, Handle { asked, task });
+        self.running.insert(
+            live_id,
+            Handle {
+                asked,
+                task: AbortOnDropHandle::new(task),
+            },
+        );
     }
 
     /// A reader took `live_id`'s body; whether it runs.
