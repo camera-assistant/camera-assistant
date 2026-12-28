@@ -126,7 +126,9 @@ fn dispatch(cli: &Cli, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
                 target_gid = config.gid,
                 "core credentials applied"
             );
-            ca_supervisor::tree::run_core()?;
+            // Later services register their helpers here. Detection modules
+            // have their own health protocol and retry policy.
+            ca_supervisor::tree::run_core(ca_supervisor::helpers::Commands::new())?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Worker(args) => {

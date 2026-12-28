@@ -19,7 +19,7 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use crate::watchdog::{Change, Reason, Watchdog};
 
 /// Poll both children frequently enough to observe the first 500 ms retry.
-const TICK: Duration = Duration::from_millis(50);
+pub(crate) const TICK: Duration = Duration::from_millis(50);
 
 /// A child that explicitly rejects its initial configuration or sockets.
 /// A crash or a later rejection still follows the restart schedule.
@@ -55,7 +55,7 @@ fn reap(owned: [Option<u32>; 2]) -> io::Result<()> {
 
 /// A concurrent exit already accomplished the signal's purpose. Still
 /// collect the exit status before proceeding to the next role.
-fn delivered(result: rustix::io::Result<()>) -> io::Result<()> {
+pub(crate) fn delivered(result: rustix::io::Result<()>) -> io::Result<()> {
     match result {
         Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
         Err(error) => Err(error.into()),
@@ -268,9 +268,9 @@ pub(crate) fn start_heartbeat() {
         ca_core::task::spawn_named("heartbeat", heartbeat(&SystemClock, Box::new(io::stdout())));
 }
 
-/// Core services start with just the runtime and its shutdown boundary.
-/// The registry, recorder and API will attach their work here.
-pub fn run_core() -> Result<(), crate::Error> {
+/// Drive helper supervision on the original core thread. Linux ties each
+/// helper's parent-death signal to the thread that spawned it.
+pub fn run_core(helpers: crate::helpers::Commands) -> Result<(), crate::Error> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -279,7 +279,7 @@ pub fn run_core() -> Result<(), crate::Error> {
         let shutdown = crate::signals()?;
         start_heartbeat();
         tracing::info!("core services ready");
-        let reason = shutdown.await;
+        let reason = crate::helpers::supervise(helpers, shutdown).await;
         tracing::info!(reason = reason.name(), "core services stopped");
         Ok(())
     })
@@ -354,7 +354,7 @@ mod tests {
                 .finish();
             let _guard = tracing::subscriber::set_default(subscriber);
             if role == "core" {
-                run_core().unwrap();
+                run_core(crate::helpers::Commands::new()).unwrap();
             } else {
                 let settings = settings(dir.join("media.sock"));
                 let listeners = crate::bind(&settings).unwrap();
