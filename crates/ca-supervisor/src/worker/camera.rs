@@ -177,11 +177,9 @@ impl Worker {
         let (control, rx) = channel.split();
         let (tx, events) = mpsc::channel(64);
         let pid = self.pid;
-        let reader = spawn_named("camera.relay", async move {
-            if tx.send(WorkerEvent::Ready { pid, memory }).await.is_ok() {
-                super::relay(rx, tx).await;
-            }
-        });
+        tx.try_send(WorkerEvent::Ready { pid, memory })
+            .map_err(|_| SpawnError::Gone)?;
+        let reader = spawn_named("camera.relay", super::relay(rx, tx));
         Ok(Self {
             pid,
             child: super::Lifetime::Stream(camera),
@@ -196,5 +194,41 @@ impl Worker {
             pending_sockets: None,
             killed: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::missing_docs_in_private_items,
+        reason = "test code"
+    )]
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_process_exiting_before_ready_releases_its_waiting_driver() {
+        let manager = WorkerManager::new(
+            crate::test_support::environment("/usr/bin/true").worker,
+            None,
+            Arc::new(ca_core::clock::SystemClock),
+        );
+        let tracker = TaskTracker::new();
+        let spec = SourceSpec {
+            connection_id: "c1".into(),
+            target: ca_ipc::SourceTarget::Url("fake://cam/".into()),
+            options: "{}".into(),
+            peer_host: "cam".into(),
+            peer_addrs: vec![],
+            backoff: ca_ipc::BackoffPosition::default(),
+            prerecord_ms: 0,
+        };
+        let result = manager
+            .camera_stream("front", vec![], spec, &tracker, Duration::from_secs(1))
+            .await;
+        assert!(matches!(result, Err(SpawnError::Gone)));
+        tracker.close();
+        tracker.wait().await;
     }
 }

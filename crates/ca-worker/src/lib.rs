@@ -6796,6 +6796,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn camera_control_cannot_become_a_permanent_source() {
+        let mut h = start();
+        h.next().await;
+        h.tx.send_msg(&ToWorker::Camera, &[]).await.unwrap();
+        h.tx.send_msg(&ToWorker::RunSource(spec("fake://cam/", "null")), &[])
+            .await
+            .unwrap();
+        assert!(matches!(
+            ended(h.worker).await.unwrap(),
+            Err(Error::InvalidConnection)
+        ));
+    }
+
+    #[tokio::test]
     async fn an_attachment_lost_at_the_descriptor_limit_spares_the_main_source() {
         let (_peer, viewer) = Channel::pair().unwrap();
         let mut config = settings();

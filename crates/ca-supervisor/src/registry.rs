@@ -2826,6 +2826,10 @@ mod tests {
             "rtsp://admin:hunter2@cam/main",
             serde_json::json!({ "token": "sesame-open", "timeout_ms": 5000 }),
         );
+        let mut grouped = secret.clone();
+        grouped.camera = Some("front".into());
+        assert_ne!(secret, grouped);
+        assert!(format!("{grouped:?}").contains("front"));
         let text = format!("{secret:?}");
         assert!(!text.contains("hunter2"), "{text}");
         assert!(!text.contains("sesame-open"), "{text}");
