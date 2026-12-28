@@ -53,6 +53,21 @@ fn main() -> ExitCode {
     }
 }
 
+/// Protect the launch environment and configuration even when the host
+/// pipes dumps to a collector that ignores `RLIMIT_CORE` (core(5)).
+fn disable_core_dumps() -> anyhow::Result<()> {
+    use rustix::process::{DumpableBehavior, Resource, Rlimit, set_dumpable_behavior, setrlimit};
+    set_dumpable_behavior(DumpableBehavior::NotDumpable).context("PR_SET_DUMPABLE")?;
+    setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )
+    .context("RLIMIT_CORE")
+}
+
 /// Opts this process out of transparent huge pages (`PR_SET_THP_DISABLE(2)`)
 /// before the worker's seccomp filter restricts prctl to thread names.
 /// A kernel or container that lacks the option can still run the server.
@@ -96,6 +111,8 @@ fn dispatch(cli: &Cli, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
                 ..SandboxConfig::default()
             };
             let ids = ca_sandbox::drop_privileges(&config)?;
+            // Exec and credential changes can reset PR_SET_DUMPABLE.
+            disable_core_dumps()?;
             follow_parent(*parent)?;
             logging::init(*format, level, Arc::new(SystemClock))?;
             let _span =
@@ -368,6 +385,9 @@ fn start_tree(settings: &config::Settings, text: Option<&str>) -> anyhow::Result
 /// The supervisor process, in the documented startup order: configuration,
 /// logging, panic hook, the control socket, sandbox, runtime.
 fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
+    // Protect main before it reads the snapshot. The supervisor also
+    // reapplies PR_SET_DUMPABLE in its sandbox after dropping privileges.
+    disable_core_dumps()?;
     let (settings, provenance, text) = config::load(args, matches).context("configuration")?;
     logging::init(
         settings.log.format,

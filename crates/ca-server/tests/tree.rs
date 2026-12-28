@@ -132,6 +132,40 @@ mod tests {
     }
 
     #[test]
+    fn main_and_children_disable_core_dumps() {
+        let (_dir, daemon, media, core) = launch("dump-protection");
+        let can_trace = rustix::thread::capabilities(None)
+            .unwrap()
+            .effective
+            .contains(rustix::thread::CapabilitySet::SYS_PTRACE);
+        for pid in [daemon.pid(), media, core] {
+            let proc = format!("/proc/{}", pid.as_raw_pid());
+            let limits = std::fs::read_to_string(format!("{proc}/limits")).unwrap();
+            let limit = limits
+                .lines()
+                .find_map(|line| line.strip_prefix("Max core file size"))
+                .unwrap();
+            assert_eq!(
+                limit.split_whitespace().take(2).collect::<Vec<_>>(),
+                ["0", "0"],
+                "{proc}"
+            );
+            // proc_pid_environ(5) checks dumpability unless the caller
+            // can bypass the ptrace access check. Never read the contents.
+            if !can_trace {
+                assert_eq!(
+                    std::fs::File::open(format!("{proc}/environ"))
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{proc}"
+                );
+            }
+        }
+        assert_eq!(daemon.terminate().0, Some(0));
+    }
+
+    #[test]
     fn a_core_crash_spares_the_supervisor() {
         restart("core", Signal::KILL);
     }
