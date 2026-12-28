@@ -3979,15 +3979,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_a_stream_removes_its_route_from_the_shared_router() {
+        let mut m = managed();
+        m.open("a").await;
+        let sibling = m.manager.branch();
+        assert!(sibling.routes.lock().unwrap().contains_key("ufrag-a"));
+        drop(m.manager);
+        assert!(!sibling.routes.lock().unwrap().contains_key("ufrag-a"));
+    }
+
+    #[tokio::test]
     async fn closing_all_sessions_waits_for_their_tasks_at_most_the_close_budget() {
         let (logs, _guard) = Logs::capture();
         let mut m = managed();
         m.open("a").await;
-        let mut closing = pin!(m.manager.close_all("shutting_down", "bye"));
-        // The session's task has not run, so it cannot have stopped.
-        assert!(poll_once(&mut closing).await.is_pending());
-        m.clock.advance(CLOSE_BUDGET);
-        closing.await;
+        let sibling = m.manager.branch();
+        {
+            let mut closing = pin!(m.manager.close_all("shutting_down", "bye"));
+            // The session's task has not run, so it cannot have stopped.
+            assert!(poll_once(&mut closing).await.is_pending());
+            m.clock.advance(CLOSE_BUDGET);
+            closing.await;
+        }
+        assert!(m.manager.sessions.is_empty());
+        assert!(!sibling.routes.lock().unwrap().contains_key("ufrag-a"));
         assert_eq!(
             logs.count(Level::WARN, "session task did not stop in time"),
             1

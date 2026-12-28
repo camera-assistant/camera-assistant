@@ -5339,6 +5339,53 @@ mod tests {
     /// and the session manager on the first ones, with its sessions, goes
     /// on as it was.
     #[tokio::test]
+    async fn attached_viewer_gets_its_answer_on_its_own_channel() {
+        let mut h = start_with(echo_registries());
+        h.next().await;
+        let (_demux, _) = live_echo_session(&mut h).await;
+        let (channel, fd) = Channel::pair().unwrap();
+        let mut source = spec("fake://cam/sub", "null");
+        source.connection_id = "sub".into();
+        h.tx.send_msg(&ToWorker::Attach(source), &[fd.as_fd()])
+            .await
+            .unwrap();
+        drop(fd);
+        let (mut tx, mut rx) = channel.split();
+        assert!(within(rx.recv()).await.unwrap().is_some());
+        tx.send_msg(&ToWorker::ConnectGranted, &[]).await.unwrap();
+        let mut viewer = session_spec("sub-viewer");
+        viewer.offer = "v=0".into();
+        tx.send_msg(&ToWorker::OpenSession(viewer), &[])
+            .await
+            .unwrap();
+        let (id, event) = within(async {
+            loop {
+                if let ToSupervisor::Session { session_id, event } =
+                    rx.recv_msg::<ToSupervisor>().await.unwrap().unwrap().0
+                {
+                    break (session_id, event);
+                }
+            }
+        })
+        .await;
+        assert_eq!(id, "sub-viewer");
+        assert_eq!(
+            event,
+            SessionEvent::Answer {
+                sdp: ECHO_ANSWER.into(),
+                talkback: None
+            }
+        );
+        h.tx.send_msg(&ToWorker::Shutdown { deadline_ms: 1000 }, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            ended(h.worker).await.unwrap().unwrap(),
+            ExitReason::Shutdown
+        );
+    }
+
+    #[tokio::test]
     async fn a_second_sockets_message_is_refused_and_the_first_sockets_stay_in_use() {
         let (logs, _guard) = Logs::capture();
         let mut h = start_with(echo_registries());

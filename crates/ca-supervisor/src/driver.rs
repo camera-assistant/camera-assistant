@@ -3699,20 +3699,58 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn private_channel_exit_does_not_consume_the_camera_crash() {
-        let dir = private_dir("private-exit");
-        // Announce readiness, then hold the inherited channel open with both
+    fn ready_camera(dir: &std::path::Path) -> Arc<Shared> {
+        // Announce readiness, then hold the inherited channel open with
         // Attach messages queued. Only the owner can terminate this process.
         let ready = ca_ipc::encode(&ca_ipc::ToSupervisor::Ready { pid: 1 }).unwrap();
         let mut frame = u32::try_from(ready.len()).unwrap().to_le_bytes().to_vec();
         frame.extend(ready);
         let path = dir.join("ready");
         std::fs::write(&path, frame).unwrap();
-        let shared = shared(&worker_script(
-            &dir,
+        shared(&worker_script(
+            dir,
             &format!("cat '{}' >&0\nexec sleep 30", path.display()),
+        ))
+    }
+
+    #[tokio::test]
+    async fn renewed_demand_waits_for_the_previous_camera_handle_to_stop() {
+        let dir = private_dir("renew-camera");
+        let shared = ready_camera(&dir);
+        let (_tx, demand) = watch::channel(PRELOAD);
+        let mut driver = driver_on(&shared, demand);
+        driver.follow(PRELOAD);
+        driver.pending = Pending::Nothing;
+        let spec = driver
+            .spec
+            .source_spec(vec![], BackoffPosition::default(), 0);
+        let worker = shared
+            .manager
+            .camera_stream("front", vec![], spec, &shared)
+            .await
+            .unwrap();
+        driver.finish_spawn(Ok(worker)).await;
+        driver.follow(Demand::default());
+        driver.follow(PRELOAD);
+        assert!(matches!(driver.pending, Pending::Resolving(_)));
+        let wake = next_wake(&mut driver).await;
+        assert!(matches!(wake, Wake::Stopped));
+        driver.handle(wake).await;
+        assert!(matches!(
+            next_wake(&mut driver).await,
+            Wake::Resolved(Ok(_))
         ));
+        drop(driver);
+        shared.tracker.close();
+        shared.tracker.wait().await;
+        assert_eq!(shared.lock().worker_restarts, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_channel_exit_does_not_consume_the_camera_crash() {
+        let dir = private_dir("private-exit");
+        let shared = ready_camera(&dir);
         let (_tx, demand) = watch::channel(PRELOAD);
         let mut driver = driver_on(&shared, demand);
         driver.follow(PRELOAD);
@@ -3738,7 +3776,10 @@ mod tests {
         assert_eq!(shared.lock().worker_restarts, 0);
         sibling.kill("simulate a silent camera");
         shared.tracker.close();
-        shared.tracker.wait().await;
+        tokio::select! {
+            () = shared.tracker.wait() => {}
+            () = SystemClock.sleep(Duration::from_secs(5)) => panic!("owner did not kill the silent camera"),
+        }
         assert_eq!(shared.lock().worker_restarts, 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
