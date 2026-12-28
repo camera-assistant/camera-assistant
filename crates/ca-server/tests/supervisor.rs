@@ -491,6 +491,27 @@ async fn grouped_demand_stops_either_source_and_the_last_release_stops_the_camer
 }
 
 #[tokio::test]
+async fn shutdown_reaps_a_frozen_ready_camera_before_returning() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let s = supervisor();
+    for stream in ["main", "sub"] {
+        result(call(&s, grouped("front", stream, true)).await);
+    }
+    let pid = camera_state(&s, "main", "live").await["pid"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(camera_state(&s, "sub", "live").await["pid"], pid);
+    let process = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    kill_process(process, Signal::STOP).unwrap();
+    s.shutdown().await;
+    let alive = PathBuf::from(format!("/proc/{pid}")).exists();
+    if alive {
+        let _cleanup = kill_process(process, Signal::KILL);
+    }
+    assert!(!alive, "the frozen camera was not reaped during shutdown");
+}
+
+#[tokio::test]
 async fn grouped_crash_and_silence_restart_only_the_affected_camera() {
     use rustix::process::{Pid, Signal, kill_process};
     let s = supervisor();

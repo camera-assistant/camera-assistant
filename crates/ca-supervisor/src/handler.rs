@@ -331,6 +331,9 @@ impl Supervisor {
     /// Closes the sessions, stops every connection's worker within the
     /// budget and waits for the drivers.
     pub async fn shutdown(&self) {
+        self.shared
+            .manager
+            .shutdown_cameras(self.settings.shutdown_budget);
         self.close_sessions();
         let connections = std::mem::take(&mut self.shared.lock().connections);
         let count = connections.len();

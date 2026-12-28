@@ -3714,6 +3714,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn camera_shutdown_reaps_with_a_lease_held_and_refuses_late_demand() {
+        let dir = private_dir("shutdown-camera");
+        let shared = ready_camera(&dir);
+        let (_tx, demand) = watch::channel(PRELOAD);
+        let driver = driver_on(&shared, demand);
+        let spec = driver
+            .spec
+            .source_spec(vec![], BackoffPosition::default(), 0);
+        drop(driver);
+        let worker = shared
+            .manager
+            .camera_stream("front", vec![], spec.clone(), &shared)
+            .await
+            .unwrap();
+        shared.manager.shutdown_cameras(shared.shutdown_budget);
+        shared.tracker.close();
+        tokio::select! {
+            () = shared.tracker.wait() => {}
+            () = SystemClock.sleep(Duration::from_secs(3)) => panic!("owner waited for the lease"),
+        }
+        assert!(!std::path::Path::new(&format!("/proc/{}", worker.pid())).exists());
+        drop(worker);
+        assert_eq!(shared.lock().worker_restarts, 0);
+        assert!(matches!(
+            shared
+                .manager
+                .camera_stream("front", vec![], spec, &shared)
+                .await,
+            Err(SpawnError::Gone)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn renewed_demand_waits_for_the_previous_camera_handle_to_stop() {
         let dir = private_dir("renew-camera");
         let shared = ready_camera(&dir);

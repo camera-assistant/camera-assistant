@@ -9,13 +9,18 @@ use std::time::Instant;
 use crate::registry::Shared;
 use ca_core::task::spawn_named;
 use ca_ipc::{Channel, SourceSpec, ToWorker};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::{SpawnError, Worker, WorkerEvent, WorkerManager};
 
 /// Weak entries never keep an idle process alive.
 #[derive(Debug, Default)]
-pub(super) struct Pool(Mutex<BTreeMap<String, Weak<Camera>>>);
+pub(super) struct Pool {
+    /// Active generations keyed by configured camera id.
+    entries: Mutex<BTreeMap<String, Weak<Camera>>>,
+    /// All generations, including those still starting, share one deadline.
+    shutdown: watch::Sender<Option<Instant>>,
+}
 
 /// The lifetime of one worker generation, shared by its active drivers.
 #[derive(Debug)]
@@ -43,6 +48,14 @@ struct Open {
 }
 
 impl WorkerManager {
+    /// Start process shutdown concurrently with the per-stream drains.
+    pub(crate) fn shutdown_cameras(&self, budget: std::time::Duration) {
+        let now = self.clock.now();
+        self.cameras
+            .shutdown
+            .send_replace(Some(now.checked_add(budget).unwrap_or(now)));
+    }
+
     /// Join the camera generation or start it with all configured ports.
     pub(crate) async fn camera_stream(
         &self,
@@ -54,9 +67,12 @@ impl WorkerManager {
         let camera = {
             let mut pool = self
                 .cameras
-                .0
+                .entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if self.cameras.shutdown.borrow().is_some() {
+                return Err(SpawnError::Gone);
+            }
             pool.retain(|_, entry| entry.strong_count() != 0);
             if let Some(camera) = pool
                 .get(id)
@@ -135,19 +151,44 @@ async fn own(
     shared: Arc<Shared>,
     id: String,
 ) {
-    let budget = shared.shutdown_budget;
+    let mut shutdown = shared.manager.cameras.shutdown.subscribe();
+    // A shutdown can also interrupt a blocked Attach write. ControlWrite
+    // retires the socket if the frame was only partially sent.
+    let failed = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(Option::is_some) => false,
+        failed = serve_camera(&mut worker, &mut requests, &kill, &idle) => failed,
+    };
+    requests.close();
+    if failed {
+        shared.count_crash(Some(&id));
+    }
+    let budget = shutdown
+        .borrow()
+        .map_or(shared.shutdown_budget, |deadline| {
+            deadline.saturating_duration_since(worker.clock.now())
+        });
+    let _status = worker.stop(budget).await;
+}
+
+/// Run the inherited channel until demand ends or the process fails.
+/// Returns whether the owner should record a crash.
+async fn serve_camera(
+    worker: &mut Worker,
+    requests: &mut mpsc::Receiver<Open>,
+    kill: &Notify,
+    idle: &Notify,
+) -> bool {
     let clock = Arc::clone(&worker.clock);
     let ready = tokio::select! {
         biased;
         () = idle.notified() => {
             worker.kill("camera demand ended before readiness");
-            let _status = worker.stop(budget).await;
-            return;
+            return false;
         }
         event = worker.next_event() => Some(event),
         () = clock.sleep(crate::driver::WORKER_SILENCE_LIMIT) => None,
     };
-    let mut failed = true;
     if let Some(WorkerEvent::Ready { memory, .. }) = ready
         && worker.send_pending_sockets().await.is_ok()
         && worker.send(&ToWorker::Camera, &[]).await.is_ok()
@@ -164,7 +205,7 @@ async fn own(
                     break;
                 }
                 request = requests.recv() => {
-                    let Some(Open {camera, spec, reply}) = request else { failed = false; break };
+                    let Some(Open {camera, spec, reply}) = request else { return false };
                     let Some(camera) = camera.upgrade() else { continue };
                     if reply.is_closed() { continue; }
                     let result = worker.stream_handle(camera, &spec, memory.clone()).await;
@@ -175,11 +216,7 @@ async fn own(
     } else {
         worker.kill("camera worker failed startup");
     }
-    requests.close();
-    if failed {
-        shared.count_crash(Some(&id));
-    }
-    let _status = worker.stop(budget).await;
+    true
 }
 
 impl Worker {
