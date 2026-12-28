@@ -368,7 +368,8 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
     config::log_effective(&provenance, &settings.log);
 
     let listeners = ca_supervisor::bind(&settings.supervisor).context("sockets")?;
-    let binary = std::env::current_exe().context("own executable path")?;
+    // Grant and execute the running inode even after an atomic upgrade.
+    let binary = std::path::PathBuf::from("/proc/self/exe");
     // The rule is made from the descriptor the directory was checked and
     // locked through, not its path, which could name another by now. The
     // copy is close-on-exec (`F_DUPFD_CLOEXEC`) and closed with the profile.

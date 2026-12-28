@@ -10,7 +10,9 @@ mod common;
 #[cfg(test)]
 mod tests {
     use super::common::{self, Daemon, SocketDir, json, socket_dir};
+    use ca_core::clock::{Clock, SystemClock};
     use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+    use std::time::Duration;
 
     fn launch(name: &str) -> (SocketDir, Daemon, Pid, Pid) {
         let dir = socket_dir(name);
@@ -121,7 +123,9 @@ mod tests {
     fn a_frozen_core_cannot_prevent_supervisor_shutdown() {
         let (_dir, daemon, media, core) = launch("stop-frozen");
         kill_process(core, Signal::STOP).unwrap();
+        let start = SystemClock.now();
         let (status, lines) = daemon.terminate();
+        assert!(SystemClock.now().duration_since(start) < Duration::from_secs(10));
         assert_eq!(status, Some(0));
         assert!(
             lines
@@ -159,7 +163,7 @@ mod tests {
         let handles = [core, media].map(|pid| pidfd_open(pid, PidfdFlags::empty()).unwrap());
         let (status, _) = daemon.stop(Signal::KILL);
         assert_eq!(status, None);
-        let timeout = Timespec::try_from(std::time::Duration::from_secs(2)).unwrap();
+        let timeout = Timespec::try_from(Duration::from_secs(2)).unwrap();
         for handle in handles {
             let mut fds = [PollFd::new(&handle, PollFlags::IN)];
             assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1);
@@ -171,6 +175,16 @@ mod tests {
     #[test]
     fn a_worker_orphaned_by_supervisor_death_is_reaped_by_main() {
         let (dir, mut daemon, media, _core) = launch("orphan");
+        let worker = start_worker(&dir, &mut daemon);
+        kill_process(media, Signal::KILL).unwrap();
+        let reaped = json(&daemon.wait_for("reaped orphan"));
+        assert_eq!(reaped["pid"], worker.as_raw_pid());
+        assert!(test_kill_process(worker).is_err());
+        assert_eq!(daemon.terminate().0, Some(0));
+    }
+
+    #[cfg(feature = "source-fake")]
+    fn start_worker(dir: &SocketDir, daemon: &mut Daemon) -> Pid {
         let result = common::ca_server()
             .args(["ctl", "--socket"])
             .arg(dir.join("control.sock"))
@@ -185,11 +199,58 @@ mod tests {
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
-        let worker = child_pid(&daemon.wait_for("worker starting"));
+        let pid = child_pid(&daemon.wait_for("worker starting"));
+        daemon.wait_for("worker ready");
+        pid
+    }
+
+    #[cfg(feature = "source-fake")]
+    #[test]
+    fn restarted_supervisor_can_launch_workers_after_an_upgrade() {
+        let dir = socket_dir("upgrade");
+        let binary = dir.join("ca-server");
+        std::fs::copy(env!("CARGO_BIN_EXE_ca-server"), &binary).unwrap();
+        let mut daemon = Daemon::start_at(
+            &binary,
+            &[
+                "--socket",
+                dir.join("control.sock").to_str().unwrap(),
+                "--webrtc-udp-listen",
+                "127.0.0.1:0",
+                "--webrtc-tcp-listen",
+                "off",
+            ],
+            &[],
+        );
+        let media = child_pid(&daemon.first("ca-server starting"));
+        daemon.first("supervisor ready");
+        let next = dir.join("replacement");
+        std::fs::write(&next, "replacement").unwrap();
+        std::fs::rename(next, binary).unwrap();
         kill_process(media, Signal::KILL).unwrap();
-        let reaped = json(&daemon.wait_for("reaped orphan"));
-        assert_eq!(reaped["pid"], worker.as_raw_pid());
-        assert!(test_kill_process(worker).is_err());
+        daemon.wait_for("supervisor ready");
+        start_worker(&dir, &mut daemon);
         assert_eq!(daemon.terminate().0, Some(0));
+    }
+
+    #[cfg(feature = "source-fake")]
+    #[test]
+    fn forced_shutdown_reaps_the_supervisors_worker_within_the_container_timeout() {
+        let (dir, mut daemon, media, core) = launch("forced-stop");
+        let worker = start_worker(&dir, &mut daemon);
+        for pid in [media, core] {
+            kill_process(pid, Signal::STOP).unwrap();
+        }
+        let start = SystemClock.now();
+        let (status, lines) = daemon.terminate();
+        assert!(SystemClock.now().duration_since(start) < Duration::from_secs(10));
+        assert_eq!(status, Some(0), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("reaped orphan")
+                    && json(line)["pid"] == worker.as_raw_pid())
+        );
+        assert!(test_kill_process(worker).is_err());
     }
 }

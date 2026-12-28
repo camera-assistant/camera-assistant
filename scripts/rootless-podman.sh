@@ -10,12 +10,12 @@
 #    `podman exec` must report every sandbox layer enforced as 65532; every daemon process must
 #    run as 65532 with no capability and a seccomp filter; a worker must start and reach its
 #    source's error; `ca-server identity` must read the identity the start made in the volume.
-# 2. starts it as root (`--user 0`) with CAP_SETUID and CAP_SETGID alone and a root-owned socket
-#    directory: it must drop to 65532 (CA_USER and CA_GROUP) and report the same.
+# 2. starts it as root (`--user 0`) with CAP_SETUID, CAP_SETGID and CAP_KILL and a root-owned socket
+#    directory: both children must drop to 65532 (CA_USER and CA_GROUP) and report the same.
 # 3. starts it as root again, with CAP_DAC_OVERRIDE besides, on the directories of 65532 (the
 #    first start's /data volume, and a volume on /run/camera-assistant, which takes the image's
 #    directory's owner and mode): the owner checks take the uid a start as root drops to, so it
-#    must come up on them, serve the identity the first start made, and drop to 65532.
+#    must come up on them, serve the identity the first start made, and run both children as 65532.
 #
 # Usage: scripts/rootless-podman.sh <static ca-server binary> [x86_64|aarch64]
 set -eu
@@ -73,7 +73,8 @@ start() {
     --env CA_WEBRTC_ADVERTISE=192.0.2.10 \
     $limits "$@" "$IMAGE" >/dev/null
   i=0
-  until podman logs "$NAME" 2>&1 | grep -q '"event":"ready"'; do
+  until podman logs "$NAME" 2>&1 | grep -q '"event":"ready"' &&
+    podman logs "$NAME" 2>&1 | grep -q 'core services ready'; do
     i=$((i + 1))
     if [ "$i" -ge 100 ] || [ "$(podman inspect --format '{{.State.Running}}' "$NAME")" != "true" ]; then
       podman logs "$NAME" >&2 || true
@@ -127,14 +128,13 @@ processes() {
   echo "$all"
 }
 
-# `unprivileged <count> <bounding>`: at least <count> processes in the container, each with real,
-# effective, saved and filesystem uid and gid $ID as the container sees them (the host's ids
-# through the user namespace's map), no capability in its effective or permitted set, exactly the
-# bounding set <bounding> (CapBnd's hex mask: what the start was given, which the drop to $ID does
-# not shrink), no_new_privs and a seccomp filter. Read from the host's /proc: `podman top` needs a cgroup, which a rootless
-# container without delegated controllers does not get.
-unprivileged() {
-  n=0
+# Check main against the launch uid and capabilities. Both direct children
+# must drop to $ID with empty effective and permitted sets. Descendants
+# inherit the same bounding set. Use host /proc even without a cgroup.
+check_processes() {
+  main="$(podman inspect --format '{{.State.Pid}}' "$NAME")"
+  children=0
+  checked_main=false
   for pid in $(processes); do
     status="/proc/$pid/status"
     line="$(awk -v map="/proc/$pid/uid_map" -v gmap="/proc/$pid/gid_map" '
@@ -154,14 +154,22 @@ unprivileged() {
       END { print name, "uids", uids, "gids", gids, "eff", eff, "prm", prm, "bnd", bnd, "nnp", nnp, "seccomp", seccomp }
     ' "$status" 2>/dev/null)" || continue # a process that has exited since
     echo "pid $pid: $line"
-    want="ca-server uids $ID $ID $ID $ID gids $ID $ID $ID $ID eff 0000000000000000 prm 0000000000000000"
-    case "$line" in
-      "$want bnd $2 nnp 1 seccomp 2") ;;
-      *) fail "pid $pid is not unprivileged: $line" ;;
-    esac
-    n=$((n + 1))
+    uid=$ID
+    caps=0000000000000000
+    name=exe # re-executed via /proc/self/exe
+    if [ "$pid" = "$main" ]; then
+      uid=$1
+      caps=$2
+      name=ca-server
+      checked_main=true
+    elif [ "$(awk '/^PPid:/ {print $2}' "$status")" = "$main" ]; then
+      children=$((children + 1))
+    fi
+    want="$name uids $uid $uid $uid $uid gids $uid $uid $uid $uid eff $caps prm $caps"
+    [ "$line" = "$want bnd $2 nnp 1 seccomp 2" ] || fail "unexpected credentials for pid $pid: $line"
   done
-  [ "$n" -ge "$1" ] || fail "expected at least $1 processes, found $n"
+  [ "$checked_main" = true ] || fail "missing main process"
+  [ "$children" -eq 2 ] || fail "expected two direct children, found $children"
 }
 
 # 1. As the image's user.
@@ -180,27 +188,27 @@ until [ "$(ctl stream get front | jq -r '.last_error.code // empty')" = source_u
   sleep 0.2
 done
 echo "front: $(ctl stream get front)"
-unprivileged 1 0000000000000000 # nothing
+check_processes "$ID" 0000000000000000 # nothing
 pin="$(podman exec "$NAME" /ca-server identity)"
 podman logs "$NAME" 2>&1 | grep -q "\"server_pin\":\"$pin\"" || fail "ca-server identity read $pin, not the served pin"
 echo "OK: ca-server identity reads the volume's identity, $pin"
 ctl stream delete front >/dev/null
 stop
 
-# 2. As root, with CAP_SETUID and CAP_SETGID alone: it binds in its own directory and drops.
-start --user 0 --cap-drop=all --cap-add=SETUID,SETGID --tmpfs /run/camera-assistant:rw,mode=0700
-echo "OK: ready as root with CAP_SETUID and CAP_SETGID"
+# 2. As root, with CAP_SETUID, CAP_SETGID and CAP_KILL: the supervisor binds before dropping privileges.
+start --user 0 --cap-drop=all --cap-add=SETUID,SETGID,KILL --tmpfs /run/camera-assistant:rw,mode=0700
+echo "OK: ready as root with CAP_SETUID, CAP_SETGID and CAP_KILL"
 sandboxed
-unprivileged 1 00000000000000c0 # CAP_SETUID (7) and CAP_SETGID (6)
+check_processes 0 00000000000000e0 # SETUID (7), SETGID (6), KILL (5)
 stop
 
 # 3. As root on the directories of the uid it drops to.
-start --user 0 --cap-drop=all --cap-add=SETUID,SETGID,DAC_OVERRIDE \
+start --user 0 --cap-drop=all --cap-add=SETUID,SETGID,KILL,DAC_OVERRIDE \
   --volume "$RUN_VOLUME:/run/camera-assistant" --volume "$VOLUME:/data" \
   --env 'CA_CONTROL_LISTEN=[::]:18557'
 echo "OK: ready as root on the directories of $ID"
 sandboxed
 podman logs "$NAME" 2>&1 | grep -q "\"server_pin\":\"$pin\"" || fail "the start as root did not serve the identity $pin"
-unprivileged 1 00000000000000c2 # and CAP_DAC_OVERRIDE (1)
+check_processes 0 00000000000000e2 # and CAP_DAC_OVERRIDE (1)
 stop
 echo "OK: the release image runs rootless, read-only and without capabilities"

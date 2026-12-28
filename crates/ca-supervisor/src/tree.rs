@@ -16,7 +16,7 @@ use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use rustix::process::{Pid, Signal, kill_process};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
-use crate::watchdog::{Change, Reason, SILENCE_LIMIT, Watchdog};
+use crate::watchdog::{Change, Reason, Watchdog};
 
 /// Poll both children frequently enough to observe the first 500 ms retry.
 const TICK: Duration = Duration::from_millis(50);
@@ -62,9 +62,39 @@ fn delivered(result: rustix::io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// One second after each forced exit and one for adopted workers.
+/// With the two graceful stops this leaves a second of margin in the
+/// container's ten-second stop window.
+const REAP_LIMIT: Duration = Duration::from_secs(1);
+
+/// Once both watchers have collected their statuses, ECHILD is the
+/// only proof that no adopted worker is still exiting.
+fn drain(clock: &dyn Clock, mut poll: impl FnMut() -> nix::Result<WaitStatus>) -> io::Result<()> {
+    let start = clock.now();
+    loop {
+        match poll() {
+            Err(nix::errno::Errno::ECHILD) => return Ok(()),
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(error) => return Err(error.into()),
+            Ok(WaitStatus::StillAlive) => std::thread::park_timeout(TICK),
+            Ok(status) => tracing::info!(
+                pid = status.pid().map(nix::unistd::Pid::as_raw),
+                ?status,
+                "reaped orphan"
+            ),
+        }
+        if clock.now().saturating_duration_since(start) >= REAP_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "waiting for adopted workers",
+            ));
+        }
+    }
+}
+
 /// Request a graceful stop, retaining the heartbeat pipe until exit. A
 /// wedged runtime cannot hold up the rest of the shutdown indefinitely.
-fn stop(watch: Watchdog, signal: Signal, role: &str) -> io::Result<()> {
+fn stop(watch: Watchdog, signal: Signal, role: &str, grace: Duration) -> io::Result<()> {
     let Some(mut handle) = watch.cancel() else {
         return Ok(());
     };
@@ -72,13 +102,21 @@ fn stop(watch: Watchdog, signal: Signal, role: &str) -> io::Result<()> {
     let pid = Pid::from_child(child);
     tracing::info!(role, pid = child.id(), "stopping child");
     delivered(kill_process(pid, signal))?;
-    let start = SystemClock.now();
+    let mut start = SystemClock.now();
+    let mut killed = false;
     while child.try_wait()?.is_none() {
-        if SystemClock.now().saturating_duration_since(start) >= SILENCE_LIMIT {
+        let elapsed = SystemClock.now().saturating_duration_since(start);
+        if killed && elapsed >= REAP_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("waiting for {role} after SIGKILL"),
+            ));
+        }
+        if !killed && elapsed >= grace {
             tracing::warn!(role, pid = child.id(), "shutdown deadline expired");
-            child.kill()?;
-            child.wait()?;
-            break;
+            delivered(kill_process(pid, Signal::KILL))?;
+            killed = true;
+            start = SystemClock.now();
         }
         std::thread::park_timeout(TICK);
     }
@@ -198,11 +236,11 @@ pub fn run(supervisor: &[OsString], core: &[OsString], config: Option<&File>) ->
         reap([media.pid, services.pid])?;
         std::thread::park_timeout(TICK);
     };
-    let core_result = stop(services.watch, signal, "core");
-    let supervisor_result = stop(media.watch, signal, "supervisor");
+    let core_result = stop(services.watch, signal, "core", Duration::from_secs(2));
+    let supervisor_result = stop(media.watch, signal, "supervisor", Duration::from_secs(4));
     core_result?;
     supervisor_result?;
-    reap([None; 2])
+    drain(&SystemClock, || waitpid(None, Some(WaitPidFlag::WNOHANG)))
 }
 
 /// Run on a Tokio worker, never a separate timer thread or the synchronous
@@ -273,6 +311,31 @@ mod tests {
     }
 
     #[test]
+    fn drain_waits_for_delayed_exits_and_requires_echild() {
+        use nix::errno::Errno;
+        let clock = FakeClock::from_system();
+        let mut events = [
+            Err(Errno::EINTR),
+            Ok(WaitStatus::StillAlive),
+            Ok(WaitStatus::Exited(nix::unistd::Pid::from_raw(123), 0)),
+            Err(Errno::ECHILD),
+        ]
+        .into_iter();
+        drain(&clock, || events.next().unwrap()).unwrap();
+        assert_eq!(events.len(), 0);
+        assert_eq!(
+            drain(&clock, || Err(Errno::EINVAL)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let error = drain(&clock, || {
+            clock.advance(REAP_LIMIT);
+            Ok(WaitStatus::StillAlive)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
     fn only_a_missing_process_is_a_successful_signal_race() {
         delivered(Ok(())).unwrap();
         delivered(Err(rustix::io::Errno::SRCH)).unwrap();
@@ -300,7 +363,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(count(), 2);
         // Occupy the only runtime thread without yielding for the deadline.
-        clock.advance(SILENCE_LIMIT);
+        clock.advance(crate::watchdog::SILENCE_LIMIT);
         assert_eq!(count(), 2);
         tokio::task::yield_now().await;
         assert_eq!(count(), 3);
