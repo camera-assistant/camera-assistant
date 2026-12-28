@@ -270,6 +270,32 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_media_port_refuses_supervisor_startup() {
+        let dir = socket_dir("media-refused");
+        let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = busy.local_addr().unwrap().to_string();
+        let socket = dir.join("control.sock");
+        let daemon = Daemon::start(
+            &[
+                "--socket",
+                socket.to_str().unwrap(),
+                "--webrtc-udp-listen",
+                &addr,
+                "--webrtc-tcp-listen",
+                "off",
+            ],
+            &[],
+        );
+        let (status, lines) = daemon.exit();
+        assert_eq!(status, Some(1));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("supervisor startup failed"))
+        );
+    }
+
+    #[test]
     fn a_bind_refusal_fails_initial_startup() {
         let dir = socket_dir("refused");
         let socket = dir.join("control.sock");

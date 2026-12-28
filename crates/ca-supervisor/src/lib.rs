@@ -799,6 +799,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_before_core_connects_does_not_wait_for_readiness() {
+        let dir = private_dir("early-stop");
+        let settings = settings(dir.join("api.sock"));
+        let listeners = bind_ports(&settings)
+            .unwrap()
+            .attach(&dir.join("ipc.sock"))
+            .unwrap();
+        let reason = serve(
+            &settings,
+            listeners,
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+            requested(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason, ShutdownReason::Requested);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn serve_runs_until_the_shutdown_future_resolves() {
         let dir = private_dir("serve");
         let settings = settings(dir.join("ca-server.sock"));

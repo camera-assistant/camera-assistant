@@ -708,6 +708,10 @@ mod tests {
             };
             tokio::join!(pump(tx, rx, queue, &gone), actions);
             core.disconnected().await;
+            let info = serde_json::from_value(serde_json::json!({"type":"info","id":1})).unwrap();
+            assert!(
+                matches!(core.handle(ConnectionId(1),info).await,Outcome::Error(error) if error.code==ErrorCode::InternalError)
+            );
         };
         let (result, ()) = tokio::join!(connected(&supervisor, left, &mut signal), client);
         result.unwrap();
@@ -743,5 +747,61 @@ mod tests {
                 assert!(matches!(result, Err(IpcError::FdsTruncated)));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_window_handoff_ends_the_output_and_releases_its_reader() {
+        let (requests, mut queue) = mpsc::channel(2);
+        let link = Link {
+            requests,
+            gone: CancellationToken::new(),
+        };
+        let limits = crate::HlsLimits {
+            max_requests_per_session: 0,
+            ..crate::HlsLimits::DEFAULT
+        };
+        let windows = Windows::new(limits, Duration::from_secs(1));
+        let id = HlsId::new("session").unwrap();
+        windows.join(id.to_string(), "output".into(), link);
+        let request = HlsRequest::Media(ca_hls::Resource::Init);
+        assert!(matches!(
+            windows.serve(&id, request).await,
+            Err((HlsError::TooManyRequests { .. }, _))
+        ));
+        let (request, fd) = queue.recv().await.unwrap();
+        assert!(matches!(request,Request::Window(key) if key=="output"));
+        drop(fd.unwrap());
+        assert!(
+            matches!(queue.recv().await,Some((Request::Failed(key,HlsCloseReason::InternalError),None)) if key=="output")
+        );
+        assert!(queue.recv().await.is_none());
+        windows.remove(id.as_str());
+        assert!(matches!(
+            windows
+                .serve(&id, HlsRequest::Media(ca_hls::Resource::Init))
+                .await,
+            Err((HlsError::NotFound, _))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_core_that_leaves_before_acknowledging_never_signals_readiness() {
+        let supervisor = Arc::new(Supervisor::new(
+            settings("test.sock".into()),
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+        ));
+        let (left, right) = UnixStream::pair().unwrap();
+        let (_, mut rx) = Channel::from_fd(right.into_std().unwrap().into())
+            .unwrap()
+            .split();
+        let (ready, mut wait) = oneshot::channel();
+        let mut signal = Some(ready);
+        let client = async move {
+            assert!(receive::<Hello>(&mut rx).await.is_some());
+        };
+        let (result, ()) = tokio::join!(connected(&supervisor, left, &mut signal), client);
+        result.unwrap();
+        assert_eq!(wait.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     }
 }
