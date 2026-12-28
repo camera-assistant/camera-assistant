@@ -27,6 +27,13 @@ pub fn start(parent: Pid) -> io::Result<()> {
     Ok(())
 }
 
+/// A failure in one role must not end supervision of its siblings.
+fn report(role: &str, operation: &str, result: io::Result<()>) {
+    if let Err(error) = result {
+        tracing::error!(role, operation, %error, "helper supervision failed");
+    }
+}
+
 /// Poll from the core runtime's original thread. Retain ownership after
 /// monitoring errors so a failed observation cannot start a duplicate.
 pub(crate) async fn supervise(
@@ -50,24 +57,21 @@ pub(crate) async fn supervise(
         }
         delay = TICK;
         for (role, command, watch) in &mut helpers {
-            if let Err(error) = watch.poll(&SystemClock, &mut |writer| {
+            let result = watch.poll(&SystemClock, &mut |writer| {
                 command(getpid())
                     .stdin(Stdio::null())
                     .stdout(writer)
                     .spawn()
-            }) {
-                tracing::error!(role = *role, %error, "helper watchdog poll failed");
-            }
+            });
+            report(role, "poll", result.map(drop));
         }
     };
     // Cancel pending retries and stop live helpers concurrently within
     // main's two-second core deadline, regardless of their number.
     futures_util::future::join_all(helpers.into_iter().filter_map(|(role, _, watch)| {
-        let handle = watch.cancel()?;
+        let mut handle = watch.cancel()?;
         Some(async move {
-            if let Err(error) = stop(role, handle).await {
-                tracing::error!(role, %error, "helper cleanup failed");
-            }
+            report(role, "stop", stop(role, &mut handle, kill_process).await);
         })
     }))
     .await;
@@ -76,7 +80,11 @@ pub(crate) async fn supervise(
 
 /// Keep the pipe open through exit. Allow a second for orderly shutdown
 /// and another half second to collect a forced exit. Main is the subreaper.
-async fn stop(role: &str, mut handle: ChildHandle) -> io::Result<()> {
+async fn stop(
+    role: &str,
+    handle: &mut ChildHandle,
+    send: fn(Pid, Signal) -> rustix::io::Result<()>,
+) -> io::Result<()> {
     let child = handle.child_mut();
     let pid = Pid::from_child(child);
     for (signal, budget) in [
@@ -84,7 +92,7 @@ async fn stop(role: &str, mut handle: ChildHandle) -> io::Result<()> {
         (Signal::KILL, Duration::from_millis(500)),
     ] {
         tracing::info!(role, pid = child.id(), ?signal, "stopping helper");
-        delivered(kill_process(pid, signal))?;
+        delivered(send(pid, signal))?;
         let start = SystemClock.now();
         loop {
             if let Some(status) = child.try_wait()? {
@@ -243,6 +251,33 @@ mod tests {
             assert!(test_kill_process(pid).is_err());
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "isolated child for a simulated delayed SIGKILL"
+    )]
+    async fn stuck_exit_is_bounded_and_reported_for_its_role() {
+        use crate::test_support::Captured;
+        let mut watch = Watchdog::new("stuck");
+        watch
+            .poll(&SystemClock, &mut |_| {
+                Command::new("sleep").arg("10").spawn()
+            })
+            .unwrap();
+        let mut handle = watch.cancel().unwrap();
+        let logs = Captured::default();
+        let _guard = logs.install();
+        let result = stop("stuck", &mut handle, |_, _| Ok(())).await;
+        let child = handle.child_mut();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        report("stuck", "stop", result);
+        let errors = logs.lines("helper supervision failed");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("stuck") && errors[0].contains("SIGKILL"));
     }
 
     #[tokio::test]
