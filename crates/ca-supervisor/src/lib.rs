@@ -59,6 +59,7 @@ mod registry;
 mod resolve;
 mod session;
 mod signaling;
+pub mod tree;
 pub mod watchdog;
 pub mod worker;
 mod worker_text;
@@ -450,6 +451,25 @@ pub fn run(
     listeners: Listeners,
     environment: Environment,
 ) -> Result<ShutdownReason, Error> {
+    run_inner(settings, listeners, environment, false)
+}
+
+/// Serve as the supervised child with the heartbeat pipe on stdout.
+pub fn run_supervised(
+    settings: &Settings,
+    listeners: Listeners,
+    environment: Environment,
+) -> Result<ShutdownReason, Error> {
+    run_inner(settings, listeners, environment, true)
+}
+
+/// The in-process entry point has no parent pipe.
+fn run_inner(
+    settings: &Settings,
+    listeners: Listeners,
+    environment: Environment,
+    watched: bool,
+) -> Result<ShutdownReason, Error> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(RUNTIME_THREADS)
         .thread_name("ca-supervisor")
@@ -460,6 +480,9 @@ pub fn run(
     let reason = runtime.block_on(
         async {
             let signals = signals()?;
+            if watched {
+                tree::start_heartbeat();
+            }
             let clock: Arc<dyn Clock> = Arc::new(SystemClock);
             serve(settings, listeners, environment, clock, signals).await
         }

@@ -267,8 +267,8 @@ impl WorkerManager {
             .arg("worker")
             .arg("--log-format")
             .arg(&self.config.log_format)
-            .arg("--log-level")
-            .arg(&self.config.log_level)
+            // Keep a leading hyphen in a filter target inside the value.
+            .arg(format!("--log-level={}", self.config.log_level))
             .arg("--worker-threads")
             .arg(self.config.worker_threads.to_string())
             .arg("--worker-address-space")

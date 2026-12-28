@@ -31,8 +31,22 @@ pub(crate) struct Cli {
 /// The process kinds and tools.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Run the supervisor: control API, workers and the WebRTC front door.
+    /// Start the process supervisor and core services.
     Serve(Box<ServeArgs>),
+    /// The core services runtime, launched only by main.
+    #[command(hide = true)]
+    CoreServices {
+        /// PID expected after the credential drop.
+        parent: i32,
+        /// Service uid.
+        uid: u32,
+        /// Service gid.
+        gid: u32,
+        /// Shared logging format.
+        format: LogFormat,
+        /// Effective log filter.
+        level: String,
+    },
     /// Run one camera connection; started by the supervisor, never by hand.
     #[command(hide = true)]
     Worker(WorkerArgs),
@@ -141,6 +155,10 @@ pub(crate) struct WorkerArgs {
 /// config file, which overrides the defaults.
 #[derive(Debug, Args)]
 pub(crate) struct ServeArgs {
+    /// Internal supervisor launch, with the original main PID.
+    #[arg(long, hide = true)]
+    pub(crate) supervisor_parent: Option<i32>,
+
     /// TOML file with the same settings, for standalone use and tests.
     #[arg(long, env = "CA_CONFIG", value_name = "PATH")]
     pub(crate) config: Option<PathBuf>,

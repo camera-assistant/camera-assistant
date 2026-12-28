@@ -38,11 +38,13 @@ start() {
     --linger-ms 200 --log-format json --log-level debug 2>"$DIR/ca-server.log" &
   DAEMON=$!
   i=0
-  until [ -S "$SOCKET" ] && ctl info >/dev/null 2>&1; do
+  until [ -S "$SOCKET" ] && grep -q 'core services ready' "$DIR/ca-server.log" && ctl info >/dev/null 2>&1; do
     i=$((i + 1))
     [ "$i" -lt 100 ] || { cat "$DIR/ca-server.log" >&2; fail "the daemon did not come up"; }
     sleep 0.1
   done
+  SUPERVISOR="$(field "$(grep '"role":"supervisor"' "$DIR/ca-server.log")" pid)"
+  [ -n "$SUPERVISOR" ] || fail "missing supervisor PID"
 }
 
 # `wait_live <stream>`: until the stream is live.
@@ -55,13 +57,14 @@ wait_live() {
   done
 }
 
-# `all_unprivileged <count>`: at least <count> daemon processes (the supervisor and its
-# workers) run, and every one has real, effective, saved and filesystem uid 65534.
+# Only main stays root to support privileged binds after a restart.
+# Both children and every worker must have dropped all four uids.
 all_unprivileged() {
-  name="$(basename "$CA_SERVER" | cut -c 1-15)" # the kernel's `comm`, at most 15 bytes
+  [ "$(awk '/^Uid:/ {print $2}' "/proc/$DAEMON/status")" = 0 ] || fail "main lost root"
   n=0
   for status in /proc/[0-9]*/status; do
-    grep -q "^Name:[[:space:]]*$name\$" "$status" 2>/dev/null || continue
+    parent="$(awk '/^PPid:/ {print $2}' "$status" 2>/dev/null)" || continue
+    [ "$parent" = "$DAEMON" ] || [ "$parent" = "$SUPERVISOR" ] || continue
     uids="$(grep '^Uid:' "$status" | tr -s '[:space:]' ' ')"
     [ "$uids" = "Uid: 65534 65534 65534 65534 " ] || fail "$status: $uids"
     n=$((n + 1))
@@ -83,22 +86,22 @@ nice_limit() {
 # worker's `RLIMIT_NICE` is 0, so it cannot lower its nice value again, while the supervisor keeps
 # the raised limit the container started it with, so the pin had a limit to undo.
 workers_niced() {
-  name="$(basename "$CA_SERVER" | cut -c 1-15)"
-  own="$(sed 's/.*) //' "/proc/$DAEMON/stat" | cut -d ' ' -f 17)" # field 19, after `comm`
+  own="$(sed 's/.*) //' "/proc/$SUPERVISOR/stat" | cut -d ' ' -f 17)" # field 19, after `comm`
   lowered=$((own + nice_increment))
   [ "$lowered" -le 19 ] || lowered=19
-  limit="$(nice_limit "$DAEMON")"
+  limit="$(nice_limit "$SUPERVISOR")"
   [ "$limit" = "20 20" ] ||
     fail "the supervisor's RLIMIT_NICE is '$limit', not 20 20: start the container with --ulimit nice=20:20"
   workers=0
   for status in /proc/[0-9]*/status; do
-    grep -q "^Name:[[:space:]]*$name\$" "$status" 2>/dev/null || continue
+    parent="$(awk '/^PPid:/ {print $2}' "$status" 2>/dev/null)" || continue
     pid="${status#/proc/}"
     pid="${pid%/status}"
     want="$lowered"
-    if [ "$pid" = "$DAEMON" ]; then
+    if [ "$pid" = "$SUPERVISOR" ]; then
       want="$own"
     else
+      [ "$parent" = "$SUPERVISOR" ] || continue
       workers=$((workers + 1))
       limit="$(nice_limit "$pid")"
       [ "$limit" = "0 0" ] || fail "worker $pid: RLIMIT_NICE '$limit', expected 0 0"
@@ -137,7 +140,7 @@ echo "landlock net: $net (abi $(field "$sandbox" abi))"
 ctl stream put front --url fake://127.0.0.1/ --preload >/dev/null
 wait_live front
 echo "front: $(ctl stream get front)"
-all_unprivileged 2
+all_unprivileged 3
 workers_niced
 
 # A crashing worker is restarted with backoff; front is unaffected.

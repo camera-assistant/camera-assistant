@@ -54,15 +54,27 @@ pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 /// The binary with a clean environment, so the host's `CA_*` and
 /// `RUST_LOG` cannot leak into the test. Under a coverage run it gets one
 /// variable, `LLVM_PROFILE_FILE` set to its own [`profile_file`].
+pub(crate) fn ca_server() -> Command {
+    server_at(Path::new(env!("CARGO_BIN_EXE_ca-server")))
+}
+
+/// Use a private installation when a test replaces the executable.
 #[expect(
     clippy::disallowed_methods,
     reason = "the test drives the real binary; only the supervisor spawns processes in production"
 )]
-pub(crate) fn ca_server() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ca-server"));
+fn server_at(path: &Path) -> Command {
+    let mut command = Command::new(path);
     command.env_clear();
     if let Some(profile) = profile_file() {
         command.env("LLVM_PROFILE_FILE", profile);
+        // Each process writes its own counters. Sharing the file would let
+        // main overwrite the supervisor and core profiles when it exits.
+        for name in ["CA_TEST_SUPERVISOR_PROFILE", "CA_TEST_CORE_PROFILE"] {
+            if let Some(child) = profile_file() {
+                command.env(name, child);
+            }
+        }
     }
     command
 }
@@ -185,7 +197,11 @@ pub(crate) struct Daemon {
 
 impl Daemon {
     pub(crate) fn start(args: &[&str], env: &[(&str, &str)]) -> Self {
-        let mut command = ca_server();
+        Self::start_at(Path::new(env!("CARGO_BIN_EXE_ca-server")), args, env)
+    }
+
+    pub(crate) fn start_at(path: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
+        let mut command = server_at(path);
         command
             .arg("serve")
             .args(args)
@@ -211,6 +227,20 @@ impl Daemon {
             lines,
             seen: Vec::new(),
         }
+    }
+
+    /// Main's PID, separate from the control socket owner.
+    pub(crate) fn pid(&self) -> rustix::process::Pid {
+        rustix::process::Pid::from_child(&self.child)
+    }
+
+    /// Startup events from the two runtimes can arrive in either order.
+    pub(crate) fn first(&mut self, needle: &str) -> String {
+        self.seen
+            .iter()
+            .find(|line| line.contains(needle))
+            .cloned()
+            .unwrap_or_else(|| self.wait_for(needle))
     }
 
     /// Reads lines until one contains `needle`, or fails once the daemon

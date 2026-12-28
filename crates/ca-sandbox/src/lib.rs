@@ -210,6 +210,12 @@ impl Default for SandboxConfig {
     }
 }
 
+/// Drop credentials before starting an unsandboxed core services runtime.
+/// Call before creating any threads, as for [`apply`].
+pub fn drop_privileges(config: &SandboxConfig) -> Result<(u32, u32), SandboxError> {
+    platform::drop_privileges(config)
+}
+
 /// Applies `profile` to the calling process. Call it in the main thread
 /// before any other thread exists: the privilege drop is per thread at the
 /// syscall level and seccomp applies to the calling thread.

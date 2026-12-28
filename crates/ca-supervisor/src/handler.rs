@@ -125,7 +125,7 @@ const AUDIO_CODECS: [CodecFamily; 5] = [
 ];
 
 /// Extra time the shutdown waits for drivers past the workers' budget.
-const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
 /// How long `webrtc/reoffer` waits for the worker's answer: a worker
 /// answers a re-offer in milliseconds, so this only bounds a stuck one.

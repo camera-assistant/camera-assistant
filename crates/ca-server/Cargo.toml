@@ -35,7 +35,7 @@ http-body-util = { workspace = true } # `ca-server ctl recording create`: the em
 hyper = { workspace = true, features = ["client"] } # `ca-server ctl recording create`: the GET of the recording's body over the control socket (`client::conn::http1`), which tells a whole chunked body from a cut one
 hyper-util = { workspace = true } # `TokioIo` between the Unix stream of that request and hyper
 log = { workspace = true } # the logger that bridges the `log` records of the crates below
-rustix = { workspace = true, features = ["process", "thread"] } # per-process transparent huge pages and the starting uid, the default of `allow_uid`
+rustix = { workspace = true, features = ["fs", "process", "thread"] } # sealed configuration snapshots, transparent huge pages and the starting uid
 serde = { workspace = true }
 serde_json = { workspace = true } # `ca-server ctl` frames
 thiserror = { workspace = true }
@@ -59,7 +59,7 @@ ca-worker = { workspace = true }
 [dev-dependencies]
 mp4-atom = { workspace = true } # the recording test reads the daemon's recordings back, as a reader independent of the muxer
 ca-core = { workspace = true, features = ["test-util"] } # `FakeClock`: the `log` bridge's throttle
-rustix = { workspace = true, features = ["process"] } # SIGTERM to the daemon under test, SIGINT to ctl, SIGKILL to the worker of a recording
+rustix = { workspace = true, features = ["event", "process"] } # pidfd exit readiness, SIGTERM to the daemon under test, SIGINT to ctl, SIGKILL to the worker of a recording
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] } # `time`: the bound that fails a hung ctl unit test; the worker-manager and session tests drive a worker; the ICE-TCP viewer frames its connection; the session viewer reads its socket on a task of its own
 tokio-util = { workspace = true } # the cancellation token of the ICE-TCP acceptor the signaling test runs
 ca-ipc = { workspace = true } # the talk-back tone test serves a worker in-process and speaks the supervisor's end of its channel

@@ -1,6 +1,6 @@
 //! `ca-server`: a small, fast, memory-safe media daemon.
 //!
-//! One binary, three process kinds (`serve`, `worker`, `decode`) plus the
+//! One binary for main, supervisor, core services, workers and decoders, plus the
 //! `ctl` client and the `identity` and `pair` tools, dispatched from the
 //! command line. The binary is the only
 //! place that names concrete sources, outputs and transcoders: it registers
@@ -53,6 +53,21 @@ fn main() -> ExitCode {
     }
 }
 
+/// Protect the launch environment and configuration even when the host
+/// pipes dumps to a collector that ignores `RLIMIT_CORE` (core(5)).
+fn disable_core_dumps() -> anyhow::Result<()> {
+    use rustix::process::{DumpableBehavior, Resource, Rlimit, set_dumpable_behavior, setrlimit};
+    set_dumpable_behavior(DumpableBehavior::NotDumpable).context("PR_SET_DUMPABLE")?;
+    setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )
+    .context("RLIMIT_CORE")
+}
+
 /// Opts this process out of transparent huge pages (`PR_SET_THP_DISABLE(2)`)
 /// before the worker's seccomp filter restricts prctl to thread names.
 /// A kernel or container that lacks the option can still run the server.
@@ -69,7 +84,49 @@ fn dispatch(cli: &Cli, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
             let serve_matches = matches
                 .subcommand_matches("serve")
                 .context("serve arguments")?;
-            serve(args, serve_matches)?;
+            if let Some(parent) = args.supervisor_parent {
+                follow_parent(parent)?;
+            }
+            if let Err(error) = serve(args, serve_matches) {
+                if args.supervisor_parent.is_some() {
+                    logging::ensure_fallback();
+                    tracing::error!(error = format!("{error:#}"), "supervisor startup failed");
+                    return Ok(ExitCode::from(ca_supervisor::tree::STARTUP_REFUSED));
+                }
+                return Err(error);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::CoreServices {
+            parent,
+            uid,
+            gid,
+            format,
+            level,
+        } => {
+            follow_parent(*parent)?;
+            let config = SandboxConfig {
+                uid: *uid,
+                gid: *gid,
+                ..SandboxConfig::default()
+            };
+            let ids = ca_sandbox::drop_privileges(&config)?;
+            // Exec and credential changes can reset PR_SET_DUMPABLE.
+            disable_core_dumps()?;
+            follow_parent(*parent)?;
+            logging::init(*format, level, Arc::new(SystemClock))?;
+            let _span =
+                tracing::info_span!("process", kind = "core", pid = std::process::id()).entered();
+            logging::install_panic_hook();
+            disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
+            tracing::info!(
+                uid = ids.0,
+                gid = ids.1,
+                target_uid = config.uid,
+                target_gid = config.gid,
+                "core credentials applied"
+            );
+            ca_supervisor::tree::run_core()?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Worker(args) => {
@@ -243,16 +300,107 @@ fn recording_settings(args: &WorkerArgs) -> ca_worker::RecordingSettings {
     }
 }
 
+/// Linux clears the parent-death signal on credential changes. Re-arm it
+/// and check for reparenting before entering either runtime.
+fn follow_parent(parent: i32) -> anyhow::Result<()> {
+    anyhow::ensure!(parent > 0, "invalid parent PID");
+    let pid = rustix::process::Pid::from_raw(parent).context("invalid parent PID")?;
+    ca_supervisor::watchdog::end_with_parent(pid)?;
+    Ok(())
+}
+
+/// Preserve the original configuration across restarts without exposing it
+/// in argv or allowing either child to modify the next child's input.
+fn snapshot(text: &str) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{MemfdFlags, memfd_create};
+    let flags = MemfdFlags::CLOEXEC.union(MemfdFlags::ALLOW_SEALING);
+    seal_snapshot(text, memfd_create("ca-config", flags))
+}
+
+/// Never pass an incomplete or writable snapshot to a child. Propagate
+/// allocation, write and sealing failures to the initial caller.
+fn seal_snapshot(
+    text: &str,
+    descriptor: rustix::io::Result<std::os::fd::OwnedFd>,
+) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{SealFlags, fcntl_add_seals};
+    use std::io::Write as _;
+    let mut file = std::fs::File::from(descriptor?);
+    file.write_all(text.as_bytes())?;
+    fcntl_add_seals(
+        &file,
+        SealFlags::WRITE
+            .union(SealFlags::GROW)
+            .union(SealFlags::SHRINK)
+            .union(SealFlags::SEAL),
+    )?;
+    Ok(file)
+}
+
+/// A root launch must still be able to signal both children after setresuid(2).
+fn check_signal_access(
+    root: bool,
+    effective: impl FnOnce() -> rustix::io::Result<rustix::thread::CapabilitySet>,
+) -> anyhow::Result<()> {
+    if root {
+        anyhow::ensure!(
+            effective()
+                .context("reading effective capabilities")?
+                .contains(rustix::thread::CapabilitySet::KILL),
+            "root launch requires effective CAP_KILL to signal children after they drop privileges"
+        );
+    }
+    Ok(())
+}
+
+/// Only main keeps the launching credentials for future privileged binds.
+/// It never opens a listener or starts a runtime.
+fn start_tree(settings: &config::Settings, text: Option<&str>) -> anyhow::Result<()> {
+    check_signal_access(rustix::process::geteuid().is_root(), || {
+        rustix::thread::capabilities(None).map(|sets| sets.effective)
+    })?;
+    let parent = std::process::id().to_string();
+    let supervisor = [
+        "serve".into(),
+        "--supervisor-parent".into(),
+        parent.clone().into(),
+    ]
+    .into_iter()
+    .chain(std::env::args_os().skip(2))
+    .collect::<Vec<_>>();
+    let core = [
+        "core-services".into(),
+        // A valid RUST_LOG target can begin with a hyphen.
+        "--".into(),
+        parent.into(),
+        settings.sandbox.uid.to_string().into(),
+        settings.sandbox.gid.to_string().into(),
+        settings.log.format.name().into(),
+        settings.log.level.clone().into(),
+    ];
+    ca_supervisor::tree::run(&supervisor, &core, text.map(snapshot).transpose()?.as_ref())?;
+    Ok(())
+}
+
 /// The supervisor process, in the documented startup order: configuration,
 /// logging, panic hook, the control socket, sandbox, runtime.
 fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
-    let (settings, provenance) = config::load(args, matches).context("configuration")?;
+    // Protect main before it reads the snapshot. The supervisor also
+    // reapplies PR_SET_DUMPABLE in its sandbox after dropping privileges.
+    disable_core_dumps()?;
+    let (settings, provenance, text) = config::load(args, matches).context("configuration")?;
     logging::init(
         settings.log.format,
         &settings.log.level,
         Arc::new(SystemClock),
     )
     .context("logging")?;
+    let Some(parent) = args.supervisor_parent else {
+        logging::install_panic_hook();
+        disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
+        return start_tree(&settings, text.as_deref());
+    };
+    drop(text);
     let _process =
         tracing::info_span!("process", kind = "supervisor", pid = std::process::id()).entered();
     logging::install_panic_hook();
@@ -261,7 +409,8 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
     config::log_effective(&provenance, &settings.log);
 
     let listeners = ca_supervisor::bind(&settings.supervisor).context("sockets")?;
-    let binary = std::env::current_exe().context("own executable path")?;
+    // Grant and execute the running inode even after an atomic upgrade.
+    let binary = std::path::PathBuf::from("/proc/self/exe");
     // The rule is made from the descriptor the directory was checked and
     // locked through, not its path, which could name another by now. The
     // copy is close-on-exec (`F_DUPFD_CLOEXEC`) and closed with the profile.
@@ -282,6 +431,7 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
     };
     let report = ca_sandbox::apply(&profile, &settings.sandbox).context("sandbox")?;
     drop(profile);
+    follow_parent(parent)?;
 
     let limits = &settings.supervisor.limits;
     let environment = Environment {
@@ -309,8 +459,8 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
             sandbox: sandbox_info(&report),
         },
     };
-    let reason =
-        ca_supervisor::run(&settings.supervisor, listeners, environment).context("supervisor")?;
+    let reason = ca_supervisor::run_supervised(&settings.supervisor, listeners, environment)
+        .context("supervisor")?;
     tracing::info!(reason = reason.name(), "ca-server exited");
     Ok(())
 }
@@ -348,6 +498,48 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn root_must_be_able_to_signal_children_after_the_drop() {
+        use rustix::thread::CapabilitySet;
+        let drop_only = CapabilitySet::SETUID | CapabilitySet::SETGID;
+        let error = check_signal_access(true, || Ok(drop_only)).unwrap_err();
+        assert!(error.to_string().contains("CAP_KILL"));
+        check_signal_access(true, || Ok(drop_only | CapabilitySet::KILL)).unwrap();
+        check_signal_access(false, || panic!("non-root keeps its uid")).unwrap();
+        assert!(check_signal_access(true, || Err(rustix::io::Errno::PERM)).is_err());
+    }
+
+    #[test]
+    fn a_missing_or_unsealable_snapshot_stops_startup() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        let error = seal_snapshot("settings", Err(rustix::io::Errno::MFILE)).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(rustix::io::Errno::MFILE.raw_os_error())
+        );
+        let sealed = memfd_create("test", MemfdFlags::CLOEXEC);
+        assert_eq!(
+            seal_snapshot("settings", sealed).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let read_only = std::fs::File::open("/dev/null").unwrap();
+        assert!(seal_snapshot("settings", Ok(read_only.into())).is_err());
+    }
+
+    #[test]
+    fn a_supervisor_cannot_modify_the_next_launch_configuration() {
+        use std::io::{Read as _, Seek as _, Write as _};
+        let mut file = snapshot("socket = 'original'").unwrap();
+        assert!(file.set_len(0).is_err());
+        assert!(file.write_all(b"extra").is_err());
+        file.rewind().unwrap();
+        assert!(file.write_all(b"replace").is_err());
+        file.rewind().unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "socket = 'original'");
+    }
 
     #[test]
     fn pr_set_thp_disable_only_warns_on_failure() {
