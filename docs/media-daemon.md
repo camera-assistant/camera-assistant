@@ -64,6 +64,9 @@ is designed with.
   no stream definitions. An unknown or invalid ID rejects the entire
   snapshot. An empty list releases all core demand. Independent preloads,
   recordings and viewers still count. Deleting a stream removes its claim.
+  Until the camera registry is available, production core services wait for
+  a first snapshot without opening a control connection. The crash tests
+  inject snapshots through a fixture available only with `source-fake`.
 - **Least privilege by default.** The container image starts unprivileged
   and needs no capability. On a root launch only main keeps root so a new
   supervisor can bind the same sockets. Both children drop privileges before

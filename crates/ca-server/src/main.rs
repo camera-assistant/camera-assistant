@@ -32,6 +32,7 @@ use crate::cli::{Cli, Command, ServeArgs, WorkerArgs};
 mod cli;
 mod config;
 mod ctl;
+mod demand;
 mod identity;
 mod logging;
 
@@ -103,6 +104,9 @@ fn dispatch(cli: &Cli, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
             gid,
             format,
             level,
+            socket,
+            #[cfg(feature = "source-fake")]
+            test_demand,
         } => {
             follow_parent(*parent)?;
             let config = SandboxConfig {
@@ -128,7 +132,20 @@ fn dispatch(cli: &Cli, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
             );
             // Later services register their helpers here. Detection modules
             // have their own health protocol and retry policy.
-            ca_supervisor::tree::run_core(ca_supervisor::helpers::Commands::new())?;
+            // The registry will publish complete snapshots on this channel.
+            // No snapshot yet is distinct from deleting all configured cameras.
+            let (registry, demand) = tokio::sync::watch::channel(None);
+            #[cfg(feature = "source-fake")]
+            if let Some(path) = test_demand {
+                let snapshot = serde_json::from_slice(&std::fs::read(path)?)
+                    .map_err(|_| anyhow::anyhow!("invalid test demand snapshot"))?;
+                registry.send_replace(Some(snapshot));
+            }
+            ca_supervisor::tree::run_core(
+                ca_supervisor::helpers::Commands::new(),
+                demand::follow(socket.clone(), demand),
+            )?;
+            drop(registry);
             Ok(ExitCode::SUCCESS)
         }
         Command::Worker(args) => {
@@ -357,7 +374,11 @@ fn check_signal_access(
 
 /// Only main keeps the launching credentials for future privileged binds.
 /// It never opens a listener or starts a runtime.
-fn start_tree(settings: &config::Settings, text: Option<&str>) -> anyhow::Result<()> {
+fn start_tree(
+    settings: &config::Settings,
+    text: Option<&str>,
+    #[cfg(feature = "source-fake")] test_demand: Option<&std::path::PathBuf>,
+) -> anyhow::Result<()> {
     check_signal_access(rustix::process::geteuid().is_root(), || {
         rustix::thread::capabilities(None).map(|sets| sets.effective)
     })?;
@@ -379,7 +400,13 @@ fn start_tree(settings: &config::Settings, text: Option<&str>) -> anyhow::Result
         settings.sandbox.gid.to_string().into(),
         settings.log.format.name().into(),
         settings.log.level.clone().into(),
+        settings.supervisor.socket.clone().into_os_string(),
     ];
+    #[cfg(feature = "source-fake")]
+    let core = core
+        .into_iter()
+        .chain(test_demand.map(|path| path.as_os_str().to_owned()))
+        .collect::<Vec<_>>();
     ca_supervisor::tree::run(&supervisor, &core, text.map(snapshot).transpose()?.as_ref())?;
     Ok(())
 }
@@ -400,7 +427,12 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
     let Some(parent) = args.supervisor_parent else {
         logging::install_panic_hook();
         disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
-        return start_tree(&settings, text.as_deref());
+        return start_tree(
+            &settings,
+            text.as_deref(),
+            #[cfg(feature = "source-fake")]
+            args.test_demand.as_ref(),
+        );
     };
     drop(text);
     let _process =

@@ -156,7 +156,7 @@ mod tests {
             let mut commands = Commands::new();
             commands.insert("first", |parent| command("first", parent));
             commands.insert("second", |parent| command("second", parent));
-            crate::tree::run_core(commands).unwrap();
+            crate::tree::run_core(commands, std::future::pending()).unwrap();
             return;
         }
         let runtime = tokio::runtime::Builder::new_current_thread()

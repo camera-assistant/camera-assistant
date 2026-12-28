@@ -678,7 +678,7 @@ fn report(frame: &Value, compact: bool) -> ExitCode {
 }
 
 /// One control connection.
-struct Client {
+pub(crate) struct Client {
     /// The WebSocket over the Unix socket.
     ws: WebSocketStream<UnixStream>,
     /// The next command id; strictly increasing per connection.
@@ -700,7 +700,7 @@ fn check_hello(hello: &Value) -> anyhow::Result<()> {
 
 impl Client {
     /// Connects, upgrades and reads `hello`.
-    async fn connect(socket: &Path) -> anyhow::Result<Self> {
+    pub(crate) async fn connect(socket: &Path) -> anyhow::Result<Self> {
         let stream = UnixStream::connect(socket)
             .await
             .with_context(|| format!("connecting to {}", socket.display()))?;
@@ -718,7 +718,7 @@ impl Client {
     }
 
     /// The next JSON frame, or `None` once the connection is closed.
-    async fn next(&mut self) -> anyhow::Result<Option<Value>> {
+    pub(crate) async fn next(&mut self) -> anyhow::Result<Option<Value>> {
         loop {
             match self.ws.next().await {
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
@@ -755,7 +755,7 @@ impl Client {
 
     /// Sends `command` and returns its `result` (or `pong`), skipping
     /// anything else.
-    async fn call(&mut self, command: Value) -> anyhow::Result<Value> {
+    pub(crate) async fn call(&mut self, command: Value) -> anyhow::Result<Value> {
         let id = self.send(command).await?;
         loop {
             let frame = self

@@ -270,7 +270,10 @@ pub(crate) fn start_heartbeat() {
 
 /// Drive helper supervision on the original core thread. Linux ties each
 /// helper's parent-death signal to the thread that spawned it.
-pub fn run_core(helpers: crate::helpers::Commands) -> Result<(), crate::Error> {
+pub fn run_core(
+    helpers: crate::helpers::Commands,
+    control: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), crate::Error> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -278,6 +281,7 @@ pub fn run_core(helpers: crate::helpers::Commands) -> Result<(), crate::Error> {
     runtime.block_on(async {
         let shutdown = crate::signals()?;
         start_heartbeat();
+        let _control = ca_core::task::spawn_named("core.control", control);
         tracing::info!("core services ready");
         let reason = crate::helpers::supervise(helpers, shutdown).await;
         tracing::info!(reason = reason.name(), "core services stopped");
@@ -354,7 +358,7 @@ mod tests {
                 .finish();
             let _guard = tracing::subscriber::set_default(subscriber);
             if role == "core" {
-                run_core(crate::helpers::Commands::new()).unwrap();
+                run_core(crate::helpers::Commands::new(), std::future::pending()).unwrap();
             } else {
                 let settings = settings(dir.join("media.sock"));
                 let listeners = crate::bind(&settings).unwrap();
