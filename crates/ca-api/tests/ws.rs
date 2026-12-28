@@ -64,6 +64,8 @@ struct FakeHandler {
     waiting_creates: Mutex<Vec<u64>>,
     /// The waiting `live/create` commands `unsubscribe` named, in order.
     unsubscribed_creates: Mutex<Vec<u64>>,
+    /// Signal receipt and never reply, like a frozen supervisor.
+    stall_unsubscribe: Option<Notify>,
 }
 
 /// Counts a waiting create in [`FakeHandler::creating`] until
@@ -273,6 +275,18 @@ impl Handler for FakeHandler {
                 "the server answers these itself",
             )),
         }
+    }
+
+    async fn cancel_subscription(
+        &self,
+        connection: ConnectionId,
+        subscription: u64,
+    ) -> Option<Event> {
+        if let Some(started) = &self.stall_unsubscribe {
+            started.notify_one();
+            return std::future::pending().await;
+        }
+        self.unsubscribed(connection, subscription)
     }
 
     fn unsubscribed(&self, _connection: ConnectionId, subscription: u64) -> Option<Event> {
@@ -997,6 +1011,58 @@ async fn a_command_that_does_not_wait_on_a_camera_is_answered_before_the_next_is
     assert_eq!(recv(&mut ws).await["type"], "pong");
     ws.close(None).await.unwrap();
     running.finish().await;
+}
+
+/// RFC 6455 §7.4.1. Both pending creates and active subscriptions must
+/// allow the server to send 1001 without an unsubscribe reply.
+#[tokio::test]
+async fn shutdown_interrupts_a_stalled_unsubscribe() {
+    for waiting in [false, true] {
+        let running = start(
+            "unsubscribe-shutdown",
+            FakeHandler {
+                stall_unsubscribe: Some(Notify::new()),
+                ..FakeHandler::default()
+            },
+            8,
+        );
+        let mut ws = connect(&running.socket).await;
+        recv(&mut ws).await;
+        if waiting {
+            send(
+                &mut ws,
+                json!({"id":1,"type":"live/create","stream_id":"door"}),
+            )
+            .await;
+        } else {
+            send(&mut ws, json!({"id":1,"type":"stream/subscribe"})).await;
+            assert_eq!(recv(&mut ws).await["success"], true);
+        }
+        send(
+            &mut ws,
+            json!({"id":2,"type":"unsubscribe","subscription":1}),
+        )
+        .await;
+        within_5_s(
+            running
+                .handler
+                .stall_unsubscribe
+                .as_ref()
+                .unwrap()
+                .notified(),
+        )
+        .await;
+        running.shutdown.cancel();
+        let refusal = recv(&mut ws).await;
+        assert_eq!(refusal["id"], 2);
+        assert_eq!(refusal["error"]["code"], "shutting_down");
+        if waiting {
+            assert_eq!(recv(&mut ws).await["id"], 1);
+        }
+        assert_eq!(recv(&mut ws).await["type"], "shutdown");
+        assert_eq!(recv(&mut ws).await, json!({"closed":1001}));
+        running.finish().await;
+    }
 }
 
 /// A shutdown refuses a `live/create` still waiting, its future dropped,

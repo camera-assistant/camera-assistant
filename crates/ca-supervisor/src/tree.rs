@@ -63,11 +63,21 @@ pub(crate) fn delivered(result: rustix::io::Result<()>) -> io::Result<()> {
 }
 
 /// One second after each forced exit and one for adopted workers.
-/// With both graceful stops this leaves two seconds of margin in
-/// the container's fifteen-second stop window.
 const REAP_LIMIT: Duration = Duration::from_secs(1);
 
-/// Worker shutdown (including driver grace), API shutdown and runtime
+/// Helpers stop alongside the API. Reserve scheduling time after the
+/// bridge notice and the last backpressured connection's close timer.
+const CORE_GRACE: Duration = crate::bridge::SHUTDOWN_NOTICE
+    .saturating_add(ca_api::CLOSE_TIMEOUT)
+    .saturating_add(Duration::from_millis(700));
+
+/// In the container's 15 seconds, reserve one second for scheduling and
+/// two more for a forced supervisor exit and adopted workers. Time spent
+/// reaping a forced core exit already counts against this shared deadline.
+const ORDERED_STOPS: Duration =
+    Duration::from_secs(14).saturating_sub(REAP_LIMIT.saturating_mul(2));
+
+/// Worker shutdown (including driver grace), control shutdown and runtime
 /// teardown can run in sequence. Leave time for the front door and polling.
 const SUPERVISOR_GRACE: Duration = crate::SHUTDOWN_BUDGET
     .saturating_mul(3)
@@ -246,8 +256,16 @@ pub fn run(
         reap([media.pid, services.pid])?;
         std::thread::park_timeout(TICK);
     };
-    let core_result = stop(services.watch, signal, "core", Duration::from_secs(2));
-    let supervisor_result = stop(media.watch, signal, "supervisor", SUPERVISOR_GRACE);
+    let start = SystemClock.now();
+    let core_result = stop(services.watch, signal, "core", CORE_GRACE);
+    let remaining =
+        ORDERED_STOPS.saturating_sub(SystemClock.now().saturating_duration_since(start));
+    let supervisor_result = stop(
+        media.watch,
+        signal,
+        "supervisor",
+        SUPERVISOR_GRACE.min(remaining),
+    );
     core_result?;
     supervisor_result?;
     drain(&SystemClock, || waitpid(None, Some(WaitPidFlag::WNOHANG)))
@@ -302,8 +320,12 @@ pub fn run_services(
         });
         let _control = ca_core::task::spawn_named("core.control", control);
         tracing::info!("core services ready");
-        let reason = crate::helpers::supervise(helpers, shutdown).await;
-        stop.cancel();
+        let reason = crate::helpers::supervise(helpers, async {
+            let reason = shutdown.await;
+            stop.cancel();
+            reason
+        })
+        .await;
         if let Some(api) = api {
             let _ended = api.await;
         }

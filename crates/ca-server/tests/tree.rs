@@ -251,6 +251,67 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_backpressured_websocket_can_reach_its_close_deadline_before_core_exits() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let (dir, mut daemon, _, _) = launch("slow-client");
+        let stream = tokio::net::UnixStream::connect(dir.join("control.sock"))
+            .await
+            .unwrap();
+        let (mut ws, _) = tokio_tungstenite::client_async("ws://camera-assistant/v0/ws", stream)
+            .await
+            .unwrap();
+        assert!(ws.next().await.unwrap().unwrap().is_text());
+        // Leave the large schema replies unread until the outbox closes.
+        for id in 1..=32 {
+            let request = serde_json::json!({"id":id,"type":"schema"});
+            ws.send(Message::Text(request.to_string().into()))
+                .await
+                .unwrap();
+        }
+        daemon.wait_for("outbound queue overflowed");
+        let (status, lines) = daemon.terminate();
+        assert_eq!(status, Some(0));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("peer did not take the close frame"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("core services stopped"))
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("shutdown deadline expired"))
+        );
+        drop(ws);
+    }
+
+    #[test]
+    fn two_frozen_children_share_the_container_stop_budget() {
+        let (_dir, daemon, media, core) = launch("both-frozen");
+        for pid in [media, core] {
+            kill_process(pid, Signal::STOP).unwrap();
+        }
+        let start = SystemClock.now();
+        let (status, lines) = daemon.terminate();
+        assert!(SystemClock.now().duration_since(start) < Duration::from_secs(15));
+        assert_eq!(status, Some(0));
+        let expired: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("shutdown deadline expired"))
+            .map(|line| json(line)["role"].clone())
+            .collect();
+        assert_eq!(expired, ["core", "supervisor"]);
+        for pid in [media, core] {
+            assert!(test_kill_process(pid).is_err());
+        }
+    }
+
     #[test]
     fn a_frozen_core_cannot_prevent_supervisor_shutdown() {
         let (_dir, daemon, media, core) = launch("stop-frozen");

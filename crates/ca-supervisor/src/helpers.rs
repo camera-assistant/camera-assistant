@@ -66,8 +66,7 @@ pub(crate) async fn supervise(
             report(role, "poll", result.map(drop));
         }
     };
-    // Cancel pending retries and stop live helpers concurrently within
-    // main's two-second core deadline, regardless of their number.
+    // Stop all live helpers concurrently while core drains API connections.
     futures_util::future::join_all(helpers.into_iter().filter_map(|(role, _, watch)| {
         let mut handle = watch.cancel()?;
         Some(async move {

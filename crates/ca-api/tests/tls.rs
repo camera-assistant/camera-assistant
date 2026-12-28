@@ -98,14 +98,27 @@ impl Handler for Minimal {
         _connection: ConnectionId,
         command: Command,
     ) -> impl Future<Output = Outcome> + Send {
+        let subscription = matches!(command, Command::StreamSubscribe(_));
         let stalls = matches!(command, Command::MetricsGet(_));
         async move {
+            if subscription {
+                return Outcome::Subscribed(tokio::sync::mpsc::channel(1).1);
+            }
             if stalls {
                 STALLED.notify_one();
                 std::future::pending::<()>().await;
             }
             Outcome::Result(Value::Null)
         }
+    }
+
+    async fn cancel_subscription(
+        &self,
+        _connection: ConnectionId,
+        _subscription: u64,
+    ) -> Option<ca_api::Event> {
+        STALLED_UNSUBSCRIBE.notify_one();
+        std::future::pending().await
     }
 
     /// One stream, `front`, with nine packets lost.
@@ -1406,6 +1419,41 @@ where
         .await
         .unwrap();
     within_5_s(STALLED.notified()).await;
+}
+
+/// Signalled only after the TLS client's unsubscribe reached the handler.
+static STALLED_UNSUBSCRIBE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[tokio::test(flavor = "current_thread")]
+async fn removal_interrupts_a_stalled_unsubscribe() {
+    let client = ClientIdentity::generate().unwrap();
+    let running = start_enrolled("remove-unsubscribe", vec![], &[client.pin]);
+    let mut admin = local(&running).await;
+    let mut gone = remote(&running, &client).await;
+    let subscription = call(
+        &mut gone,
+        serde_json::json!({"id":1,"type":"stream/subscribe"}),
+    )
+    .await;
+    assert_eq!(subscription["success"], true);
+    let cancel = serde_json::json!({"id":2,"type":"unsubscribe","subscription":1});
+    gone.send(Message::Text(cancel.to_string().into()))
+        .await
+        .unwrap();
+    within_5_s(STALLED_UNSUBSCRIBE.notified()).await;
+    assert_eq!(
+        call(&mut admin, remove(1, client.pin)).await["success"],
+        true
+    );
+    let refusal = next_text(&mut gone).await;
+    assert_eq!(refusal["id"], 2);
+    assert_eq!(refusal["error"]["code"], "not_permitted");
+    assert_eq!(
+        close_frame(&mut gone).await,
+        (1008, "client removed".to_owned())
+    );
+    drop(admin);
+    within_5_s(running.finish()).await;
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -515,6 +515,9 @@ impl Handler for Core {
     }
 }
 
+/// Limit the supervisor notification before starting the API close timer.
+pub(crate) const SHUTDOWN_NOTICE: Duration = Duration::from_millis(300);
+
 /// Reconnect without replacing the API listeners or accepting queued
 /// commands from a previous generation.
 pub(crate) async fn frontend(
@@ -575,7 +578,7 @@ pub(crate) async fn frontend(
                 if let Some(mut reply) = link.call(Request::Shutdown) {
                     tokio::select! {
                         _ = reply.recv() => {},
-                        () = SystemClock.sleep(Duration::from_millis(300)) => {}
+                        () = SystemClock.sleep(SHUTDOWN_NOTICE) => {}
                     }
                 }
                 break;

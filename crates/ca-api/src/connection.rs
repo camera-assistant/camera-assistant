@@ -629,23 +629,23 @@ fn queue<T: serde::Serialize>(outbox: &Outbox, class: Class, frame: &T) {
 /// answers the command, so a handler still awaiting never holds up the
 /// close. Not generic over the handler, so every handler's connection
 /// shares this one function.
-async fn unless_closing(
+async fn unless_closing<T>(
     id: u64,
-    handling: BoxFuture<'_, Outcome>,
+    handling: BoxFuture<'_, T>,
     removed: &CancellationToken,
     shutdown: &CancellationToken,
-) -> Outcome {
+) -> Result<T, ApiError> {
     tokio::select! {
         biased;
         () = removed.cancelled() => {
             tracing::info!(id, "command dropped before the handler answered: the connection's client was removed");
-            Outcome::Error(ApiError::new(ErrorCode::NotPermitted, "the client was removed"))
+            Err(ApiError::new(ErrorCode::NotPermitted, "the client was removed"))
         }
         () = shutdown.cancelled() => {
             tracing::info!(id, "command dropped before the handler answered: shutting down");
-            Outcome::Error(ApiError::new(ErrorCode::ShuttingDown, "shutting down"))
+            Err(ApiError::new(ErrorCode::ShuttingDown, "shutting down"))
         }
-        outcome = handling => outcome,
+        outcome = handling => Ok(outcome),
     }
 }
 
@@ -751,7 +751,9 @@ impl<H: Handler> Connection<H> {
         let shutdown = self.state.shutdown.clone();
         Box::pin(async move {
             let handling = Box::pin(handler.handle(connection, command));
-            unless_closing(id, handling, &removed, &shutdown).await
+            unless_closing(id, handling, &removed, &shutdown)
+                .await
+                .unwrap_or_else(Outcome::Error)
         })
     }
 
@@ -813,6 +815,26 @@ impl<H: Handler> Connection<H> {
         self.subscribe(id, events);
     }
 
+    /// Keep the final event before the acknowledgement, but never let a
+    /// stalled supervisor prevent a client removal or shutdown. A create
+    /// still waiting has no subscription to receive a final event.
+    async fn unsubscribe(&mut self, id: u64, subscription: u64, active: bool) {
+        let cancel = Box::pin(
+            self.state
+                .handler
+                .cancel_subscription(self.id, subscription),
+        );
+        match unless_closing(id, cancel, &self.removed, &self.state.shutdown).await {
+            Ok(last) => {
+                if active && let Some(event) = last {
+                    let _overflowed = deliver(&self.outbox, subscription, event);
+                }
+                self.send(Class::Signaling, &Success::new(id, Empty::default()));
+            }
+            Err(error) => self.refuse(Some(id), Some("unsubscribe"), error),
+        }
+    }
+
     /// One text frame: parse, check the id, dispatch, answer.
     async fn command(&mut self, text: &str) {
         let command = match ca_api_types::parse_command(text) {
@@ -860,29 +882,13 @@ impl<H: Handler> Connection<H> {
                 let subscription = unsubscribe.subscription;
                 self.waiting_ids.insert(subscription, true);
                 tracing::debug!(subscription, "unsubscribe of a command still waiting");
-                // No subscription opened, so a last event has nowhere to go.
-                let _last = self
-                    .state
-                    .handler
-                    .cancel_subscription(self.id, subscription)
-                    .await;
-                self.send(Class::Signaling, &Success::new(id, Empty::default()));
+                self.unsubscribe(id, subscription, false).await;
             }
             Command::Unsubscribe(unsubscribe) => {
                 match self.subscriptions.remove(&unsubscribe.subscription) {
                     Some(task) => {
                         task.abort();
-                        let subscription = unsubscribe.subscription;
-                        if let Some(last) = self
-                            .state
-                            .handler
-                            .cancel_subscription(self.id, subscription)
-                            .await
-                        {
-                            // An overflow wakes the loop, which logs it.
-                            let _overflowed = deliver(&self.outbox, subscription, last);
-                        }
-                        self.send(Class::Signaling, &Success::new(id, Empty::default()));
+                        self.unsubscribe(id, unsubscribe.subscription, true).await;
                     }
                     None => self.send(
                         Class::Signaling,
