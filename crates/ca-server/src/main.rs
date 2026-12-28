@@ -371,6 +371,11 @@ fn prepare_core_socket(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Only environment keys declared by the serve command reach core.
+fn core_uses_variable(serve: &clap::Command, key: &std::ffi::OsStr) -> bool {
+    serve.get_arguments().any(|arg| arg.get_env() == Some(key))
+}
+
 /// Only main keeps the launching credentials for future privileged binds.
 /// It never opens a listener or starts a runtime.
 fn start_tree(text: Option<&str>) -> anyhow::Result<()> {
@@ -391,11 +396,7 @@ fn start_tree(text: Option<&str>) -> anyhow::Result<()> {
     let cli = Cli::command();
     let serve = cli.find_subcommand("serve").context("serve arguments")?;
     let environment = std::env::vars_os()
-        .filter(|(key, _)| {
-            serve
-                .get_arguments()
-                .any(|arg| arg.get_env() == Some(key.as_os_str()))
-        })
+        .filter(|(key, _)| core_uses_variable(serve, key))
         .collect::<Vec<_>>();
     ca_supervisor::tree::run(
         &supervisor,
@@ -576,6 +577,18 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn core_inherits_only_environment_variables_declared_by_serve() {
+        let cli = Cli::command();
+        let serve = cli.find_subcommand("serve").unwrap();
+        for name in ["CA_SOCKET", "CA_USER", "CA_CONTROL_LISTEN", "RUST_LOG"] {
+            assert!(core_uses_variable(serve, name.as_ref()), "{name}");
+        }
+        for name in ["CA_UNRELATED", "CA_SOCKET_SUFFIX", "HOME", "PATH", ""] {
+            assert!(!core_uses_variable(serve, name.as_ref()), "{name}");
+        }
+    }
 
     #[test]
     fn private_core_socket_uses_a_service_directory_only_for_root_launches() {
