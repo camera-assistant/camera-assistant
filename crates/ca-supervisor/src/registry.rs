@@ -384,6 +384,14 @@ pub(crate) struct State {
     pub(crate) streams: BTreeMap<String, StreamEntry>,
     /// Connections by id (`c1`, `c2`, ...).
     pub(crate) connections: BTreeMap<String, ConnectionEntry>,
+    /// The last complete core demand survives the control socket and its subscriptions.
+    pub(crate) core_demand: BTreeSet<String>,
+    /// Incomplete snapshots, bounded by the connection and stream limits.
+    pub(crate) core_parts: BTreeMap<ConnectionId, ca_api_types::command::StreamReconcile>,
+    /// Newer control connections fence delayed replays after a timeout.
+    pub(crate) core_writer: Option<ConnectionId>,
+    /// Definitions created by core and never claimed by a standalone put.
+    pub(crate) core_owned: BTreeSet<String>,
     /// The number of the next connection.
     pub(crate) next_connection: u64,
     /// Open subscriptions.
@@ -591,11 +599,55 @@ impl State {
         );
     }
 
+    /// A retired definition stays available until its last consumer leaves.
+    pub(crate) fn independently_used(&self, stream: &str) -> bool {
+        self.streams.get(stream).is_some_and(|entry| entry.preload)
+            || self
+                .sessions
+                .values()
+                .any(|entry| entry.stream_id == stream)
+            || self
+                .recordings
+                .values()
+                .any(|entry| entry.stream_id == stream)
+            || self.lives.values().any(|entry| entry.stream_id == stream)
+    }
+
+    /// Release the URL and capacity together with the last source reference.
+    pub(crate) fn remove_definition(&mut self, stream_id: &str) -> bool {
+        self.core_demand.remove(stream_id);
+        self.core_owned.remove(stream_id);
+        let Some(entry) = self.streams.remove(stream_id) else {
+            return false;
+        };
+        for source in entry.sources {
+            self.refresh_connection(&source.connection);
+            self.follow_backchannel(&source.connection, stream_id);
+            self.follow_prerecord(&source.connection, stream_id);
+        }
+        self.notify_removed(stream_id);
+        true
+    }
+
     /// Recomputes which streams reference connection `id` and its demand
     /// from them; a connection nothing references any more is dropped,
     /// which stops its driver, and one that still serves streams ends the
     /// signals of those that left it ([`State::signals_left_streams`]).
     pub(crate) fn refresh_connection(&mut self, id: &str) {
+        if let Some(retired) = self.connections.get(id).and_then(|entry| {
+            entry
+                .streams
+                .iter()
+                .find(|stream| {
+                    self.core_owned.contains(*stream)
+                        && !self.core_demand.contains(*stream)
+                        && !self.independently_used(stream)
+                })
+                .cloned()
+        }) {
+            self.remove_definition(&retired);
+            return;
+        }
         let Some(entry) = self.connections.get_mut(id) else {
             return;
         };
@@ -631,7 +683,10 @@ impl State {
         let preloads = entry
             .streams
             .iter()
-            .filter(|stream| streams.get(*stream).is_some_and(|s| s.preload))
+            .filter(|stream| {
+                self.core_demand.contains(*stream)
+                    || streams.get(*stream).is_some_and(|s| s.preload)
+            })
             .count();
         // A recording and a live output are viewers: each keeps the
         // connection up while it runs.

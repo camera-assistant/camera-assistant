@@ -195,10 +195,20 @@ echo "OK: ca-server identity reads the volume's identity, $pin"
 ctl stream delete front >/dev/null
 stop
 
+# The service user can reach its private listener but not the root socket.
+# The main process is PID 1 in the container.
+check_core_socket() {
+  podman exec --user "$ID:$ID" "$NAME" /ca-server ctl --socket "$1/core-1.sock" --compact info >/dev/null
+  if podman exec --user "$ID:$ID" "$NAME" /ca-server ctl --socket "$SOCKET" --compact info >/dev/null 2>&1; then
+    fail "the service account reached the administrator socket"
+  fi
+}
+
 # 2. As root, with CAP_SETUID, CAP_SETGID and CAP_KILL: the supervisor binds before dropping privileges.
-start --user 0 --cap-drop=all --cap-add=SETUID,SETGID,KILL --tmpfs /run/camera-assistant:rw,mode=0700
+start --user 0 --cap-drop=all --cap-add=SETUID,SETGID,KILL --tmpfs /run/camera-assistant:rw,mode=0700 --tmpfs /tmp:rw,mode=1777
 echo "OK: ready as root with CAP_SETUID, CAP_SETGID and CAP_KILL"
 sandboxed
+check_core_socket "/tmp/ca-core-$ID"
 check_processes 0 00000000000000e0 # SETUID (7), SETGID (6), KILL (5)
 stop
 
@@ -209,6 +219,7 @@ start --user 0 --cap-drop=all --cap-add=SETUID,SETGID,KILL,DAC_OVERRIDE \
 echo "OK: ready as root on the directories of $ID"
 sandboxed
 podman logs "$NAME" 2>&1 | grep -q "\"server_pin\":\"$pin\"" || fail "the start as root did not serve the identity $pin"
+check_core_socket /run/camera-assistant
 check_processes 0 00000000000000e2 # and CAP_DAC_OVERRIDE (1)
 stop
 echo "OK: the release image runs rootless, read-only and without capabilities"

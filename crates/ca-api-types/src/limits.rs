@@ -11,6 +11,9 @@
 //! `stream_id` and session id, so no refusal or log carries a longer one.
 //! An over-long `stream_id` is `invalid_stream_id`, as a malformed one is.
 
+/// Maximum encoded control WebSocket frame and message, in bytes.
+pub const MAX_MESSAGE_BYTES: usize = 65_536;
+
 /// The shape of a stream or session id, as `ca_core::id` checks it.
 pub const ID_PATTERN: &str = "^[A-Za-z0-9._-]{1,128}$";
 

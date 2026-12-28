@@ -545,6 +545,48 @@
         },
         {
           "additionalProperties": false,
+          "description": "Atomically replace the core services' demand.",
+          "properties": {
+            "definitions": {
+              "description": "Optional definitions to validate and install with the claims. Their\ncommand IDs and preload flags do not affect independent clients.",
+              "items": {
+                "$ref": "#/$defs/StreamPut"
+              },
+              "type": "array"
+            },
+            "id": {
+              "description": "The command id.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "more": {
+              "description": "Stage this part on the current socket. Only the final part commits.",
+              "type": "boolean"
+            },
+            "stream_ids": {
+              "description": "Configured streams to keep connected across control disconnects.",
+              "items": {
+                "pattern": "^[A-Za-z0-9._-]{1,128}$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "stream/reconcile",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "stream_ids"
+          ],
+          "title": "StreamReconcileCommand",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "`stream/delete`: removes a stream and closes its sessions; idempotent.",
           "properties": {
             "id": {
@@ -3849,6 +3891,68 @@
       ],
       "type": "object"
     },
+    "StreamPut": {
+      "additionalProperties": false,
+      "description": "`stream/put`: the idempotent upsert of a stream's desired state.",
+      "properties": {
+        "audio": {
+          "$ref": "#/$defs/AudioMode",
+          "default": "auto",
+          "description": "Audio handling."
+        },
+        "camera_id": {
+          "description": "Streams of one camera share its worker. Omit for an independent worker.",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "The command id.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "orientation": {
+          "$ref": "#/$defs/Orientation",
+          "default": "no_transform",
+          "description": "How the picture is turned for display. A change reaches the open\nsessions too, from their next frame and without a new answer.\nChanging only this never reconnects."
+        },
+        "preload": {
+          "default": false,
+          "description": "Keep the source connected without viewers: connected at put and\nreconnected after failures while set, so the first viewer gets a\nframe from the warm GOP cache. Changing only this never reconnects;\nturning it off with no viewers starts the linger.",
+          "type": "boolean"
+        },
+        "prerecord_ms": {
+          "default": 0,
+          "description": "Keep the last `prerecord_ms` milliseconds of the stream's media in\nmemory, so a `recording/create` can begin before it was asked for; 0, the\ndefault, keeps none. At most `limits.max_prerecord_ms`. What it holds\nfollows the stream's bitrate; only a stream far above any real\ncamera's reaches `limits.max_prerecord_bytes`, its tracks together, and\nholds a shorter window (`stream/get` reports it). Not a reason to\nconnect: the window fills only while `preload` or a viewer keeps\nthe source connected. Changing only this never reconnects.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sources": {
+          "description": "The sources, in order; the first that provides a kind wins.",
+          "items": {
+            "$ref": "#/$defs/SourceSpec"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+        },
+        "stream_id": {
+          "description": "The stream, `^[A-Za-z0-9._-]{1,128}$`.",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "stream_id",
+        "sources"
+      ],
+      "type": "object"
+    },
     "StreamPutResult": {
       "description": "`stream/put`'s result.",
       "properties": {
@@ -5029,6 +5133,9 @@
     },
     "stream/put": {
       "$ref": "#/$defs/Success_for_StreamPutResult"
+    },
+    "stream/reconcile": {
+      "$ref": "#/$defs/Success_for_Empty"
     },
     "stream/subscribe": {
       "$ref": "#/$defs/Success_for_Empty"

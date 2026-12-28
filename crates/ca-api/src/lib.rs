@@ -88,7 +88,7 @@ pub use tls::TlsConfig;
 /// The largest inbound WebSocket message, and so frame: 64 KiB, enough for
 /// an SDP offer with many candidates. A frame announcing more is refused
 /// at its header, before its payload is buffered.
-pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = ca_api_types::limits::MAX_MESSAGE_BYTES;
 
 /// The bounded outbound queue per connection: 1 MiB.
 pub const OUTBOUND_BUDGET_BYTES: usize = 1024 * 1024;
@@ -396,6 +396,8 @@ impl<H> Clone for AppState<H> {
 pub struct Server {
     /// The Unix socket.
     unix: std::os::unix::net::UnixListener,
+    /// Root launches also admit core on a service-owned socket.
+    core: Option<std::os::unix::net::UnixListener>,
     /// The TLS listener, if configured.
     tls: Option<tls::BoundTls>,
     /// The settings.
@@ -426,7 +428,22 @@ impl Server {
             .as_ref()
             .map(|settings| tls::bind(settings, config.owners))
             .transpose()?;
-        Ok(Self { unix, tls, config })
+        Ok(Self {
+            unix,
+            tls,
+            config,
+            core: None,
+        })
+    }
+
+    /// Bind after dropping privileges. The administrator socket keeps its
+    /// original owner, directory and peer policy.
+    pub fn bind_core(&mut self, path: &Path) -> Result<(), BindError> {
+        self.core = Some(listener::bind_unix(
+            path,
+            Owners::only(self.config.owners.drop_to),
+        )?);
+        Ok(())
     }
 
     /// The directory the daemon writes at runtime (the TLS listener's
@@ -460,6 +477,17 @@ impl Server {
     ) -> Result<(), ServeError> {
         let allowed = [self.config.owners.starting, self.config.allow_uid];
         let mut unix = listener::CheckedUnix::new(self.unix, allowed, Arc::clone(&clock))
+            .map_err(ServeError::Register)?;
+        let mut core = self
+            .core
+            .map(|socket| {
+                listener::CheckedUnix::new(
+                    socket,
+                    [self.config.owners.drop_to; 2],
+                    Arc::clone(&clock),
+                )
+            })
+            .transpose()
             .map_err(ServeError::Register)?;
         let pending = Arc::new(Semaphore::new(usize::from(MAX_PENDING_UPGRADES)));
         // Each queued connection holds one of `pending`'s permits, so the
@@ -515,6 +543,12 @@ impl Server {
         loop {
             tokio::select! {
                 (stream, peer) = unix.accept() => admission.admit(stream, peer),
+                (stream, peer) = async {
+                    match &mut core {
+                        Some(listener) => listener.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => admission.admit(stream, peer),
                 Some(tls) = authenticated.recv() => admission.serve(tls.stream, tls.body, tls.peer, tls.slot, tls.deadline),
                 () = shutdown.cancelled() => break,
             }
@@ -866,6 +900,23 @@ mod tests {
         ) -> impl Future<Output = Outcome> + Send {
             std::future::ready(Outcome::Result(serde_json::Value::Null))
         }
+    }
+
+    #[test]
+    fn binding_core_keeps_the_original_listener() {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+        let dir = std::env::temp_dir().join(format!("ca-bind-core-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mut config = state(2, false).config;
+        config.socket = dir.join("admin");
+        config.owners = Owners::only(rustix::process::getuid().as_raw());
+        let mut server = Server::bind(config).unwrap();
+        let admin = dir.join("admin").metadata().unwrap().ino();
+        let core = dir.join("core");
+        server.bind_core(&core).unwrap();
+        assert_eq!(core.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(dir.join("admin").metadata().unwrap().ino(), admin);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

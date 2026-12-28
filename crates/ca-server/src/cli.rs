@@ -46,6 +46,11 @@ pub(crate) enum Command {
         format: LogFormat,
         /// Effective log filter.
         level: String,
+        /// The supervisor's Unix control socket.
+        socket: PathBuf,
+        /// Test registry snapshot for the core crash harness.
+        #[cfg(feature = "source-fake")]
+        test_demand: Option<PathBuf>,
     },
     /// Run one camera connection; started by the supervisor, never by hand.
     #[command(hide = true)]
@@ -158,6 +163,10 @@ pub(crate) struct ServeArgs {
     /// Internal supervisor launch, with the original main PID.
     #[arg(long, hide = true)]
     pub(crate) supervisor_parent: Option<i32>,
+    /// Test-only registry fixture, read by the unprivileged core on each boot.
+    #[cfg(feature = "source-fake")]
+    #[arg(long, hide = true)]
+    pub(crate) test_demand: Option<PathBuf>,
 
     /// TOML file with the same settings, for standalone use and tests.
     #[arg(long, env = "CA_CONFIG", value_name = "PATH")]

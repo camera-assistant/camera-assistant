@@ -251,6 +251,7 @@ impl Handler for FakeHandler {
             // A result over the whole outbound budget.
             Command::MetricsGet(_) => Outcome::Result(json!({ "pad": "x".repeat(2 << 20) })),
             Command::StreamDelete(_)
+            | Command::StreamReconcile(_)
             | Command::WebrtcCandidate(_)
             | Command::SessionGet(_)
             | Command::SessionList(_)

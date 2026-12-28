@@ -268,6 +268,147 @@ fn assert_ended_whole(fetched: &Fetched, recording_id: &str, events: &[Value], r
     );
 }
 
+/// Supply only the test registry's input. The real core process opens
+/// its own socket and sends the complete snapshot.
+#[cfg(feature = "source-fake")]
+fn with_demand(test: &str, cam: &FakeCamera) -> (Daemon, SocketDir) {
+    let dir = socket_dir(test);
+    let path = dir.join("registry.json");
+    let snapshot = json!([{"id":42, "stream_id":"main", "camera_id":"front",
+        "sources":[ca_testing::source(&cam.url(),json!({}))], "prerecord_ms":10000}]);
+    std::fs::write(&path, snapshot.to_string()).unwrap();
+    let daemon = Daemon::start(
+        &[
+            "--socket",
+            dir.join("ca-server.sock").to_str().unwrap(),
+            "--log-format",
+            "json",
+            "--webrtc-udp-listen",
+            "127.0.0.1:0",
+            "--webrtc-tcp-listen",
+            "off",
+            "--test-demand",
+            path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    (daemon, dir)
+}
+
+/// A fresh supervisor has no stream definitions. Replay them with
+/// the demand, with no changes to the surviving core process.
+#[cfg(feature = "source-fake")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervisor_restart_accepts_replayed_sources_and_demand() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let cam = camera(None).await;
+    let (mut daemon, dir) = with_demand("supervisor-replay", &cam);
+    let pid = json(&daemon.first("ca-server starting"))["spans"][0]["pid"]
+        .as_i64()
+        .unwrap();
+    let socket = dir.join("ca-server.sock");
+    let mut previous = None;
+    for attempt in 0..2 {
+        daemon.wait_for("core demand reconciled");
+        let mut control = Control::connect(&socket).await;
+        let stream = control.wait_window("main", 500).await;
+        let worker = stream["sources"][0]["connection"]["worker"]["pid"]
+            .as_u64()
+            .unwrap();
+        assert_ne!(previous, Some(worker));
+        previous = Some(worker);
+        if attempt == 0 {
+            kill_process(
+                Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+                Signal::KILL,
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(daemon.terminate().0, Some(0));
+}
+
+/// The core owns stream demand. A separate recorder client still owns
+/// the recording subscription until the pipe handoff in the next step.
+#[cfg(feature = "source-fake")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn core_crash_retains_the_camera_and_recovers_recording_from_its_ring() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let cam = camera(None).await;
+    let (mut daemon, dir) = with_demand("core-ring", &cam);
+    daemon.first("supervisor ready");
+    let core = json(&daemon.first("core services ready"))["spans"][0]["pid"]
+        .as_i64()
+        .unwrap();
+    let socket = dir.join("ca-server.sock");
+    let mut control = Control::connect(&socket).await;
+    daemon.first("core demand reconciled");
+    let before = control.wait_window("main", 3000).await;
+    let worker = before["sources"][0]["connection"]["worker"]["pid"].clone();
+    // A bad second definition must not clear the already warm first ring.
+    let invalid = control
+        .send(
+            json!({"type":"stream/reconcile","stream_ids":["main","other"],
+        "definitions":[{"id":1,"stream_id":"main","camera_id":"front",
+        "sources":[ca_testing::source(&cam.url(),json!({}))],"prerecord_ms":0},
+        {"id":2,"stream_id":"other","sources":[]}]}),
+        )
+        .await;
+    assert_eq!(
+        control.result_of(invalid).await["error"]["code"],
+        "invalid_request"
+    );
+    let (id, first) = control
+        .start_recording(json!({"stream_id":"main","duration_ms":60000}))
+        .await;
+    let body = fetch_on_socket(&socket, first["url"].as_str().unwrap()).await;
+    assert_eq!(control.event(id).await["type"], "started");
+    daemon.wait_for("recording_fetched");
+    kill_process(
+        Pid::from_raw(i32::try_from(core).unwrap()).unwrap(),
+        Signal::KILL,
+    )
+    .unwrap();
+    drop(control);
+    let replacement = json(&daemon.wait_for("core services ready"))["spans"][0]["pid"]
+        .as_i64()
+        .unwrap();
+    daemon.wait_for("core demand reconciled");
+    within("old recording closes", body).await.unwrap();
+    let mut control = Control::connect(&socket).await;
+    let after = control
+        .call(json!({"type":"stream/get","stream_id":"main"}))
+        .await;
+    assert_eq!(after["sources"][0]["connection"]["worker"]["pid"], worker);
+    assert_eq!(cam.stats().connection_log().len(), 1);
+    let (id, next) = control
+        .start_recording(json!({"stream_id":"main","duration_ms":1000,"prerecord_ms":2000}))
+        .await;
+    let body = fetch_on_socket(&socket, next["url"].as_str().unwrap()).await;
+    let events = control.until_closed(id).await;
+    assert!(events[0]["prerecord_ms"].as_u64().unwrap() >= 2000);
+    assert_ended_whole(
+        &within("recovered recording", body).await.unwrap(),
+        next["recording_id"].as_str().unwrap(),
+        &events,
+        "completed",
+    );
+    std::fs::write(dir.join("registry.json"), "[]").unwrap();
+    kill_process(
+        Pid::from_raw(i32::try_from(replacement).unwrap()).unwrap(),
+        Signal::KILL,
+    )
+    .unwrap();
+    daemon.wait_for("core demand reconciled");
+    within("unclaimed camera exits", async {
+        while Path::new(&format!("/proc/{worker}")).exists() {
+            SystemClock.sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(daemon.terminate().0, Some(0));
+}
+
 /// A recording of a preloaded stream with a window starts at the newest
 /// keyframe captured at or before `prerecord_ms` ago: `started.prerecord_ms` is
 /// that keyframe's age, so at least what was asked and less than a GOP

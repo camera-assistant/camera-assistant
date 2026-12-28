@@ -32,6 +32,7 @@ use crate::cli::{Cli, Command, ServeArgs, WorkerArgs};
 mod cli;
 mod config;
 mod ctl;
+mod demand;
 mod identity;
 mod logging;
 
@@ -103,6 +104,9 @@ fn dispatch(cli: &Cli, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
             gid,
             format,
             level,
+            socket,
+            #[cfg(feature = "source-fake")]
+            test_demand,
         } => {
             follow_parent(*parent)?;
             let config = SandboxConfig {
@@ -128,7 +132,20 @@ fn dispatch(cli: &Cli, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
             );
             // Later services register their helpers here. Detection modules
             // have their own health protocol and retry policy.
-            ca_supervisor::tree::run_core(ca_supervisor::helpers::Commands::new())?;
+            // The registry will publish complete snapshots on this channel.
+            // No snapshot yet is distinct from deleting all configured cameras.
+            let (registry, demand) = tokio::sync::watch::channel(None);
+            #[cfg(feature = "source-fake")]
+            if let Some(path) = test_demand {
+                let snapshot = serde_json::from_slice(&std::fs::read(path)?)
+                    .map_err(|_| anyhow::anyhow!("invalid test demand snapshot"))?;
+                registry.send_replace(Some(snapshot));
+            }
+            ca_supervisor::tree::run_core(
+                ca_supervisor::helpers::Commands::new(),
+                demand::follow(socket.clone(), demand),
+            )?;
+            drop(registry);
             Ok(ExitCode::SUCCESS)
         }
         Command::Worker(args) => {
@@ -355,13 +372,67 @@ fn check_signal_access(
     Ok(())
 }
 
+/// The scratch image has a writable service directory beside the admin
+/// socket. For a root-only parent, use a service-private directory in /tmp.
+/// The main PID stays stable across either child's restart.
+fn core_socket(
+    socket: &std::path::Path,
+    owners: ca_supervisor::Owners,
+    parent: &str,
+) -> std::path::PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+    if owners.starting != 0 {
+        return socket.to_path_buf();
+    }
+    let uid = owners.drop_to;
+    let directory = socket
+        .parent()
+        .filter(|dir| std::fs::metadata(dir).is_ok_and(|meta| meta.uid() == uid))
+        .map_or_else(
+            || std::path::PathBuf::from(format!("/tmp/ca-core-{uid}")),
+            std::path::Path::to_path_buf,
+        );
+    let candidate = directory.join(format!("core-{parent}.sock"));
+    if candidate == socket {
+        directory.join(format!("private-{parent}.sock"))
+    } else {
+        candidate
+    }
+}
+
+/// Only the service account creates the fallback directory. Never follow
+/// a planted symlink. The listener checks owner and mode before binding.
+fn prepare_core_socket(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let dir = path.parent().context("core socket directory")?;
+    if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(dir)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error.into());
+    }
+    anyhow::ensure!(
+        dir.symlink_metadata()?.is_dir(),
+        "invalid core socket directory"
+    );
+    Ok(())
+}
+
 /// Only main keeps the launching credentials for future privileged binds.
 /// It never opens a listener or starts a runtime.
-fn start_tree(settings: &config::Settings, text: Option<&str>) -> anyhow::Result<()> {
+fn start_tree(
+    settings: &config::Settings,
+    text: Option<&str>,
+    #[cfg(feature = "source-fake")] test_demand: Option<&std::path::PathBuf>,
+) -> anyhow::Result<()> {
     check_signal_access(rustix::process::geteuid().is_root(), || {
         rustix::thread::capabilities(None).map(|sets| sets.effective)
     })?;
     let parent = std::process::id().to_string();
+    let socket = core_socket(
+        &settings.supervisor.socket,
+        settings.supervisor.owners,
+        &parent,
+    );
     let supervisor = [
         "serve".into(),
         "--supervisor-parent".into(),
@@ -379,7 +450,13 @@ fn start_tree(settings: &config::Settings, text: Option<&str>) -> anyhow::Result
         settings.sandbox.gid.to_string().into(),
         settings.log.format.name().into(),
         settings.log.level.clone().into(),
+        socket.into_os_string(),
     ];
+    #[cfg(feature = "source-fake")]
+    let core = core
+        .into_iter()
+        .chain(test_demand.map(|path| path.as_os_str().to_owned()))
+        .collect::<Vec<_>>();
     ca_supervisor::tree::run(&supervisor, &core, text.map(snapshot).transpose()?.as_ref())?;
     Ok(())
 }
@@ -400,7 +477,12 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
     let Some(parent) = args.supervisor_parent else {
         logging::install_panic_hook();
         disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
-        return start_tree(&settings, text.as_deref());
+        return start_tree(
+            &settings,
+            text.as_deref(),
+            #[cfg(feature = "source-fake")]
+            args.test_demand.as_ref(),
+        );
     };
     drop(text);
     let _process =
@@ -410,7 +492,19 @@ fn serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "ca-server starting");
     config::log_effective(&provenance, &settings.log);
 
-    let listeners = ca_supervisor::bind(&settings.supervisor).context("sockets")?;
+    let mut listeners = ca_supervisor::bind(&settings.supervisor).context("sockets")?;
+    if settings.supervisor.owners.starting == 0 {
+        let socket = core_socket(
+            &settings.supervisor.socket,
+            settings.supervisor.owners,
+            &parent.to_string(),
+        );
+        ca_sandbox::drop_privileges(&settings.sandbox)?;
+        disable_core_dumps()?;
+        follow_parent(parent)?;
+        prepare_core_socket(&socket)?;
+        listeners.api.bind_core(&socket).context("core socket")?;
+    }
     // Grant and execute the running inode even after an atomic upgrade.
     let binary = std::path::PathBuf::from("/proc/self/exe");
     // The rule is made from the descriptor the directory was checked and
@@ -500,6 +594,33 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn private_core_socket_uses_a_service_directory_only_for_root_launches() {
+        use ca_supervisor::Owners;
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = std::env::temp_dir().join(format!("ca-socket-test-{}", std::process::id()));
+        let socket = dir.join("core-1.sock");
+        prepare_core_socket(&socket).unwrap();
+        prepare_core_socket(&socket).unwrap();
+        let meta = dir.metadata().unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        assert_eq!(core_socket(&socket, Owners::only(1000), "1"), socket);
+        let service = Owners::new(0, meta.uid());
+        assert_eq!(
+            core_socket(&socket, service, "1"),
+            dir.join("private-1.sock")
+        );
+        assert_eq!(core_socket(&socket, service, "2"), dir.join("core-2.sock"));
+        let other = meta.uid() + 1;
+        assert_eq!(
+            core_socket(&socket, Owners::new(0, other), "1"),
+            std::path::PathBuf::from(format!("/tmp/ca-core-{other}/core-1.sock"))
+        );
+        std::os::unix::fs::symlink(&dir, dir.join("link")).unwrap();
+        assert!(prepare_core_socket(&dir.join("link/core.sock")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn root_must_be_able_to_signal_children_after_the_drop() {
