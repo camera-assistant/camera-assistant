@@ -49,6 +49,7 @@ mod connect;
 mod driver;
 mod gather;
 mod handler;
+pub mod helpers;
 mod hls;
 mod host_cache;
 mod live;
