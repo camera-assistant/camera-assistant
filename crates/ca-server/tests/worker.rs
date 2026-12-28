@@ -436,30 +436,35 @@ async fn one_sandboxed_worker_opens_both_camera_ports() {
     ));
     worker.run_source(&source(&main, "main")).await.unwrap();
     let mut stream = worker.attach(&source(&sub, "sub")).await.unwrap();
+    // Either channel can cross a stats tick while the other starts.
+    macro_rules! next_state {
+        ($channel:ident) => {
+            loop {
+                match $channel.next_event().await {
+                    WorkerEvent::Stats(_) => continue,
+                    event => break event,
+                }
+            }
+        };
+    }
     assert_eq!(
-        worker.next_event().await,
+        next_state!(worker),
         WorkerEvent::Report(WorkerReport::Connecting)
     );
     assert_eq!(
-        stream.next_event().await,
+        next_state!(stream),
         WorkerEvent::Report(WorkerReport::Connecting)
     );
     worker
         .send_to(&mut stream, &ca_ipc::ToWorker::ConnectGranted, &[])
         .await
         .unwrap();
-    assert!(matches!(stream.next_event().await, WorkerEvent::Tracks(_)));
-    assert_eq!(
-        stream.next_event().await,
-        WorkerEvent::Report(WorkerReport::Live)
-    );
+    assert!(matches!(next_state!(stream), WorkerEvent::Tracks(_)));
+    assert_eq!(next_state!(stream), WorkerEvent::Report(WorkerReport::Live));
     assert_eq!(main.requests(), []);
     worker.grant_connect().await.unwrap();
-    assert!(matches!(worker.next_event().await, WorkerEvent::Tracks(_)));
-    assert_eq!(
-        worker.next_event().await,
-        WorkerEvent::Report(WorkerReport::Live)
-    );
+    assert!(matches!(next_state!(worker), WorkerEvent::Tracks(_)));
+    assert_eq!(next_state!(worker), WorkerEvent::Report(WorkerReport::Live));
     worker
         .send_to(
             &mut stream,

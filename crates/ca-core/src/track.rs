@@ -3322,6 +3322,52 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_siblings_snapshot_still_leaves_video_priority_over_audio() {
+        use crate::prerecord::PrerecordShare;
+        let budget = Arc::default();
+        let mut main = PrerecordShare::new(Arc::clone(&budget));
+        let mut sub = PrerecordShare::new(budget);
+        let t0 = SystemClock.now();
+        let limits = TrackLimits {
+            prerecord_bytes: 4 * (10 + PRERECORD_FRAME_OVERHEAD),
+            ..TrackLimits::default()
+        };
+        let other = crate::source::TrackSet::with_prerecord(limits, t0, &sub);
+        let sibling = other
+            .publisher()
+            .declare(Kind::Audio, Codec::Opus { channels: 2 }, 48_000);
+        let window = Some(Duration::from_secs(10));
+        sub.set_enabled(true);
+        sibling.set_prerecord(window);
+        assert!(sibling.publish_frame(timed(t0, 0, false, 10)));
+        let _snapshot = sibling.prerecord_snapshot(t0).unwrap();
+        sibling.set_prerecord(None);
+        sub.set_enabled(false);
+
+        main.set_enabled(true);
+        let set = crate::source::TrackSet::with_prerecord(limits, t0, &main);
+        let mut publisher = set.publisher();
+        let video = publisher.declare(
+            Kind::Video,
+            Codec::H264 {
+                profile_level_id: None,
+                sps: None,
+                pps: None,
+            },
+            90_000,
+        );
+        let audio = publisher.declare(Kind::Audio, Codec::Opus { channels: 2 }, 48_000);
+        video.set_prerecord(window);
+        audio.set_prerecord(window);
+        for ms in 0..3 {
+            assert!(audio.publish_frame(timed(t0, ms, false, 10)));
+        }
+        assert!(video.publish_frame(timed(t0, 3, true, 10)));
+        assert_eq!(prerecord(&video, t0), [3]);
+        assert_eq!(prerecord(&audio, t0), [1, 2]);
+    }
+
+    #[test]
     fn an_idle_connection_releases_its_excess_when_another_window_opens() {
         use crate::prerecord::PrerecordShare;
         let t0 = SystemClock.now();

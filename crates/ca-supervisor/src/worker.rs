@@ -738,9 +738,11 @@ impl Worker {
         tokio::select! {
             biased;
             sent = tx.send_msg(message, fds) => {
-                sent?;
-                stream.channel = Some((tx, rx));
-                Ok(())
+                // Encoding and validation happen before the first socket write.
+                if matches!(sent, Ok(()) | Err(IpcError::TooLarge { .. } | IpcError::TooManyFds(_) | IpcError::Encode(_))) {
+                    stream.channel = Some((tx, rx));
+                }
+                sent
             },
             () = self.clock.sleep(CONTROL_WRITE_DEADLINE) => {
                 stream.stalled = true;
@@ -1717,6 +1719,14 @@ mod tests {
             matches!(worker.send_to(&mut stream, &grant, &[]).await, Err(IpcError::Io(err)) if err.kind() == io::ErrorKind::InvalidInput)
         );
         stream.owner = worker.relay_owner();
+        let oversized = ToWorker::Reoffer {
+            session_id: "s".into(),
+            sdp: "x".repeat(ca_ipc::MAX_MESSAGE_BYTES),
+        };
+        assert!(matches!(
+            worker.send_to(&mut stream, &oversized, &[]).await,
+            Err(IpcError::TooLarge { .. })
+        ));
         worker.send_to(&mut stream, &grant, &[]).await.unwrap();
         let received = crate::test_support::settled(
             &mut std::pin::pin!(commands.recv_msg::<ToWorker>()),

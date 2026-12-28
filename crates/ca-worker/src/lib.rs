@@ -39,7 +39,7 @@ mod test_logs;
 
 use std::collections::HashSet;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -434,6 +434,10 @@ impl Role {
                     .map_err(|_| Error::InvalidConnection)?;
                 if serving.connection.is_none() {
                     return Err(Error::InvalidConnection);
+                }
+                if serving.settings.shared_udp_fd == Some(fd.as_raw_fd()) {
+                    tracing::warn!(connection = %spec.connection_id, "attachment received the send-only viewer descriptor, refusing");
+                    return Ok(None);
                 }
                 let channel = match Channel::from_fd(fd) {
                     Ok(channel) => channel,
@@ -2271,7 +2275,7 @@ mod tests {
         reason = "test code"
     )]
 
-    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use std::os::fd::OwnedFd;
 
     use ca_core::clock::FakeClock;
     use ca_core::codec::{Codec, Kind};
@@ -6770,7 +6774,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_attachment_lost_at_the_descriptor_limit_spares_the_main_source() {
-        let config = settings();
+        let (_peer, viewer) = Channel::pair().unwrap();
+        let mut config = settings();
+        config.shared_udp_fd = Some(viewer.as_raw_fd());
         let (mut state, _reports) = serving(&config);
         state.on_run_source(&spec("fake://cam/", "null")).unwrap();
         let role = Role::Main {
@@ -6786,9 +6792,17 @@ mod tests {
         assert_eq!(role.dispatch(&mut state, decoded).await.unwrap(), None);
         let mut sub = spec("fake://cam/sub", "null");
         sub.connection_id = "other".into();
+        // Open both before dispatch so the invalid file cannot reuse the reserved number.
+        let invalid_fd = std::fs::File::open("/dev/null").unwrap().into();
+        let reserved = Decoded {
+            message: ToWorker::Attach(sub.clone()),
+            fds: vec![viewer],
+            fds_truncated: false,
+        };
+        assert_eq!(role.dispatch(&mut state, reserved).await.unwrap(), None);
         let invalid = Decoded {
             message: ToWorker::Attach(sub),
-            fds: vec![std::fs::File::open("/dev/null").unwrap().into()],
+            fds: vec![invalid_fd],
             fds_truncated: false,
         };
         assert_eq!(role.dispatch(&mut state, invalid).await.unwrap(), None);
