@@ -515,6 +515,28 @@ async fn grouped_crash_and_silence_restart_only_the_affected_camera() {
     }
     let metrics = result(call(&s, json!({"id":2,"type":"metrics/get"})).await);
     assert_eq!(metrics["worker_restarts"], 2);
+    let previous = camera_state(&s, "main", "live").await;
+    assert_eq!(previous["restarts"], 2);
+    assert!(previous["last_crash"].is_string());
+    result(call(&s, grouped("front", "late", true)).await);
+    assert_eq!(
+        camera_state(&s, "late", "live").await["pid"],
+        previous["pid"]
+    );
+    for id in ["main", "sub"] {
+        result(call(&s, grouped("front", id, false)).await);
+        camera_state(&s, id, "idle").await;
+    }
+    let late = camera_state(&s, "late", "live").await;
+    assert_eq!(late["restarts"], 2);
+    assert_eq!(late["last_crash"], previous["last_crash"]);
+    let metrics = result(call(&s, json!({"id":2,"type":"metrics/get"})).await);
+    let workers = metrics["workers"].as_object().unwrap();
+    assert_eq!(
+        workers.values().find(|w| w["pid"] == late["pid"]).unwrap()["restarts"],
+        2
+    );
+    assert_eq!(camera_state(&s, "other", "live").await["restarts"], 0);
     s.shutdown().await;
 }
 

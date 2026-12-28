@@ -2861,6 +2861,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn camera_metrics_ignore_private_retries_and_forget_removed_cameras() {
+        let s = supervisor("/bin/sh", Arc::new(SystemClock));
+        let mut command = json!({"id":1, "type":"stream/put", "stream_id":"main",
+            "sources":[{"protocol":"fake","url":"fake://cam:554/main"}]});
+        for camera in ["front", "rear", "front"] {
+            command["camera_id"] = json!(camera);
+            result(call(&s, &command.to_string()).await);
+            {
+                let mut state = s.shared.lock();
+                let snapshot = &mut state.connections.values_mut().next().unwrap().snapshot;
+                snapshot.worker = Some(crate::registry::WorkerProcess {
+                    pid: 4711,
+                    started: SystemClock.now(),
+                    memory: None,
+                });
+                snapshot.crashes = 3;
+                snapshot.last_crash = Some(SystemClock.wall_now());
+                let workers = state.workers(SystemClock.now());
+                drop(state);
+                assert_eq!(workers.values().next().unwrap().0.restarts, 0);
+            }
+            s.shared.count_crash(Some(camera));
+            let workers = s.shared.lock().workers(SystemClock.now());
+            assert_eq!(workers.values().next().unwrap().0.restarts, 1);
+        }
+        assert_eq!(s.shared.lock().worker_restarts, 3);
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_camera_only_change_rebinds_an_otherwise_identical_stream() {
         let s = supervisor("/bin/sh", Arc::new(SystemClock));
         let mut command = json!({"id":1, "type":"stream/put", "stream_id":"main",

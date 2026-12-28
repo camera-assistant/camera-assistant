@@ -45,6 +45,9 @@ is designed with.
   its source open. The last release stops that source immediately. The worker
   exits after the last source stops. Configure both streams before requesting
   them, since adding a new camera port requires a fresh sandbox.
+  `metrics/get` and `stream/get` share the camera worker’s restart history
+  while any stream remains configured for that camera. Retrying a single
+  connection leaves the process restart count unchanged.
   The streams have separate control sockets. Each has its own tracks, reconnect schedule
   and pre-record window. Only streams with pre-record enabled share the
   worker's pre-record budget, in equal parts. A detection-only stream keeps

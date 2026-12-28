@@ -91,6 +91,7 @@ impl WorkerManager {
                         Arc::clone(&camera.kill),
                         Arc::clone(&camera.idle),
                         Arc::clone(shared),
+                        id.to_owned(),
                     )),
                 );
                 camera
@@ -132,6 +133,7 @@ async fn own(
     kill: Arc<Notify>,
     idle: Arc<Notify>,
     shared: Arc<Shared>,
+    id: String,
 ) {
     let budget = shared.shutdown_budget;
     let clock = Arc::clone(&worker.clock);
@@ -175,7 +177,7 @@ async fn own(
     }
     requests.close();
     if failed {
-        shared.count_crash();
+        shared.count_crash(Some(&id));
     }
     let _status = worker.stop(budget).await;
 }

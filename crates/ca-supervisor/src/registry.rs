@@ -390,6 +390,9 @@ pub(crate) struct State {
     subscribers: Vec<Subscriber>,
     /// Worker crashes since start, over every connection.
     pub(crate) worker_restarts: u64,
+    /// Actual process failures while a camera remains configured. A private
+    /// channel retry affects the connection machine only.
+    camera_crashes: BTreeMap<String, (u32, SystemTime)>,
     /// Viewer sessions by id.
     pub(crate) sessions: BTreeMap<String, SessionEntry>,
     /// The serial of the last session opened.
@@ -604,7 +607,17 @@ impl State {
         });
         if entry.streams.is_empty() {
             tracing::info!(connection.id = id, "connection released");
-            self.connections.remove(id);
+            if let Some(camera) = self
+                .connections
+                .remove(id)
+                .and_then(|entry| entry.key.camera)
+                && !self
+                    .connections
+                    .values()
+                    .any(|other| other.key.camera.as_ref() == Some(&camera))
+            {
+                self.camera_crashes.remove(&camera);
+            }
             self.forget_stopping_recordings(id);
             // Its driver goes, and the workers' reports with it.
             self.lives_connection_released(id);
@@ -1392,6 +1405,17 @@ impl State {
         }
     }
 
+    /// Both API views report the process history, even on a new attachment.
+    fn worker_history(&self, connection: &ConnectionEntry) -> (u32, Option<SystemTime>) {
+        match &connection.key.camera {
+            Some(id) => self
+                .camera_crashes
+                .get(id)
+                .map_or((0, None), |&(count, last)| (count, Some(last))),
+            None => (connection.snapshot.crashes, connection.snapshot.last_crash),
+        }
+    }
+
     /// The running workers for `metrics/get`, by connection id, each with
     /// the probe to read its memory through once the maps are unlocked.
     pub(crate) fn workers(
@@ -1415,7 +1439,7 @@ impl State {
                     tasks: stats.map(|s| s.tasks),
                 },
                 streams: connection.streams.iter().cloned().collect(),
-                restarts: snapshot.crashes,
+                restarts: self.worker_history(connection).0,
                 sessions: stats.map_or(0, |s| s.sessions),
                 send_failures: stats.map_or(0, |s| s.send_failures),
                 relay_unbound: stats.map_or(0, |s| s.relay_unbound),
@@ -1426,7 +1450,7 @@ impl State {
                 existing.streams.sort();
                 existing.streams.dedup();
                 existing.sessions = existing.sessions.saturating_add(metrics.sessions);
-                existing.restarts = existing.restarts.max(metrics.restarts);
+                debug_assert_eq!(existing.restarts, metrics.restarts);
                 debug_assert_eq!(existing.process.uptime_ms, metrics.process.uptime_ms);
                 existing.send_failures = existing.send_failures.max(metrics.send_failures);
                 existing.relay_unbound = existing.relay_unbound.max(metrics.relay_unbound);
@@ -1456,11 +1480,12 @@ impl State {
                     backchannel: connection.and_then(source_backchannel),
                     connection: ConnectionInfo {
                         id: source.connection.clone(),
-                        worker: snapshot.and_then(|s| {
-                            s.worker.as_ref().map(|worker| WorkerInfo {
+                        worker: connection.and_then(|entry| {
+                            let (restarts, last_crash) = self.worker_history(entry);
+                            entry.snapshot.worker.as_ref().map(|worker| WorkerInfo {
                                 pid: worker.pid,
-                                restarts: s.crashes,
-                                last_crash: s.last_crash.map(rfc3339),
+                                restarts,
+                                last_crash: last_crash.map(rfc3339),
                                 pss_bytes: None,
                             })
                         }),
@@ -1715,9 +1740,23 @@ impl Shared {
     }
 
     /// Counts a worker crash for `metrics/get`.
-    pub(crate) fn count_crash(&self) {
+    pub(crate) fn count_crash(&self, camera: Option<&str>) {
         let mut state = self.lock();
         state.worker_restarts = state.worker_restarts.saturating_add(1);
+        if let Some(id) = camera
+            && state
+                .connections
+                .values()
+                .any(|entry| entry.key.camera.as_deref() == Some(id))
+        {
+            let now = self.clock.wall_now();
+            let history = state
+                .camera_crashes
+                .entry(id.to_owned())
+                .or_insert((0, now));
+            *history = (history.0.saturating_add(1), now);
+        }
+        drop(state);
     }
 
     /// Runs `task` on the maps after `delay` on the injected clock: a

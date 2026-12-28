@@ -1567,7 +1567,7 @@ impl Driver {
             self.snapshot.crashes = self.machine.crashes();
             self.snapshot.last_crash = Some(self.shared.clock.wall_now());
             if owns_process {
-                self.shared.count_crash();
+                self.shared.count_crash(None);
             }
             tracing::error!(
                 code = status.code(),
