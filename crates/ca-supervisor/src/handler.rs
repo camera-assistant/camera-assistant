@@ -331,6 +331,9 @@ impl Supervisor {
     /// Closes the sessions, stops every connection's worker within the
     /// budget and waits for the drivers.
     pub async fn shutdown(&self) {
+        self.shared
+            .manager
+            .shutdown_cameras(self.settings.shutdown_budget);
         self.close_sessions();
         let connections = std::mem::take(&mut self.shared.lock().connections);
         let count = connections.len();
@@ -529,6 +532,7 @@ impl Supervisor {
         );
         Ok(ValidatedSource {
             key: ConnectionKey {
+                camera: None,
                 target: target.clone(),
                 options: built.connection_options(),
             },
@@ -577,7 +581,15 @@ impl Supervisor {
                     .with_detail("limit", "max_streams"),
             );
         }
-        if let Some(entry) = existing.filter(|entry| unchanged(entry, put, &validated)) {
+        if let Some(entry) = existing.filter(|entry| {
+            unchanged(entry, put, &validated)
+                && entry.sources.iter().all(|source| {
+                    state
+                        .connections
+                        .get(&source.connection)
+                        .is_some_and(|c| c.key.camera == put.camera_id)
+                })
+        }) {
             // A window a full driver queue kept from a connection reaches it
             // now: the put is the same, the connection's window may not be.
             let connections: Vec<String> = entry
@@ -661,6 +673,12 @@ impl Supervisor {
             ApiError::new(ErrorCode::InvalidStreamId, err.to_string())
                 .with_detail("stream_id", put.stream_id.as_str())
         })?;
+        if let Some(camera) = &put.camera_id {
+            StreamId::new(camera).map_err(|_| {
+                ApiError::new(ErrorCode::InvalidRequest, "invalid camera_id")
+                    .with_detail("field", "camera_id")
+            })?;
+        }
         if put.sources.is_empty() {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
@@ -679,11 +697,14 @@ impl Supervisor {
             .with_detail("field", "prerecord_ms")
             .with_detail("limit", "max_prerecord_ms"));
         }
-        let validated = put
+        let mut validated = put
             .sources
             .iter()
             .map(|source| self.validate_source(&stream_id, source))
             .collect::<Result<Vec<_>, _>>()?;
+        for source in &mut validated {
+            source.key.camera.clone_from(&put.camera_id);
+        }
         Ok((stream_id, validated))
     }
 
@@ -777,7 +798,11 @@ impl Supervisor {
         );
         let spec = driver_spec(&id, source);
         let config = ConnectionConfig {
-            linger: self.settings.linger,
+            linger: if source.key.camera.is_some() {
+                Duration::ZERO
+            } else {
+                self.settings.linger
+            },
             ..ConnectionConfig::default()
         };
         let span = tracing::info_span!("connection", connection.id = %id, source = %source.target);
@@ -1995,7 +2020,10 @@ fn driver_spec(id: &str, source: &ValidatedSource) -> DriverSpec {
 /// streams.
 fn switchable(state: &State, id: &str, source: &ValidatedSource) -> bool {
     state.connections.get(id).is_some_and(|entry| {
-        !entry.key.target.signaled() && !source.target.signaled() && entry.port == source.port()
+        entry.key.camera == source.key.camera
+            && !entry.key.target.signaled()
+            && !source.target.signaled()
+            && entry.port == source.port()
     })
 }
 
@@ -2806,8 +2834,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_camera_sandbox_includes_its_idle_stream_ports_and_excludes_other_cameras() {
+        let mut config = settings(PathBuf::from("/nonexistent/ca-server.sock"));
+        config.limits.max_streams = 3;
+        let s = Supervisor::new(config, environment("/bin/sh"), Arc::new(SystemClock));
+        for (id, camera, port) in [
+            ("main", "front", 554),
+            ("sub", "front", 8554),
+            ("other", "rear", 9000),
+        ] {
+            let command = json!({"id":1, "type":"stream/put", "stream_id":id, "camera_id":camera,
+                "sources":[{"protocol":"fake","url":format!("fake://cam:{port}/{id}")}]});
+            result(call(&s, &command.to_string()).await);
+        }
+        {
+            let state = s.shared.lock();
+            for (stream, camera, ports) in [
+                ("main", "front", vec![554, 8554]),
+                ("other", "rear", vec![9000]),
+            ] {
+                let connection = &state.streams[stream].sources[0].connection;
+                assert_eq!(
+                    state.camera_ports(connection),
+                    Some((camera.to_owned(), ports))
+                );
+            }
+        }
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn camera_metrics_ignore_private_retries_and_forget_removed_cameras() {
+        let s = supervisor("/bin/sh", Arc::new(SystemClock));
+        let mut command = json!({"id":1, "type":"stream/put", "stream_id":"main",
+            "sources":[{"protocol":"fake","url":"fake://cam:554/main"}]});
+        for camera in ["front", "rear", "front"] {
+            command["camera_id"] = json!(camera);
+            result(call(&s, &command.to_string()).await);
+            {
+                let mut state = s.shared.lock();
+                let snapshot = &mut state.connections.values_mut().next().unwrap().snapshot;
+                snapshot.worker = Some(crate::registry::WorkerProcess {
+                    pid: 4711,
+                    started: SystemClock.now(),
+                    memory: None,
+                });
+                snapshot.crashes = 3;
+                snapshot.last_crash = Some(SystemClock.wall_now());
+                let workers = state.workers(SystemClock.now());
+                drop(state);
+                assert_eq!(workers.values().next().unwrap().0.restarts, 0);
+            }
+            s.shared.count_crash(Some(camera));
+            let workers = s.shared.lock().workers(SystemClock.now());
+            assert_eq!(workers.values().next().unwrap().0.restarts, 1);
+        }
+        assert_eq!(s.shared.lock().worker_restarts, 3);
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_camera_only_change_rebinds_an_otherwise_identical_stream() {
+        let s = supervisor("/bin/sh", Arc::new(SystemClock));
+        let mut command = json!({"id":1, "type":"stream/put", "stream_id":"main",
+            "sources":[{"protocol":"fake","url":"fake://cam:554/main"}]});
+        for camera in [Some("front"), Some("rear"), None] {
+            command["camera_id"] = json!(camera);
+            result(call(&s, &command.to_string()).await);
+            let state = s.shared.lock();
+            let connection = &state.streams["main"].sources[0].connection;
+            assert_eq!(state.connections[connection].key.camera.as_deref(), camera);
+            assert_eq!(state.connections.len(), 1);
+        }
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn stream_put_validates_and_enforces_the_limit() {
         let s = supervisor("/bin/sh", Arc::new(SystemClock));
+        let bad_camera = json!({"id":1, "type":"stream/put", "camera_id":"bad id!",
+            "stream_id":"a", "sources":[{"protocol":"fake","url":"fake://cam/"}]});
+        let err = error(call(&s, &bad_camera.to_string()).await);
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert_eq!(err.details["field"], "camera_id");
         let err = error(call(&s, &put("bad id!", "fake://cam/", false)).await);
         assert_eq!(err.code, ErrorCode::InvalidStreamId);
         assert_eq!(err.details["stream_id"], "bad id!");
@@ -3512,6 +3621,74 @@ pub(crate) mod tests {
                     clock.advance(Duration::from_millis(200));
                 }
             }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn camera_put(preload: bool) -> String {
+        let mut command: Value =
+            serde_json::from_str(&put("front", "fake://127.0.0.1:1/", preload)).unwrap();
+        command["camera_id"] = json!("door");
+        command.to_string()
+    }
+
+    #[tokio::test]
+    async fn camera_exit_before_ready_updates_connection_and_process_health() {
+        let s = supervisor("/usr/bin/true", Arc::new(SystemClock));
+        let mut events = subscription(call(&s, r#"{"id":1,"type":"stream/subscribe"}"#).await);
+        result(call(&s, &camera_put(true)).await);
+        for expected in ["idle", "connecting", "restarting"] {
+            assert_eq!(next(&mut events).await["state"], expected);
+        }
+        {
+            let state = s.shared.lock();
+            let snapshot = &state.connections.values().next().unwrap().snapshot;
+            assert_eq!(snapshot.crashes, 1);
+            assert!(snapshot.last_crash.is_some());
+            assert_eq!(state.worker_restarts, 1);
+        }
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_camera_startup_reaps_the_child_without_waiting_for_ready() {
+        let dir = private_dir("cancel-camera");
+        let binary = blocking_worker(&dir);
+        let marker = dir.join("pid");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let s = supervisor(&binary, Arc::new(SystemClock));
+        for shutdown in [false, true] {
+            result(call(&s, &camera_put(true)).await);
+            let deadline = SystemClock.now() + Duration::from_secs(3);
+            let pid = loop {
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                {
+                    break pid;
+                }
+                assert!(SystemClock.now() < deadline);
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            };
+            std::fs::remove_file(&marker).unwrap();
+            if shutdown {
+                s.shutdown().await;
+            } else {
+                result(call(&s, &camera_put(false)).await);
+            }
+            let proc = PathBuf::from(format!("/proc/{pid}"));
+            while proc.exists() {
+                assert!(SystemClock.now() < deadline, "camera child still alive");
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(s.shared.lock().worker_restarts, 0);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

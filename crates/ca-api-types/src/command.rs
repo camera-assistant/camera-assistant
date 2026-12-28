@@ -112,6 +112,10 @@ pub struct StreamPut {
     /// The stream, `^[A-Za-z0-9._-]{1,128}$`.
     #[cfg_attr(feature = "schema", schemars(regex(pattern = ID_PATTERN)))]
     pub stream_id: String,
+    /// Streams of one camera share its worker. Omit for an independent worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = ID_PATTERN)))]
+    pub camera_id: Option<String>,
     /// The sources, in order; the first that provides a kind wins.
     #[cfg_attr(feature = "schema", schemars(length(min = 1, max = MAX_SOURCES)))]
     pub sources: Vec<SourceSpec>,
@@ -1000,6 +1004,9 @@ fn check_limits(command: &Command) -> Result<(), ApiError> {
     match command {
         Command::StreamPut(put) => {
             cap_stream_id(&put.stream_id)?;
+            if let Some(camera) = &put.camera_id {
+                cap_chars("camera_id", camera, MAX_ID_CHARS)?;
+            }
             cap_items("sources", put.sources.len(), MAX_SOURCES)?;
             for source in &put.sources {
                 cap_chars(
@@ -1376,6 +1383,22 @@ mod tests {
     }
 
     #[test]
+    fn stream_put_accepts_a_bounded_camera_id() {
+        let command = |camera: &str| {
+            serde_json::json!({
+                "id": 1, "type": "stream/put", "camera_id": camera,
+                "stream_id": "front-main", "sources": [{"protocol":"webrtc"}]
+            })
+            .to_string()
+        };
+        let_assert!(Command::StreamPut(put) = parse_command(&command("front")).unwrap());
+        assert_eq!(put.camera_id.as_deref(), Some("front"));
+        let_assert!(Err(err) = parse_command(&command(&"x".repeat(MAX_ID_CHARS + 1))));
+        assert_eq!(err.error.code, ErrorCode::InvalidRequest);
+        assert_eq!(err.error.details["field"], "camera_id");
+    }
+
+    #[test]
     fn the_fields_a_command_leaves_out_take_their_defaults() {
         let minimal = parse_command(
             r#"{"id":1,"type":"stream/put","stream_id":"x","sources":[{"protocol":"webrtc"}]}"#,
@@ -1383,7 +1406,8 @@ mod tests {
         .unwrap();
         let_assert!(Command::StreamPut(minimal) = minimal);
         assert!(
-            !minimal.preload
+            minimal.camera_id.is_none()
+                && !minimal.preload
                 && minimal.audio == AudioMode::Auto
                 && minimal.orientation == Orientation::NoTransform
                 && minimal.sources[0].options()["data_channel"].is_null()

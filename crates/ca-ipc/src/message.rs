@@ -195,6 +195,9 @@ pub enum ToWorker {
     /// What the supervisor answers a signaled source's signaling
     /// ([`ToSupervisor::Signal`]) with: the control-API client's relay.
     Signal(SignalCommand),
+    /// Reserve the inherited channel for camera control. Every source,
+    /// including the first, will use its own attached channel.
+    Camera,
 }
 
 impl ToWorker {
@@ -204,6 +207,7 @@ impl ToWorker {
         match self {
             Self::RunSource(_) => "run_source",
             Self::Attach(_) => "attach",
+            Self::Camera => "camera",
             Self::ConnectGranted => "connect_granted",
             Self::Shutdown { .. } => "shutdown",
             Self::Sockets => "sockets",
@@ -1662,6 +1666,7 @@ mod tests {
         vec![
             (ToWorker::RunSource(source.clone()), "run_source"),
             (ToWorker::Attach(source.clone()), "attach"),
+            (ToWorker::Camera, "camera"),
             (ToWorker::ConnectGranted, "connect_granted"),
             (ToWorker::Shutdown { deadline_ms: 1 }, "shutdown"),
             (ToWorker::Sockets, "sockets"),

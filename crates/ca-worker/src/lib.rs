@@ -37,7 +37,7 @@ mod talkback;
 #[cfg(test)]
 mod test_logs;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::sync::Arc;
@@ -297,33 +297,61 @@ pub async fn serve(
         },
     );
     tokio::pin!(main);
-    let mut ids = HashSet::new();
+    // One running source and at most one replacement per id. The driver's
+    // stop budget can expire before the old source finishes joining.
+    let mut active = HashMap::<String, Option<Attachment>>::new();
     let mut streams = FuturesUnordered::new();
     let result = loop {
-        tokio::select! {
+        let request = tokio::select! {
             result = &mut main => break result,
-            Some((spec, channel)) = requests.recv() => {
-                let id = spec.connection_id.clone();
-                if !ids.insert(id.clone()) {
-                    tracing::warn!(connection = %id, "duplicate camera connection refused");
+            Some(request) = requests.recv() => {
+                let id = &request.spec.connection_id;
+                if let Some(waiting) = active.get_mut(id) {
+                    if request.camera_control {
+                        tracing::info!(connection = %id, "waiting for previous camera connection to finish");
+                        *waiting = Some(request);
+                    } else {
+                        tracing::warn!(connection = %id, "duplicate camera connection refused");
+                    }
                     continue;
                 }
-                let stream = serve_connection(channel, Arc::clone(&registries), Arc::clone(&clock),
-                    settings, Arc::clone(&budget), Role::Stream { spec, shutdown: shutdown.clone() });
-                streams.push(async move {
-                    let result = stream.await;
-                    (id, result)
-                });
+                request
             }
             Some((id, result)) = streams.next() => {
-                ids.remove(&id);
                 match result {
                     Ok(reason) => tracing::info!(connection = %id, ?reason, "camera connection ended"),
                     Err(error) => tracing::warn!(connection = %id, %error, "camera connection failed"),
                 }
+                let Some(Some(next)) = active.remove(&id) else { continue };
+                next
             }
-        }
+        };
+        let Attachment {
+            spec,
+            channel,
+            sessions,
+            ..
+        } = request;
+        let id = spec.connection_id.clone();
+        active.insert(id.clone(), None);
+        let stream = serve_connection(
+            channel,
+            Arc::clone(&registries),
+            Arc::clone(&clock),
+            settings,
+            Arc::clone(&budget),
+            Role::Stream {
+                spec,
+                sessions,
+                shutdown: shutdown.clone(),
+            },
+        );
+        streams.push(async move {
+            let result = stream.await;
+            (id, result)
+        });
     };
+    drop(active);
     // The main channel has broadcast shutdown or dropped the sender on
     // EOF. Drain the remaining connections so their recordings can finish.
     let remaining = shutdown.borrow().map_or(Duration::from_secs(1), |by| {
@@ -366,6 +394,18 @@ struct CameraLimits {
     recordings: Arc<tokio::sync::Semaphore>,
 }
 
+/// An attachment received on the inherited control socket.
+struct Attachment {
+    /// Identifies the source whose previous runner must exit first.
+    spec: SourceSpec,
+    /// Commands and reports for this attachment only.
+    channel: Channel,
+    /// The stream's branch of the shared viewer router.
+    sessions: Option<Box<SessionManager>>,
+    /// Only the camera driver may renew demand for an id during teardown.
+    camera_control: bool,
+}
+
 /// Only the inherited socket can add connections and stop the worker.
 enum Role {
     /// Process control plus the original single-stream protocol.
@@ -373,7 +413,7 @@ enum Role {
         /// Passed once, with Ready.
         memory: Option<OwnedFd>,
         /// New connections for the camera loop.
-        attach: mpsc::Sender<(SourceSpec, Channel)>,
+        attach: mpsc::Sender<Attachment>,
         /// Broadcast before starting local teardown.
         stop: watch::Sender<Option<Instant>>,
     },
@@ -381,6 +421,8 @@ enum Role {
     Stream {
         /// Starts without a second `Ready` or `RunSource`.
         spec: SourceSpec,
+        /// The camera router with this connection’s own viewer sessions.
+        sessions: Option<Box<SessionManager>>,
         /// Parent deadline, or channel closure on supervisor loss.
         shutdown: watch::Receiver<Option<Instant>>,
     },
@@ -390,7 +432,13 @@ impl Role {
     /// Announces process readiness once, or starts the attached stream.
     async fn start(&mut self, serving: &mut Serving<'_>) -> Result<(), Error> {
         match self {
-            Self::Stream { spec, .. } => return serving.on_run_source(spec),
+            Self::Stream { spec, sessions, .. } => {
+                if let Some(mut manager) = sessions.take() {
+                    manager.route_events(serving.session_tx.clone());
+                    serving.sessions = Some(*manager);
+                }
+                return serving.on_run_source(spec);
+            }
             Self::Main { memory, .. } => {
                 let fds: Vec<BorrowedFd<'_>> = memory.iter().map(AsFd::as_fd).collect();
                 serving
@@ -419,6 +467,13 @@ impl Role {
         decoded: Decoded<ToWorker>,
     ) -> Result<Option<ExitReason>, Error> {
         match (self, &decoded.message) {
+            (Self::Main { .. }, ToWorker::Camera) if serving.connection.is_none() => {
+                serving.camera_control = true;
+                return Ok(None);
+            }
+            (Self::Main { .. }, ToWorker::RunSource(_)) if serving.camera_control => {
+                return Err(Error::InvalidConnection);
+            }
             (Self::Main { attach, .. }, ToWorker::Attach(spec)) => {
                 if decoded.fds_truncated {
                     tracing::warn!(connection = %spec.connection_id, "attachment lost its socket at the descriptor limit, refusing");
@@ -432,7 +487,7 @@ impl Role {
                     .fds
                     .try_into()
                     .map_err(|_| Error::InvalidConnection)?;
-                if serving.connection.is_none() {
+                if !serving.camera_control && serving.connection.is_none() {
                     return Err(Error::InvalidConnection);
                 }
                 if serving.settings.shared_udp_fd == Some(fd.as_raw_fd()) {
@@ -447,7 +502,12 @@ impl Role {
                     }
                 };
                 attach
-                    .send((spec.clone(), channel))
+                    .send(Attachment {
+                        spec: spec.clone(),
+                        channel,
+                        sessions: serving.sessions.as_ref().map(SessionManager::branch),
+                        camera_control: serving.camera_control,
+                    })
                     .await
                     .map_err(|_| Error::InvalidConnection)?;
                 return Ok(None);
@@ -459,12 +519,12 @@ impl Role {
                         .unwrap_or(now),
                 ));
             }
-            (Self::Stream { .. }, ToWorker::OpenSession(spec)) => {
+            (Self::Stream { .. }, ToWorker::OpenSession(spec)) if serving.sessions.is_none() => {
                 refuse_session(
                     &mut serving.tx,
                     spec.session_id.clone(),
                     "operation_unsupported",
-                    "WebRTC viewer sessions require the primary connection",
+                    "the camera worker has no viewer sockets",
                 )
                 .await?;
                 return Ok(None);
@@ -529,6 +589,7 @@ async fn serve_connection(
     let (probes, probe_asks) = ProbeGate::closed();
     let (signaling, signal_rx) = WorkerSignaling::new();
     let mut serving = Serving {
+        camera_control: false,
         share: PrerecordShare::new(Arc::clone(&budget.prerecord)),
         slots: Arc::clone(&budget.recordings),
         connection: None,
@@ -673,6 +734,8 @@ impl Reports {
 
 /// What `serve` keeps between control messages.
 struct Serving<'a> {
+    /// The inherited socket owns no source in camera mode.
+    camera_control: bool,
     /// This channel's identity once its first source starts.
     connection: Option<String>,
     /// Counts this connection once regardless of tracks or standbys.
@@ -885,7 +948,7 @@ impl Serving<'_> {
         fds: Vec<OwnedFd>,
     ) -> Result<Option<ExitReason>, Error> {
         match message {
-            ToWorker::Attach(_) => return Err(Error::InvalidConnection),
+            ToWorker::Camera | ToWorker::Attach(_) => return Err(Error::InvalidConnection),
             ToWorker::RunSource(spec) => self.on_run_source(&spec)?,
             ToWorker::ConnectGranted => self.on_connect_granted(),
             ToWorker::SwitchSource(spec) => self.on_switch_source(&spec).await?,
@@ -5276,6 +5339,53 @@ mod tests {
     /// and the session manager on the first ones, with its sessions, goes
     /// on as it was.
     #[tokio::test]
+    async fn attached_viewer_gets_its_answer_on_its_own_channel() {
+        let mut h = start_with(echo_registries());
+        h.next().await;
+        let (_demux, _) = live_echo_session(&mut h).await;
+        let (channel, fd) = Channel::pair().unwrap();
+        let mut source = spec("fake://cam/sub", "null");
+        source.connection_id = "sub".into();
+        h.tx.send_msg(&ToWorker::Attach(source), &[fd.as_fd()])
+            .await
+            .unwrap();
+        drop(fd);
+        let (mut tx, mut rx) = channel.split();
+        assert!(within(rx.recv()).await.unwrap().is_some());
+        tx.send_msg(&ToWorker::ConnectGranted, &[]).await.unwrap();
+        let mut viewer = session_spec("sub-viewer");
+        viewer.offer = "v=0".into();
+        tx.send_msg(&ToWorker::OpenSession(viewer), &[])
+            .await
+            .unwrap();
+        let (id, event) = within(async {
+            loop {
+                if let ToSupervisor::Session { session_id, event } =
+                    rx.recv_msg::<ToSupervisor>().await.unwrap().unwrap().0
+                {
+                    break (session_id, event);
+                }
+            }
+        })
+        .await;
+        assert_eq!(id, "sub-viewer");
+        assert_eq!(
+            event,
+            SessionEvent::Answer {
+                sdp: ECHO_ANSWER.into(),
+                talkback: None
+            }
+        );
+        h.tx.send_msg(&ToWorker::Shutdown { deadline_ms: 1000 }, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            ended(h.worker).await.unwrap().unwrap(),
+            ExitReason::Shutdown
+        );
+    }
+
+    #[tokio::test]
     async fn a_second_sockets_message_is_refused_and_the_first_sockets_stay_in_use() {
         let (logs, _guard) = Logs::capture();
         let mut h = start_with(echo_registries());
@@ -5784,6 +5894,7 @@ mod tests {
         let (runner_tx, runner_rx) = mpsc::channel(64);
         let (standby_tx, standby_rx) = mpsc::channel(64);
         let serving = Serving {
+            camera_control: false,
             share: PrerecordShare::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(
                 settings.recording.max_recordings,
@@ -6773,6 +6884,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_running_main_source_cannot_enable_camera_reattachments() {
+        let mut h = start();
+        h.next().await;
+        h.tx.send_msg(&ToWorker::RunSource(spec("fake://cam/", "null")), &[])
+            .await
+            .unwrap();
+        until_live(&mut h).await;
+        h.tx.send_msg(&ToWorker::Camera, &[]).await.unwrap();
+        assert!(matches!(
+            ended(h.worker).await.unwrap(),
+            Err(Error::InvalidConnection)
+        ));
+    }
+
+    #[tokio::test]
+    async fn camera_control_cannot_become_a_permanent_source() {
+        let mut h = start();
+        h.next().await;
+        h.tx.send_msg(&ToWorker::Camera, &[]).await.unwrap();
+        h.tx.send_msg(&ToWorker::RunSource(spec("fake://cam/", "null")), &[])
+            .await
+            .unwrap();
+        assert!(matches!(
+            ended(h.worker).await.unwrap(),
+            Err(Error::InvalidConnection)
+        ));
+    }
+
+    #[tokio::test]
     async fn an_attachment_lost_at_the_descriptor_limit_spares_the_main_source() {
         let (_peer, viewer) = Channel::pair().unwrap();
         let mut config = settings();
@@ -6864,6 +7004,57 @@ mod tests {
         }
         finish_attachments(&mut streams, &FakeClock::default(), Duration::from_secs(1)).await;
         assert_eq!(streams.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn renewed_camera_demand_waits_for_teardown_without_blocking_a_sibling() {
+        async fn attach(h: &mut Harness, id: &str, url: &str) -> (Sender, Receiver) {
+            let (channel, fd) = Channel::pair().unwrap();
+            let mut source = spec(url, "null");
+            source.connection_id = id.into();
+            h.tx.send_msg(&ToWorker::Attach(source), &[fd.as_fd()])
+                .await
+                .unwrap();
+            channel.split()
+        }
+
+        let (mut h, cancelled, released) = stubborn_worker();
+        h.next().await;
+        h.tx.send_msg(&ToWorker::Camera, &[]).await.unwrap();
+        let (mut old, mut reports) = attach(&mut h, "main", "stubborn://cam/").await;
+        assert!(within(reports.recv()).await.unwrap().is_some());
+        old.send_msg(&ToWorker::ConnectGranted, &[]).await.unwrap();
+        while !matches!(
+            within(reports.recv_msg::<ToSupervisor>())
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            ToSupervisor::SourceState(SourceState::Live)
+        ) {}
+        old.send_msg(&ToWorker::Shutdown { deadline_ms: 100 }, &[])
+            .await
+            .unwrap();
+        within(cancelled.notified()).await;
+        let (_new, mut replacement) = attach(&mut h, "main", "fake://cam/").await;
+        let (_sub, mut sibling) = attach(&mut h, "sub", "fake://cam/sub").await;
+        assert!(within(sibling.recv()).await.unwrap().is_some());
+        tokio::select! {
+            biased;
+            result = replacement.recv() => panic!("premature replacement or refusal: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        h.clock.advance(Duration::from_millis(100));
+        assert!(within(reports.recv()).await.unwrap().is_none());
+        assert!(within(replacement.recv()).await.unwrap().is_some());
+        assert_eq!(Arc::strong_count(&released), 2);
+        h.tx.send_msg(&ToWorker::Shutdown { deadline_ms: 1000 }, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            ended(h.worker).await.unwrap().unwrap(),
+            ExitReason::Shutdown
+        );
     }
 
     #[tokio::test]

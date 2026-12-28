@@ -20,6 +20,8 @@
 //! write fails at once, and kills the worker, whose exit runs the crash
 //! path. Whoever sends to a worker is thus held up by at most the deadline.
 
+mod camera;
+
 use std::io;
 use std::net::UdpSocket;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -202,6 +204,8 @@ pub enum SpawnError {
 /// Starts and stops workers.
 #[derive(Debug)]
 pub struct WorkerManager {
+    /// Shared camera processes, indexed by explicit camera id.
+    cameras: camera::Pool,
     /// How workers are started.
     config: WorkerConfig,
     /// The clock every worker's write deadline and stop budget run on.
@@ -217,12 +221,9 @@ pub struct WorkerManager {
 impl WorkerManager {
     /// A manager starting workers as `config` says, handing each `udp`,
     /// their write deadlines and stop budgets running on `clock`.
-    pub const fn new(
-        config: WorkerConfig,
-        udp: Option<Arc<UdpSocket>>,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
+    pub fn new(config: WorkerConfig, udp: Option<Arc<UdpSocket>>, clock: Arc<dyn Clock>) -> Self {
         Self {
+            cameras: camera::Pool::default(),
             config,
             clock,
             udp,
@@ -319,7 +320,7 @@ impl WorkerManager {
         tracing::info!(pid, connect_ports = ?connect_ports, "worker spawned");
         Ok(Worker {
             pid,
-            child,
+            child: Lifetime::Process(child),
             control,
             stalled: false,
             clock: Arc::clone(&self.clock),
@@ -600,7 +601,7 @@ pub struct Worker {
     /// The process id.
     pid: u32,
     /// The process.
-    child: Child,
+    child: Lifetime,
     /// The sending half of the control channel, written only through
     /// [`Worker::send`].
     control: Sender,
@@ -627,6 +628,15 @@ pub struct Worker {
     killed: bool,
 }
 
+/// A standalone worker or a single independently stoppable camera source.
+#[derive(Debug)]
+enum Lifetime {
+    /// The process owner reaps its child.
+    Process(Child),
+    /// A stream keeps the camera alive until it closes.
+    Stream(Arc<camera::Camera>),
+}
+
 /// A cancelled write may have left a partial frame on the inherited socket.
 struct ControlWrite<'a> {
     /// Owner of the inherited socket.
@@ -639,7 +649,7 @@ impl Drop for ControlWrite<'_> {
     fn drop(&mut self) {
         if self.pending {
             self.worker.stalled = true;
-            self.worker.kill("control write cancelled");
+            self.worker.retire_control("control write cancelled");
         }
     }
 }
@@ -708,7 +718,7 @@ impl Worker {
                     deadline_ms,
                     "worker took no control message within the deadline; its channel is given up on"
                 );
-                guard.worker.kill("control write timed out");
+                guard.worker.retire_control("control write timed out");
                 Err(IpcError::Stalled { deadline_ms })
             }
         }
@@ -1007,13 +1017,30 @@ impl Worker {
     /// The next event: a relayed message, or the exit. After `Exited`, every
     /// call returns `Exited` again.
     pub async fn next_event(&mut self) -> WorkerEvent {
+        let Lifetime::Process(child) = &mut self.child else {
+            return match self.events.recv().await {
+                None | Some(WorkerEvent::ChannelClosed | WorkerEvent::ChannelError(_)) => {
+                    WorkerEvent::Exited(ExitStatus::default())
+                }
+                Some(event) => event,
+            };
+        };
         tokio::select! {
             biased;
             Some(event) = self.events.recv() => event,
-            status = self.child.wait() => match status {
+            status = child.wait() => match status {
                 Ok(status) => WorkerEvent::Exited(status),
                 Err(err) => WorkerEvent::ChannelError(format!("waiting for the worker: {err}")),
             },
+        }
+    }
+
+    /// A partial frame invalidates only the socket it was written on.
+    /// Ending the relay wakes the driver, which then drops the sending half.
+    fn retire_control(&mut self, reason: &'static str) {
+        match self.child {
+            Lifetime::Process(_) => self.kill(reason),
+            Lifetime::Stream(_) => self.reader.abort(),
         }
     }
 
@@ -1028,7 +1055,26 @@ impl Worker {
         self.killed = true;
         tracing::warn!(pid = self.pid, reason, "worker killed");
         // Fails only for a process already reaped, whose exit is there.
-        let _already_gone = self.child.start_kill();
+        match &mut self.child {
+            Lifetime::Process(child) => {
+                let _already_gone = child.start_kill();
+            }
+            Lifetime::Stream(camera) => camera.kill(),
+        }
+    }
+
+    /// Only a standalone driver owns the process crash counter.
+    pub(crate) fn owns_process(&self) -> bool {
+        matches!(self.child, Lifetime::Process(_))
+    }
+
+    /// A stream stops at EOF. Its final reports must drain for the peer to close.
+    async fn wait_exit(&mut self) -> io::Result<ExitStatus> {
+        if let Lifetime::Process(child) = &mut self.child {
+            return child.wait().await;
+        }
+        while self.events.recv().await.is_some() {}
+        Ok(ExitStatus::default())
     }
 
     /// Asks the worker to shut down within `budget`, then kills it if it is
@@ -1052,18 +1098,28 @@ impl Worker {
                         "worker unreachable for shutdown; killed unless it exits within the budget"
                     );
                 }
-                self.child.wait().await
+                self.wait_exit().await
             } => status,
             () = over => {
-                tracing::warn!(pid = self.pid, budget_ms = deadline_ms, "worker missed the shutdown budget; killing");
-                let _already_gone = self.child.start_kill();
-                self.child.wait().await
+                if let Lifetime::Process(child) = &mut self.child {
+                    tracing::warn!(pid = self.pid, budget_ms = deadline_ms, "worker missed the shutdown budget; killing");
+                    let _already_gone = child.start_kill();
+                    child.wait().await
+                } else {
+                    tracing::warn!(pid, budget_ms = deadline_ms, "source shutdown timed out, closing its channel");
+                    Ok(ExitStatus::default())
+                }
             }
         };
         self.reader.abort();
         match status {
             Ok(status) => {
-                tracing::info!(pid = self.pid, code = status.code(), "worker exited");
+                match self.child {
+                    Lifetime::Process(_) => {
+                        tracing::info!(pid = self.pid, code = status.code(), "worker exited");
+                    }
+                    Lifetime::Stream(_) => tracing::info!(pid, "camera source channel retired"),
+                }
                 status
             }
             Err(err) => {

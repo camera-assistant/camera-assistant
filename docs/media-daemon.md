@@ -38,15 +38,23 @@ is designed with.
   never held for a whole frame. Every queue is bounded by age. Keyframes
   are requested from the camera instead of replaying old ones. The target
   is glass-to-glass p50 under 300 ms on LAN.
-- **Isolated.** The supervisor currently starts one sandboxed worker per
-  connection. A worker can also run additional streams from the same camera
-  on separate control sockets. Each has its own tracks, reconnect schedule
+- **Isolated.** On `stream/put`, give the main stream and substream distinct
+  `stream_id` values and the same optional `camera_id` to share a sandboxed
+  worker. Without a camera ID each connection keeps its own worker and linger.
+  For grouped streams, preload, a viewer, a live output or a recording keeps
+  its source open. The last release stops that source immediately. The worker
+  exits after the last source stops. Configure both streams before requesting
+  them, since adding a new camera port requires a fresh sandbox.
+  `metrics/get` and `stream/get` share the camera worker’s restart history
+  while any stream remains configured for that camera. Retrying a single
+  connection leaves the process restart count unchanged.
+  The streams have separate control sockets. Each has its own tracks, reconnect schedule
   and pre-record window. Only streams with pre-record enabled share the
   worker's pre-record budget, in equal parts. A detection-only stream keeps
   its live GOP cache without taking a pre-record share. All connections
-  share the worker's recording limit. Attached connections support recording
-  and live output pipes. WebRTC viewer sessions use the primary connection,
-  which owns the shared UDP socket and ICE router.
+  share the worker's recording limit, UDP socket and ICE router. The
+  `stream_id` in `webrtc/offer` selects the viewer's tracks. A viewer stays
+  on that stream until the client closes the session.
 - **Least privilege by default.** The container image starts unprivileged
   and needs no capability. On a root launch only main keeps root so a new
   supervisor can bind the same sockets. Both children drop privileges before

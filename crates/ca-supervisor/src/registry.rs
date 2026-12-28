@@ -249,6 +249,8 @@ impl fmt::Debug for SourceTarget {
 /// and the option names only.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ConnectionKey {
+    /// An explicit camera groups independently demanded source connections.
+    pub(crate) camera: Option<String>,
     /// The URL, credentials included, or the signaled source's protocol
     /// and stream.
     pub(crate) target: SourceTarget,
@@ -263,8 +265,11 @@ impl fmt::Debug for ConnectionKey {
             .as_object()
             .map(|fields| fields.keys().map(String::as_str).collect())
             .unwrap_or_default();
-        f.debug_struct("ConnectionKey")
-            .field("target", &self.target)
+        let mut key = f.debug_struct("ConnectionKey");
+        if let Some(camera) = &self.camera {
+            key.field("camera", camera);
+        }
+        key.field("target", &self.target)
             .field("options", &names)
             .finish()
     }
@@ -385,6 +390,9 @@ pub(crate) struct State {
     subscribers: Vec<Subscriber>,
     /// Worker crashes since start, over every connection.
     pub(crate) worker_restarts: u64,
+    /// Actual process failures while a camera remains configured. A private
+    /// channel retry affects the connection machine only.
+    camera_crashes: BTreeMap<String, (u32, SystemTime)>,
     /// Viewer sessions by id.
     pub(crate) sessions: BTreeMap<String, SessionEntry>,
     /// The serial of the last session opened.
@@ -419,6 +427,19 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// The sandbox may connect to all configured ports of this camera,
+    /// including idle sources, and no ports belonging only to other cameras.
+    pub(crate) fn camera_ports(&self, connection: &str) -> Option<(String, Vec<u16>)> {
+        let id = self.connections.get(connection)?.key.camera.as_ref()?;
+        let ports = self
+            .connections
+            .values()
+            .filter(|other| other.key.camera.as_ref() == Some(id))
+            .filter_map(|other| other.port)
+            .collect::<BTreeSet<_>>();
+        Some((id.clone(), ports.into_iter().collect()))
+    }
+
     /// The connection a source spec is shared by, if one exists.
     pub(crate) fn connection_for(&self, key: &ConnectionKey) -> Option<String> {
         self.connections
@@ -586,7 +607,17 @@ impl State {
         });
         if entry.streams.is_empty() {
             tracing::info!(connection.id = id, "connection released");
-            self.connections.remove(id);
+            if let Some(camera) = self
+                .connections
+                .remove(id)
+                .and_then(|entry| entry.key.camera)
+                && !self
+                    .connections
+                    .values()
+                    .any(|other| other.key.camera.as_ref() == Some(&camera))
+            {
+                self.camera_crashes.remove(&camera);
+            }
             self.forget_stopping_recordings(id);
             // Its driver goes, and the workers' reports with it.
             self.lives_connection_released(id);
@@ -1374,35 +1405,60 @@ impl State {
         }
     }
 
+    /// Both API views report the process history, even on a new attachment.
+    fn worker_history(&self, connection: &ConnectionEntry) -> (u32, Option<SystemTime>) {
+        match &connection.key.camera {
+            Some(id) => self
+                .camera_crashes
+                .get(id)
+                .map_or((0, None), |&(count, last)| (count, Some(last))),
+            None => (connection.snapshot.crashes, connection.snapshot.last_crash),
+        }
+    }
+
     /// The running workers for `metrics/get`, by connection id, each with
     /// the probe to read its memory through once the maps are unlocked.
     pub(crate) fn workers(
         &self,
         now: Instant,
     ) -> BTreeMap<String, (WorkerMetrics, Option<MemoryProbe>)> {
-        self.connections
-            .iter()
-            .filter_map(|(id, connection)| {
-                let snapshot = &connection.snapshot;
-                let worker = snapshot.worker.as_ref()?;
-                let stats = snapshot.stats.as_ref();
-                let metrics = WorkerMetrics {
-                    process: ProcessMetrics {
-                        pid: worker.pid,
-                        uptime_ms: millis(now.saturating_duration_since(worker.started)),
-                        rss_bytes: None,
-                        pss_bytes: None,
-                        tasks: stats.map(|s| s.tasks),
-                    },
-                    streams: connection.streams.iter().cloned().collect(),
-                    restarts: snapshot.crashes,
-                    sessions: stats.map_or(0, |s| s.sessions),
-                    send_failures: stats.map_or(0, |s| s.send_failures),
-                    relay_unbound: stats.map_or(0, |s| s.relay_unbound),
-                };
-                Some((id.clone(), (metrics, worker.memory.clone())))
-            })
-            .collect()
+        let mut workers = BTreeMap::<String, (WorkerMetrics, Option<MemoryProbe>)>::new();
+        let mut first = BTreeMap::new();
+        for (id, connection) in &self.connections {
+            let snapshot = &connection.snapshot;
+            let Some(worker) = snapshot.worker.as_ref() else {
+                continue;
+            };
+            let stats = snapshot.stats.as_ref();
+            let metrics = WorkerMetrics {
+                process: ProcessMetrics {
+                    pid: worker.pid,
+                    uptime_ms: millis(now.saturating_duration_since(worker.started)),
+                    rss_bytes: None,
+                    pss_bytes: None,
+                    tasks: stats.map(|s| s.tasks),
+                },
+                streams: connection.streams.iter().cloned().collect(),
+                restarts: self.worker_history(connection).0,
+                sessions: stats.map_or(0, |s| s.sessions),
+                send_failures: stats.map_or(0, |s| s.send_failures),
+                relay_unbound: stats.map_or(0, |s| s.relay_unbound),
+            };
+            let key = first.entry(worker.pid).or_insert(id);
+            if let Some((existing, _)) = workers.get_mut(*key) {
+                existing.streams.extend(metrics.streams);
+                existing.streams.sort();
+                existing.streams.dedup();
+                existing.sessions = existing.sessions.saturating_add(metrics.sessions);
+                debug_assert_eq!(existing.restarts, metrics.restarts);
+                debug_assert_eq!(existing.process.uptime_ms, metrics.process.uptime_ms);
+                existing.send_failures = existing.send_failures.max(metrics.send_failures);
+                existing.relay_unbound = existing.relay_unbound.max(metrics.relay_unbound);
+            } else {
+                workers.insert(id.clone(), (metrics, worker.memory.clone()));
+            }
+        }
+        workers
     }
 
     /// The DTO of one stream, with the probe of each source's worker.
@@ -1424,11 +1480,12 @@ impl State {
                     backchannel: connection.and_then(source_backchannel),
                     connection: ConnectionInfo {
                         id: source.connection.clone(),
-                        worker: snapshot.and_then(|s| {
-                            s.worker.as_ref().map(|worker| WorkerInfo {
+                        worker: connection.and_then(|entry| {
+                            let (restarts, last_crash) = self.worker_history(entry);
+                            entry.snapshot.worker.as_ref().map(|worker| WorkerInfo {
                                 pid: worker.pid,
-                                restarts: s.crashes,
-                                last_crash: s.last_crash.map(rfc3339),
+                                restarts,
+                                last_crash: last_crash.map(rfc3339),
                                 pss_bytes: None,
                             })
                         }),
@@ -1683,9 +1740,23 @@ impl Shared {
     }
 
     /// Counts a worker crash for `metrics/get`.
-    pub(crate) fn count_crash(&self) {
+    pub(crate) fn count_crash(&self, camera: Option<&str>) {
         let mut state = self.lock();
         state.worker_restarts = state.worker_restarts.saturating_add(1);
+        if let Some(id) = camera
+            && state
+                .connections
+                .values()
+                .any(|entry| entry.key.camera.as_deref() == Some(id))
+        {
+            let now = self.clock.wall_now();
+            let history = state
+                .camera_crashes
+                .entry(id.to_owned())
+                .or_insert((0, now));
+            *history = (history.0.saturating_add(1), now);
+        }
+        drop(state);
     }
 
     /// Runs `task` on the maps after `delay` on the injected clock: a
@@ -1854,6 +1925,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: ConnectionKey {
+                    camera: None,
                     target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
                     options: serde_json::Value::Null,
                 },
@@ -1939,6 +2011,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: ConnectionKey {
+                    camera: None,
                     target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
                     options: serde_json::Value::Null,
                 },
@@ -2190,6 +2263,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: ConnectionKey {
+                    camera: None,
                     target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
                     options: serde_json::Value::Null,
                 },
@@ -2252,6 +2326,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: ConnectionKey {
+                    camera: None,
                     target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
                     options: serde_json::Value::Null,
                 },
@@ -2388,6 +2463,7 @@ mod tests {
         let (demand, _demand) = watch::channel(Demand::default());
         let (commands, mut rx) = mpsc::channel(1);
         let key = ConnectionKey {
+            camera: None,
             target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
             options: serde_json::Value::Null,
         };
@@ -2485,6 +2561,7 @@ mod tests {
         let _logs = captured.install();
         let (mut state, mut rx) = relay_state(0);
         let key = |url: &str| ConnectionKey {
+            camera: None,
             target: SourceTarget::Url(SourceUrl::parse(url).unwrap()),
             options: serde_json::Value::Null,
         };
@@ -2580,6 +2657,7 @@ mod tests {
                 backchannel: false,
                 prerecord_ms: 0,
                 key: ConnectionKey {
+                    camera: None,
                     target: SourceTarget::Url(SourceUrl::parse("fake://127.0.0.1/").unwrap()),
                     options: serde_json::Value::Null,
                 },
@@ -2791,6 +2869,7 @@ mod tests {
     #[test]
     fn a_connection_key_compares_url_and_options_and_debug_keeps_their_secrets() {
         let key = |url: &str, options: serde_json::Value| ConnectionKey {
+            camera: None,
             target: SourceTarget::Url(SourceUrl::parse(url).unwrap()),
             options,
         };
@@ -2798,6 +2877,10 @@ mod tests {
             "rtsp://admin:hunter2@cam/main",
             serde_json::json!({ "token": "sesame-open", "timeout_ms": 5000 }),
         );
+        let mut grouped = secret.clone();
+        grouped.camera = Some("front".into());
+        assert_ne!(secret, grouped);
+        assert!(format!("{grouped:?}").contains("front"));
         let text = format!("{secret:?}");
         assert!(!text.contains("hunter2"), "{text}");
         assert!(!text.contains("sesame-open"), "{text}");
@@ -2830,6 +2913,7 @@ mod tests {
         // A signaled source's key is its protocol and stream: one
         // connection per stream, and no URL.
         let signaled = |protocol: &'static str, stream: &str| ConnectionKey {
+            camera: None,
             target: SourceTarget::Signaled {
                 protocol,
                 stream: stream.into(),
