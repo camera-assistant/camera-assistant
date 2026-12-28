@@ -354,10 +354,32 @@ fn core_socket(
     }
 }
 
+/// Both children derive the same private name, even if the configured
+/// public socket already uses the default IPC name.
+fn ipc_socket(
+    admin: &std::path::Path,
+    service: &std::path::Path,
+    parent: i32,
+) -> std::path::PathBuf {
+    let candidate = service.with_file_name(format!("ipc-{parent}.sock"));
+    if candidate == admin {
+        service.with_file_name(format!("media-{parent}.sock"))
+    } else {
+        candidate
+    }
+}
+
 /// Only the service account creates the fallback directory. Never follow
 /// a planted symlink. The listener checks owner and mode before binding.
-fn prepare_core_socket(path: &std::path::Path) -> anyhow::Result<()> {
+fn prepare_core_socket(
+    path: &std::path::Path,
+    owners: ca_supervisor::Owners,
+) -> anyhow::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
+    // Non-root launches require an existing configured directory.
+    if owners.starting != 0 {
+        return Ok(());
+    }
     let dir = path.parent().context("core socket directory")?;
     if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(dir)
         && error.kind() != std::io::ErrorKind::AlreadyExists
@@ -423,7 +445,7 @@ fn run_core(
     disable_core_dumps()?;
     follow_parent(parent)?;
     if settings.supervisor.owners.starting == 0 {
-        prepare_core_socket(&socket)?;
+        prepare_core_socket(&socket, settings.supervisor.owners)?;
         server.bind_core(&socket).context("core socket")?;
     }
     tracing::info!(
@@ -474,10 +496,7 @@ fn serve(args: &ServeArgs, matches: &ArgMatches, core: bool) -> anyhow::Result<(
         settings.supervisor.owners,
         &parent.to_string(),
     );
-    let mut private = socket.with_file_name(format!("ipc-{parent}.sock"));
-    if private == settings.supervisor.socket {
-        private = socket.with_file_name(format!("media-{parent}.sock"));
-    }
+    let private = ipc_socket(&settings.supervisor.socket, &socket, parent);
     if core {
         return run_core(
             settings,
@@ -499,9 +518,7 @@ fn serve(args: &ServeArgs, matches: &ArgMatches, core: bool) -> anyhow::Result<(
     ca_sandbox::drop_privileges(&settings.sandbox)?;
     disable_core_dumps()?;
     follow_parent(parent)?;
-    if settings.supervisor.owners.starting == 0 {
-        prepare_core_socket(&private)?;
-    }
+    prepare_core_socket(&private, settings.supervisor.owners)?;
     let listeners = ports.attach(&private).context("core IPC socket")?;
     let binary = std::path::PathBuf::from("/proc/self/exe");
     let profile = Profile::Supervisor {
@@ -596,8 +613,15 @@ mod tests {
         use std::os::unix::fs::MetadataExt as _;
         let dir = std::env::temp_dir().join(format!("ca-socket-test-{}", std::process::id()));
         let socket = dir.join("core-1.sock");
-        prepare_core_socket(&socket).unwrap();
-        prepare_core_socket(&socket).unwrap();
+        let root = Owners::new(0, 1000);
+        prepare_core_socket(&socket, Owners::only(1000)).unwrap();
+        assert!(!dir.exists());
+        prepare_core_socket(&socket, root).unwrap();
+        prepare_core_socket(&socket, root).unwrap();
+        let private = dir.join("ipc-1.sock");
+        assert_eq!(ipc_socket(&socket, &socket, 1), private);
+        assert_eq!(ipc_socket(&private, &private, 1), dir.join("media-1.sock"));
+        assert_eq!(ipc_socket(&private, &socket, 2), dir.join("ipc-2.sock"));
         let meta = dir.metadata().unwrap();
         assert_eq!(meta.mode() & 0o777, 0o700);
         assert_eq!(core_socket(&socket, Owners::only(1000), "1"), socket);
@@ -613,7 +637,8 @@ mod tests {
             std::path::PathBuf::from(format!("/tmp/ca-core-{other}/core-1.sock"))
         );
         std::os::unix::fs::symlink(&dir, dir.join("link")).unwrap();
-        assert!(prepare_core_socket(&dir.join("link/core.sock")).is_err());
+        assert!(prepare_core_socket(&dir.join("link/core.sock"), root).is_err());
+        assert!(prepare_core_socket(&dir.join("missing/subdir/core.sock"), root).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

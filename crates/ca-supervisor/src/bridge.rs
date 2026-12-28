@@ -804,4 +804,49 @@ mod tests {
         result.unwrap();
         assert_eq!(wait.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     }
+
+    #[tokio::test]
+    async fn a_partial_request_or_a_device_instead_of_a_reply_socket_ends_the_link() {
+        use tokio::io::AsyncWriteExt as _;
+        let supervisor = Arc::new(Supervisor::new(
+            settings("test.sock".into()),
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+        ));
+        for truncated in [true, false] {
+            let (left, mut right) = UnixStream::pair().unwrap();
+            let mut signal = None;
+            let client = async move {
+                // Acknowledge hello with the empty postcard unit frame.
+                right.write_all(&0u32.to_le_bytes()).await.unwrap();
+                if truncated {
+                    right.write_all(&[1, 0]).await.unwrap();
+                    right.shutdown().await.unwrap();
+                    let mut rx = Channel::from_fd(right.into_std().unwrap().into())
+                        .unwrap()
+                        .split()
+                        .1;
+                    assert!(receive::<Hello>(&mut rx).await.is_some());
+                } else {
+                    let (mut tx, mut rx) = Channel::from_fd(right.into_std().unwrap().into())
+                        .unwrap()
+                        .split();
+                    assert!(receive::<Hello>(&mut rx).await.is_some());
+                    let file = std::fs::File::open("/dev/null").unwrap();
+                    tx.send(
+                        &serde_json::to_vec(&Request::Metrics).unwrap(),
+                        &[file.as_fd()],
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(connected(&supervisor, left, &mut signal), client);
+            if truncated {
+                assert!(matches!(result, Err(IpcError::Truncated { .. })));
+            } else {
+                assert!(matches!(result, Err(IpcError::Io(_))));
+            }
+        }
+    }
 }
