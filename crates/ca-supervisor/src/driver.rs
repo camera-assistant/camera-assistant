@@ -1641,22 +1641,7 @@ impl Driver {
     /// Starts the worker and hands it the source; a failed start counts as
     /// a crash, so the machine retries with its backoff.
     async fn spawn_worker(&mut self, addrs: Vec<SocketAddr>) {
-        let camera = {
-            let state = self.shared.lock();
-            state
-                .connections
-                .get(&self.spec.connection_id)
-                .and_then(|entry| {
-                    let id = entry.key.camera.as_ref()?;
-                    let ports = state
-                        .connections
-                        .values()
-                        .filter(|other| other.key.camera.as_ref() == Some(id))
-                        .filter_map(|other| other.port)
-                        .collect::<std::collections::BTreeSet<_>>();
-                    Some((id.clone(), ports.into_iter().collect()))
-                })
-        };
+        let camera = self.shared.lock().camera_ports(&self.spec.connection_id);
         let spec = self
             .spec
             .source_spec(addrs, self.machine.backoff_position(), self.prerecord_ms);

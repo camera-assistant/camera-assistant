@@ -2831,6 +2831,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_camera_sandbox_includes_its_idle_stream_ports_and_excludes_other_cameras() {
+        let mut config = settings(PathBuf::from("/nonexistent/ca-server.sock"));
+        config.limits.max_streams = 3;
+        let s = Supervisor::new(config, environment("/bin/sh"), Arc::new(SystemClock));
+        for (id, camera, port) in [
+            ("main", "front", 554),
+            ("sub", "front", 8554),
+            ("other", "rear", 9000),
+        ] {
+            let command = json!({"id":1, "type":"stream/put", "stream_id":id, "camera_id":camera,
+                "sources":[{"protocol":"fake","url":format!("fake://cam:{port}/{id}")}]});
+            result(call(&s, &command.to_string()).await);
+        }
+        {
+            let state = s.shared.lock();
+            for (stream, camera, ports) in [
+                ("main", "front", vec![554, 8554]),
+                ("other", "rear", vec![9000]),
+            ] {
+                let connection = &state.streams[stream].sources[0].connection;
+                assert_eq!(
+                    state.camera_ports(connection),
+                    Some((camera.to_owned(), ports))
+                );
+            }
+        }
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn stream_put_validates_and_enforces_the_limit() {
         let s = supervisor("/bin/sh", Arc::new(SystemClock));
         let bad_camera = json!({"id":1, "type":"stream/put", "camera_id":"bad id!",

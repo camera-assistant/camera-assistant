@@ -424,6 +424,19 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// The sandbox may connect to all configured ports of this camera,
+    /// including idle sources, and no ports belonging only to other cameras.
+    pub(crate) fn camera_ports(&self, connection: &str) -> Option<(String, Vec<u16>)> {
+        let id = self.connections.get(connection)?.key.camera.as_ref()?;
+        let ports = self
+            .connections
+            .values()
+            .filter(|other| other.key.camera.as_ref() == Some(id))
+            .filter_map(|other| other.port)
+            .collect::<BTreeSet<_>>();
+        Some((id.clone(), ports.into_iter().collect()))
+    }
+
     /// The connection a source spec is shared by, if one exists.
     pub(crate) fn connection_for(&self, key: &ConnectionKey) -> Option<String> {
         self.connections
