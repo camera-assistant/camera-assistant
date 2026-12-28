@@ -63,9 +63,16 @@ fn delivered(result: rustix::io::Result<()>) -> io::Result<()> {
 }
 
 /// One second after each forced exit and one for adopted workers.
-/// With the two graceful stops this leaves a second of margin in the
-/// container's ten-second stop window.
+/// With both graceful stops this leaves two seconds of margin in
+/// the container's fifteen-second stop window.
 const REAP_LIMIT: Duration = Duration::from_secs(1);
+
+/// Worker shutdown (including driver grace), API shutdown and runtime
+/// teardown can run in sequence. Leave time for the front door and polling.
+const SUPERVISOR_GRACE: Duration = crate::SHUTDOWN_BUDGET
+    .saturating_mul(3)
+    .saturating_add(crate::handler::SHUTDOWN_GRACE)
+    .saturating_add(Duration::from_millis(1500));
 
 /// Once both watchers have collected their statuses, ECHILD is the
 /// only proof that no adopted worker is still exiting.
@@ -104,7 +111,7 @@ fn stop(watch: Watchdog, signal: Signal, role: &str, grace: Duration) -> io::Res
     delivered(kill_process(pid, signal))?;
     let mut start = SystemClock.now();
     let mut killed = false;
-    while child.try_wait()?.is_none() {
+    while crate::watchdog::try_wait_group(child)?.is_none() {
         let elapsed = SystemClock.now().saturating_duration_since(start);
         if killed && elapsed >= REAP_LIMIT {
             return Err(io::Error::new(
@@ -149,7 +156,7 @@ impl Slot {
     /// Initially eligible to launch.
     const fn new(role: &'static str) -> Self {
         Self {
-            watch: Watchdog::new(role),
+            watch: Watchdog::new_group(role),
             pid: None,
             restarted: false,
         }
@@ -237,7 +244,7 @@ pub fn run(supervisor: &[OsString], core: &[OsString], config: Option<&File>) ->
         std::thread::park_timeout(TICK);
     };
     let core_result = stop(services.watch, signal, "core", Duration::from_secs(2));
-    let supervisor_result = stop(media.watch, signal, "supervisor", Duration::from_secs(4));
+    let supervisor_result = stop(media.watch, signal, "supervisor", SUPERVISOR_GRACE);
     core_result?;
     supervisor_result?;
     drain(&SystemClock, || waitpid(None, Some(WaitPidFlag::WNOHANG)))

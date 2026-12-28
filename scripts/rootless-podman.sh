@@ -91,7 +91,7 @@ ctl() {
 
 # `stop`: the daemon stopped by SIGTERM; it must exit 0.
 stop() {
-  podman stop --time 10 "$NAME" >/dev/null
+  podman stop --time 15 "$NAME" >/dev/null
   code="$(podman inspect --format '{{.State.ExitCode}}' "$NAME")"
   [ "$code" = 0 ] || { podman logs "$NAME" >&2; fail "the daemon exited $code"; }
   podman container rm "$NAME" >/dev/null

@@ -186,12 +186,78 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_exit_kills_a_worker_blocked_before_sandbox_setup() {
+        use std::io::{self, Write as _};
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        let (_dir, mut daemon, media, core) = launch("early-worker");
+        // Fill stderr so the worker cannot pass its first log, before
+        // PR_SET_PDEATHSIG. Launch it in the real supervisor's group from
+        // the test so we can collect its exact exit status.
+        let (_reader, mut writer) = io::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&writer, true).unwrap();
+        loop {
+            match writer.write(&[0; 4096]) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        rustix::io::ioctl_fionbio(&writer, false).unwrap();
+        let mut worker = common::ca_server()
+            .arg("worker")
+            .process_group(media.as_raw_pid())
+            .stderr(writer)
+            .spawn()
+            .unwrap();
+        kill_process(media, Signal::KILL).unwrap();
+        daemon.wait_for("supervisor ready");
+        let status = worker.try_wait().unwrap();
+        if status.is_none() {
+            worker.kill().unwrap();
+            worker.wait().unwrap();
+        }
+        assert_eq!(status.unwrap().signal(), Some(Signal::KILL.as_raw()));
+        test_kill_process(core).unwrap();
+        assert_eq!(daemon.terminate().0, Some(0));
+    }
+
+    #[test]
+    fn a_slow_supervisor_can_finish_shutdown_without_sigkill() {
+        let (_dir, mut daemon, media, _core) = launch("slow-stop");
+        kill_process(media, Signal::STOP).unwrap();
+        kill_process(daemon.pid(), Signal::TERM).unwrap();
+        for role in ["core", "supervisor"] {
+            assert_eq!(json(&daemon.wait_for("stopping child"))["role"], role);
+        }
+        // Hold the supervisor past the old four-second deadline, then
+        // let it handle the pending SIGTERM and finish normally.
+        let start = SystemClock.now();
+        while SystemClock.now().duration_since(start) < Duration::from_secs(5) {
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+        kill_process(media, Signal::CONT).unwrap();
+        let (status, lines) = daemon.exit();
+        assert_eq!(status, Some(0));
+        assert!(
+            lines.iter().any(
+                |line| line.contains("supervisor stopped") && json(line)["reason"] == "sigterm"
+            )
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("shutdown deadline expired"))
+        );
+    }
+
+    #[test]
     fn a_frozen_core_cannot_prevent_supervisor_shutdown() {
         let (_dir, daemon, media, core) = launch("stop-frozen");
         kill_process(core, Signal::STOP).unwrap();
         let start = SystemClock.now();
         let (status, lines) = daemon.terminate();
-        assert!(SystemClock.now().duration_since(start) < Duration::from_secs(10));
+        assert!(SystemClock.now().duration_since(start) < Duration::from_secs(15));
         assert_eq!(status, Some(0));
         assert!(
             lines
@@ -309,7 +375,7 @@ mod tests {
         }
         let start = SystemClock.now();
         let (status, lines) = daemon.terminate();
-        assert!(SystemClock.now().duration_since(start) < Duration::from_secs(10));
+        assert!(SystemClock.now().duration_since(start) < Duration::from_secs(15));
         assert_eq!(status, Some(0), "{lines:?}");
         assert!(
             lines

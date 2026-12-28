@@ -56,6 +56,28 @@ pub enum Change {
     },
 }
 
+/// Signal only groups created with `process_group(0)`. The leader must
+/// still be owned and unreaped so its numeric ID cannot be reused.
+fn kill_group(child: &Child) -> io::Result<()> {
+    match rustix::process::kill_process_group(Pid::from_child(child), Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Peek with waitid(2) before reaping a group leader. A worker can be
+/// stuck before setting `PR_SET_PDEATHSIG` when its supervisor exits.
+pub(crate) fn try_wait_group(child: &mut Child) -> io::Result<Option<ExitStatus>> {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+    let pid = nix::unistd::Pid::from_raw(Pid::from_child(child).as_raw_pid());
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    if waitid(Id::Pid(pid), flags)? == WaitStatus::StillAlive {
+        return Ok(None);
+    }
+    kill_group(child)?;
+    child.wait().map(Some)
+}
+
 /// A single child and its private pipe. No writer survives in the parent.
 #[derive(Debug)]
 pub struct ChildHandle {
@@ -79,8 +101,18 @@ impl ChildHandle {
     }
 
     /// Check exit first so a closed pipe never hides the actual exit status.
-    fn check(&mut self, now: Instant, role: &'static str) -> io::Result<Option<Reason>> {
-        if let Some(status) = self.child.try_wait()? {
+    fn check(
+        &mut self,
+        now: Instant,
+        role: &'static str,
+        group: bool,
+    ) -> io::Result<Option<Reason>> {
+        let exit = if group {
+            try_wait_group(&mut self.child)?
+        } else {
+            self.child.try_wait()?
+        };
+        if let Some(status) = exit {
             return Ok(Some(if self.timed_out {
                 Reason::Silent
             } else {
@@ -120,10 +152,13 @@ impl ChildHandle {
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        if let Some(running) = &mut self.running
-            && running.child.kill().is_ok()
-        {
-            let _status = running.child.wait();
+        if let Some(running) = &mut self.running {
+            if self.group {
+                let _sent = kill_group(&running.child);
+            }
+            if running.child.kill().is_ok() {
+                let _status = running.child.wait();
+            }
         }
     }
 }
@@ -134,6 +169,8 @@ impl Drop for Watchdog {
 pub struct Watchdog {
     /// Static role for structured logs, never a command line.
     role: &'static str,
+    /// The launcher creates a private process group led by this child.
+    group: bool,
     /// Active process, absent before the first start and during backoff.
     running: Option<ChildHandle>,
     /// Start of the current wait and its duration.
@@ -149,11 +186,19 @@ impl Watchdog {
     pub const fn new(role: &'static str) -> Self {
         Self {
             role,
+            group: false,
             running: None,
             wait: None,
             backoff: CrashBackoff::new(),
             starts: 0,
         }
+    }
+
+    /// For main's isolated roles only. Every launch must set `process_group(0)`.
+    pub(crate) const fn new_group(role: &'static str) -> Self {
+        let mut watch = Self::new(role);
+        watch.group = true;
+        watch
     }
 
     /// Cancel any retry and hand a live child back to its owner for ordered
@@ -173,7 +218,7 @@ impl Watchdog {
     ) -> io::Result<Option<Change>> {
         let now = clock.now();
         if let Some(running) = &mut self.running {
-            let Some(reason) = running.check(now, self.role)? else {
+            let Some(reason) = running.check(now, self.role, self.group)? else {
                 return Ok(None);
             };
             if now.saturating_duration_since(running.started) >= DEFAULT_STABLE_AFTER {
