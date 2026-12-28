@@ -45,7 +45,7 @@ enum Request {
     Live(String),
     /// Fetch one shared framed live output.
     Window(String),
-    /// The pipe ended. Stop admitting joins and hold the reply until close.
+    /// The pipe ended. Stop admitting joins until the worker reports closure.
     Retire(String),
     /// End an invalid or overflowing window.
     Failed(String, HlsCloseReason),
@@ -143,15 +143,13 @@ async fn dispatch(s: &Supervisor, request: Request, mut tx: Sender) -> Result<()
         }
         Request::Window(id) => {
             let reader = s.shared.lock().take_window(&id);
-            if let Some(reader) = reader {
-                tx.send_reader(&(), reader).await?;
+            if let Some((pipe, ended)) = reader {
+                tx.send_reader(&(), pipe).await?;
+                // Closing this reply socket stops core even if the worker
+                // retains the write end after reporting closure.
+                ended.await;
+                drop(tx);
             }
-            Ok(())
-        }
-        Request::Retire(id) => {
-            let ended = s.shared.lock().retire_window(&id);
-            ended.await;
-            drop(tx);
             Ok(())
         }
         Request::Metrics => send(&mut tx, &s.metrics_snapshot().await).await,
@@ -159,7 +157,7 @@ async fn dispatch(s: &Supervisor, request: Request, mut tx: Sender) -> Result<()
             s.close_sessions();
             tx.send_msg(&(), &[]).await
         }
-        Request::Failed(..) | Request::Closed(..) => Ok(()),
+        Request::Retire(_) | Request::Failed(..) | Request::Closed(..) => Ok(()),
     }
 }
 
@@ -196,6 +194,10 @@ async fn connected(
             Request::Closed(id) => {
                 clients.remove(&id);
                 s.connection_closed(ConnectionId(id));
+                continue;
+            }
+            Request::Retire(id) => {
+                s.shared.lock().retire_window(&id);
                 continue;
             }
             Request::Failed(id, reason) => {
@@ -303,7 +305,7 @@ impl Link {
             Err(error) => {
                 // Cleanup must reach the supervisor or it must see a
                 // disconnect and release everything owned by this link.
-                let cleanup = matches!(request, Request::Cancel(..) | Request::Retire(_));
+                let cleanup = matches!(request, Request::Cancel(..));
                 tracing::warn!(%error, cleanup, "could not open supervisor reply socket");
                 if cleanup {
                     self.gone.cancel();
@@ -320,23 +322,20 @@ impl Link {
         self.gone.cancelled().await;
     }
 
-    /// One framed media reader per shared output.
-    pub(crate) async fn window(&self, id: &str) -> Option<tokio::net::unix::pipe::Receiver> {
-        Some(
-            self.call(Request::Window(id.to_owned()))?
-                .recv_reader::<()>()
-                .await
-                .ok()??
-                .1,
-        )
+    /// The pipe carries media. The reply socket stays open until the
+    /// supervisor closes the output, independently of pipe EOF.
+    pub(crate) async fn window(
+        &self,
+        id: &str,
+    ) -> Option<(tokio::net::unix::pipe::Receiver, Receiver)> {
+        let mut reply = self.call(Request::Window(id.to_owned()))?;
+        let ((), reader) = reply.recv_reader().await.ok()??;
+        Some((reader, reply))
     }
 
-    /// EOF has no close reason. Keep the output reserved until its owner
-    /// drops the reply socket after processing the worker's final report.
-    pub(crate) async fn retire(&self, id: String) {
-        if let Some(mut reply) = self.call(Request::Retire(id)) {
-            let _closed = reply.recv().await;
-        }
+    /// EOF stops joins but the worker still supplies the close reason.
+    pub(crate) fn retire(&self, id: String) {
+        let _queued = self.push(Request::Retire(id), None);
     }
 
     /// End the output at its owner when parsing fails.
@@ -625,6 +624,23 @@ pub(crate) async fn frontend(
     }
 }
 
+/// Drive one real window handoff in the supervisor's output lifecycle tests.
+#[cfg(test)]
+pub(crate) fn window_link(s: Arc<Supervisor>) -> (Link, impl Future<Output = ()>) {
+    let (requests, mut queue) = mpsc::channel(2);
+    let link = Link {
+        requests,
+        gone: CancellationToken::new(),
+    };
+    (link, async move {
+        let (request, fd) = queue.recv().await.unwrap();
+        assert!(matches!(request, Request::Window(_)));
+        let (reply, _) = Channel::from_fd(fd.unwrap()).unwrap().split();
+        dispatch(&s, request, reply).await.unwrap();
+        assert!(queue.recv().await.is_none());
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -836,7 +852,7 @@ mod tests {
                     Err(RecordingBodyError::NotFound)
                 ));
                 assert!(link.window("missing").await.is_none());
-                link.retire("missing".into()).await;
+                link.retire("missing".into());
                 link.failed("missing".into(), HlsCloseReason::InternalError);
                 assert!(core.cancel_subscription(ConnectionId(1), 2).await.is_none());
                 assert!(core.metrics_snapshot().await.is_some());
@@ -949,7 +965,8 @@ mod tests {
             Ok((Request::Cancel(4, 7), Some(_)))
         ));
         assert!(queue.try_recv().is_err());
-        drop(held.unwrap());
+        assert!(held.is_none());
+        drop(tx);
         drop(core);
         drop(publish);
         drop(link);

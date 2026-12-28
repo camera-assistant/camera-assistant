@@ -278,6 +278,8 @@ impl Start {
 /// requests, which read it; a change counter wakes the blocked ones.
 #[derive(Debug)]
 pub(crate) struct Feed {
+    /// Authoritative output closure wakes every remote session.
+    closed: CancellationToken,
     /// The window, from the init segment on.
     window: Mutex<Option<Window>>,
     /// Counts the window's making and the pushes that published: a change
@@ -301,6 +303,7 @@ impl Feed {
     /// A feed with no window yet.
     fn new() -> Self {
         Self {
+            closed: CancellationToken::new(),
             window: Mutex::new(None),
             published: watch::Sender::new(0),
         }
@@ -1296,26 +1299,28 @@ impl State {
         Some(session.output.clone())
     }
 
-    /// Exclude a drained pipe from new creates without inventing a close
-    /// reason. Wait outside the registry lock for the worker's actual close.
-    pub(crate) fn retire_window(&mut self, id: &str) -> impl Future<Output = ()> + use<> {
-        let start = self.hls.outputs.get_mut(id).map(|output| {
+    /// Exclude a drained pipe from new creates without inventing a close reason.
+    pub(crate) fn retire_window(&mut self, id: &str) {
+        if let Some(output) = self.hls.outputs.get_mut(id) {
             output.retired = true;
             tracing::debug!(live.id = id, "LL-HLS pipe ended, awaiting output close");
-            output.start.subscribe()
-        });
-        async move {
-            if let Some(mut start) = start {
-                let _ended = start
-                    .wait_for(|state| matches!(state, Start::Ended(_)))
-                    .await;
-            }
         }
     }
 
-    /// Transfer the framed pipe exactly once per output.
-    pub(crate) fn take_window(&mut self, id: &str) -> Option<std::io::PipeReader> {
-        self.hls.outputs.get_mut(id)?.handoff.take()
+    /// Subscribe under the same lock as the one-time pipe transfer so no
+    /// close can be missed between the handoff and the wait.
+    pub(crate) fn take_window(
+        &mut self,
+        id: &str,
+    ) -> Option<(std::io::PipeReader, impl Future<Output = ()> + use<>)> {
+        let output = self.hls.outputs.get_mut(id)?;
+        let pipe = output.handoff.take()?;
+        let mut start = output.start.subscribe();
+        Some((pipe, async move {
+            let _ended = start
+                .wait_for(|state| matches!(state, Start::Ended(_)))
+                .await;
+        }))
     }
 }
 
@@ -1474,7 +1479,7 @@ pub(crate) struct Windows {
     caps: Mutex<Caps>,
     /// All active sessions, removed with their subscriptions.
     sessions: Mutex<BTreeMap<String, Arc<Asked>>>,
-    /// Output lifetime follows pipe EOF. The last local session can go
+    /// Output lifetime follows supervisor closure. The last local session can go
     /// away while the supervisor is already admitting another to the pipe.
     feeds: Feeds,
     /// Global request budget.
@@ -1513,17 +1518,22 @@ impl Windows {
                 let config = self.limits.window();
                 let _reader = spawn_named("core.hls.reader", async move {
                     let read = async {
-                        let mut reader = link
+                        let (mut reader, mut owner) = link
                             .window(&output)
                             .await
                             .ok_or(HlsCloseReason::InternalError)?;
-                        consume(&output, &mut reader, &target, config).await?;
+                        tokio::select! {
+                            biased;
+                            _ = owner.recv() => return Ok(()),
+                            result = consume(&output, &mut reader, &target, config) => result?,
+                        }
                         drop(reader);
                         feeds
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .insert(output.clone(), None);
-                        link.retire(output.clone()).await;
+                        link.retire(output.clone());
+                        let _closed = owner.recv().await;
                         Ok(())
                     };
                     tokio::select! {
@@ -1532,6 +1542,9 @@ impl Windows {
                             link.failed(output.clone(), reason);
                         }
                     }
+                    target.closed.cancel();
+                    // Outstanding subscriptions can outlive the reader.
+                    drop(target.lock().take());
                     feeds
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -1544,9 +1557,9 @@ impl Windows {
             return false;
         };
         let asked = Asked {
+            gone: feed.closed.child_token(),
             feed,
             before: self.before,
-            gone: CancellationToken::new(),
             in_flight: Places {
                 session: places(self.limits.max_requests_per_session),
                 all: self.requests.clone(),

@@ -1075,10 +1075,10 @@ async fn remote_eof_stops_joins_but_only_the_worker_ends_existing_sessions() {
             state.touch(id.as_str(), SystemClock.now()),
             Some(output.clone())
         );
-        assert!(state.take_window(&output).is_some());
+        let (_pipe, ended) = state.take_window(&output).unwrap();
         assert!(state.take_window(&output).is_none());
         drop(pipe);
-        let ended = state.retire_window(&output);
+        state.retire_window(&output);
         assert!(state.hls_output_of("front", true).is_none());
         drop(state);
         ended
@@ -1091,8 +1091,39 @@ async fn remote_eof_stops_joins_but_only_the_worker_ends_existing_sessions() {
     for receiver in [&mut events, &mut other] {
         assert_eq!(next(receiver).await["reason"], "codec_changed");
     }
-    let missing = s.shared.lock().retire_window(&output);
-    within(missing).await;
+    s.shared.lock().retire_window(&output);
+    s.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn worker_close_releases_the_remote_window_even_with_its_writer_still_open() {
+    let dir = private_dir("hls-retained-writer");
+    let (s, mut commands) = rig(&dir, HlsLimits::DEFAULT, Arc::new(SystemClock)).await;
+    s.shared.lock().hls.remote = true;
+    let windows = Windows::new(HlsLimits::DEFAULT, Duration::from_secs(1));
+    let (output, mut writer, id, mut events) = first_session(&s, &mut commands).await;
+    let (link, handoff) = crate::bridge::window_link(s.clone());
+    let task = spawn_named("test.window", handoff);
+    assert!(windows.join(id.to_string(), output.clone(), link));
+    let session = windows.sessions.lock().unwrap()[id.as_str()].clone();
+    let mut published = session.feed.published.subscribe();
+    writer
+        .write_all(&record(RecordKind::Init, b"init"))
+        .unwrap();
+    within(published.changed()).await.unwrap();
+    assert!(session.feed.lock().is_some());
+
+    live_report(&s, &output, live_closed("codec_changed"));
+    within(task).await.unwrap();
+    assert_eq!(next(&mut events).await["reason"], "codec_changed");
+    assert!(session.gone.is_cancelled());
+    assert!(session.feed.lock().is_none());
+    assert!(windows.feeds.lock().unwrap().is_empty());
+    assert_eq!(
+        writer.write(b"x").unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
     s.shutdown().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
