@@ -298,7 +298,19 @@ impl Link {
 
     /// Dropping the receiver cancels the corresponding remote operation.
     fn call(&self, request: Request) -> Option<Receiver> {
-        let (channel, fd) = Channel::pair().ok()?;
+        let (channel, fd) = match Channel::pair() {
+            Ok(pair) => pair,
+            Err(error) => {
+                // Cleanup must reach the supervisor or it must see a
+                // disconnect and release everything owned by this link.
+                let cleanup = matches!(request, Request::Cancel(..) | Request::Retire(_));
+                tracing::warn!(%error, cleanup, "could not open supervisor reply socket");
+                if cleanup {
+                    self.gone.cancel();
+                }
+                return None;
+            }
+        };
         self.push(request, Some(fd))?;
         Some(channel.split().1)
     }
@@ -324,8 +336,6 @@ impl Link {
     pub(crate) async fn retire(&self, id: String) {
         if let Some(mut reply) = self.call(Request::Retire(id)) {
             let _closed = reply.recv().await;
-        } else {
-            self.gone.cancel();
         }
     }
 
@@ -424,9 +434,7 @@ impl Core {
             if !windows.join(key.clone(), output, link.clone()) {
                 // The supervisor accepted this create just before it saw EOF.
                 // Release only its subscription, preserving the original sessions.
-                if link.call(Request::Cancel(id.0, subscription)).is_none() {
-                    link.gone.cancel();
-                }
+                drop(link.call(Request::Cancel(id.0, subscription)));
                 return Some(Outcome::Error(ApiError::new(
                     ErrorCode::SourceNotLive,
                     "the LL-HLS output ended during creation",
@@ -738,6 +746,29 @@ mod tests {
         assert!(response.recv().await.unwrap().is_none());
     }
 
+    /// nextest isolates descriptor limits per test. Restore the limit
+    /// before yielding to the pump or asserting the results.
+    fn exhaust_reply_sockets(core: &Core, gone: &CancellationToken) {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+        let limit = getrlimit(Resource::Nofile);
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(0),
+                ..limit
+            },
+        )
+        .unwrap();
+        let metrics = core.metrics_snapshot().now_or_never();
+        let disconnected = gone.is_cancelled();
+        let cancel = core.cancel_subscription(ConnectionId(2), 1).now_or_never();
+        setrlimit(Resource::Nofile, limit).unwrap();
+        assert!(matches!(metrics, Some(None)));
+        assert!(!disconnected, "a failed read does not require cleanup");
+        assert!(matches!(cancel, Some(None)));
+    }
+
     #[tokio::test]
     async fn missing_outputs_and_cancelled_calls_leave_the_next_request_usable() {
         let supervisor = Arc::new(Supervisor::new(
@@ -809,7 +840,9 @@ mod tests {
                 link.failed("missing".into(), HlsCloseReason::InternalError);
                 assert!(core.cancel_subscription(ConnectionId(1), 2).await.is_none());
                 assert!(core.metrics_snapshot().await.is_some());
-                gone.cancel();
+                assert!(!gone.is_cancelled());
+                exhaust_reply_sockets(&core, &gone);
+                assert!(gone.is_cancelled());
             };
             tokio::join!(pump(tx, rx, queue, &gone), actions);
             core.disconnected().await;
