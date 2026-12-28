@@ -87,7 +87,7 @@ pub const DEFAULT_GOP_CACHE_FRAMES: usize = 1024;
 /// default address space (`limits.worker_address_space`, 1 GiB), from
 /// which the supervisor derives it. The window is a time
 /// (`prerecord_ms`), and what it holds follows the stream's bitrate; this
-/// bound on a connection's pre-record frames together, its rings' and those
+/// bound on the camera's pre-record frames together, its rings' and those
 /// its recordings have not written yet, only keeps a camera sending far
 /// more than any real one (30 s above about 140 Mbit/s) from taking its
 /// worker's memory, so that camera gets a shorter pre-record instead.
@@ -121,8 +121,8 @@ pub struct TrackLimits {
     /// The GOP cache keeps only the keyframe once a GOP has more frames
     /// than this, keyframe included; a keyframe alone is always kept.
     pub gop_cache_frames: usize,
-    /// The pre-record frames of a connection's tracks (video, audio, derived
-    /// ones too) take no more than this together, counted as
+    /// The pre-record budget for the worker. Connections with a nonzero
+    /// window divide it equally, each across its tracks, counted as
     /// [`PRERECORD_FRAME_OVERHEAD`](crate::prerecord::PRERECORD_FRAME_OVERHEAD)
     /// plus the payload per frame, whoever holds them: the rings, and the
     /// recordings that took them in a snapshot and have not written them yet. A
@@ -1823,7 +1823,7 @@ impl Track {
                 track = %self.id,
                 gop_bytes = truncation.gop_bytes,
                 held = truncation.held,
-                limit = self.limits.prerecord_bytes,
+                limit = truncation.limit,
                 truncations = truncation.count,
                 "prerecord: GOP exceeds prerecord_bytes, keeping only its start"
             );

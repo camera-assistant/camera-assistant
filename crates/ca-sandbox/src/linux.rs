@@ -494,10 +494,16 @@ const STATE_ACCESS: BitFlags<AccessFs> = landlock::make_bitflags!(AccessFs::{
 /// ports only.
 fn net_rules(profile: &Profile) -> Vec<(u16, BitFlags<AccessNet>)> {
     match profile {
-        Profile::Worker { connect_ports } => connect_ports
-            .iter()
-            .map(|&port| (port, AccessNet::ConnectTcp.into()))
-            .collect(),
+        Profile::Worker { connect_ports } => {
+            // Main and substreams commonly share the same RTSP listener.
+            let mut ports = connect_ports.clone();
+            ports.sort_unstable();
+            ports.dedup();
+            ports
+                .into_iter()
+                .map(|port| (port, AccessNet::ConnectTcp.into()))
+                .collect()
+        }
         Profile::Supervisor { .. } | Profile::Decoder => Vec::new(),
     }
 }
@@ -1181,7 +1187,7 @@ mod tests {
         assert!(!STATE_ACCESS.contains(AccessFs::Execute));
         assert!(!STATE_ACCESS.contains(AccessFs::MakeDir));
         let worker = Profile::Worker {
-            connect_ports: vec![554, 80],
+            connect_ports: vec![554, 80, 554],
         };
         let paths: Vec<_> = fs_rules(&supervisor)
             .into_iter()
@@ -1203,8 +1209,8 @@ mod tests {
         assert_eq!(
             net_rules(&worker),
             [
-                (554, AccessNet::ConnectTcp.into()),
-                (80, AccessNet::ConnectTcp.into())
+                (80, AccessNet::ConnectTcp.into()),
+                (554, AccessNet::ConnectTcp.into())
             ]
         );
         assert_eq!(net_rules(&Profile::Decoder), []);

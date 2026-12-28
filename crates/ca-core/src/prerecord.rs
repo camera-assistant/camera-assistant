@@ -217,6 +217,62 @@ impl fmt::Debug for PrerecordSnapshot {
     }
 }
 
+/// Camera-wide pre-record accounting. Each enabled connection gets an
+/// equal share. Frames retained by recordings still count after a window
+/// closes or shrinks, so the other rings must also fit the total.
+#[derive(Debug, Default)]
+pub struct PrerecordBudget {
+    /// Connections with a nonzero window, regardless of their track count.
+    enabled: AtomicUsize,
+    /// Charges across all connections, including snapshots.
+    held: AtomicUsize,
+}
+
+/// One connection's participation, released even on a channel error.
+#[derive(Debug, Default)]
+pub struct PrerecordShare {
+    /// The worker's budget.
+    budget: Arc<PrerecordBudget>,
+    /// Whether this connection currently takes a share.
+    enabled: bool,
+}
+
+impl PrerecordShare {
+    /// Joins a camera without taking a share until pre-record is enabled.
+    pub fn new(budget: Arc<PrerecordBudget>) -> Self {
+        Self {
+            budget,
+            enabled: false,
+        }
+    }
+
+    /// Changes the divisor only when crossing the zero-window boundary.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            if enabled {
+                self.budget.enabled.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.budget.enabled.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The accounting shared by the connection's native and staging tracks.
+    pub(crate) fn shared(&self) -> Arc<PrerecordShared> {
+        Arc::new(PrerecordShared {
+            budget: Arc::clone(&self.budget),
+            ..Default::default()
+        })
+    }
+}
+
+impl Drop for PrerecordShare {
+    fn drop(&mut self) {
+        self.set_enabled(false);
+    }
+}
+
 /// What every ring of one connection shares: the floor its audio rings
 /// trim by, and what its pre-record frames take together, which the one bound
 /// of `prerecord_bytes` applies to. Written by the tracks' source tasks and,
@@ -224,6 +280,8 @@ impl fmt::Debug for PrerecordSnapshot {
 /// lock is never held for more than a copy, and the count is atomic.
 #[derive(Debug, Default)]
 pub(crate) struct PrerecordShared {
+    /// Includes charges from other connections, even after they stop.
+    budget: Arc<PrerecordBudget>,
     /// The oldest capture time of any keyframe the connection's leading
     /// video ring holds, but never later than its arrival
     /// ([`Prerecord::oldest`]); `None` while it holds nothing.
@@ -255,8 +313,24 @@ impl PrerecordShared {
         self.held.load(Ordering::SeqCst)
     }
 
+    /// Fit the equal share and the bytes left by other connections.
+    /// Their snapshots may outlive their pre-record windows.
+    fn limit(&self, cap: usize, held: usize) -> usize {
+        let share = cap
+            .checked_div(self.budget.enabled.load(Ordering::SeqCst))
+            .unwrap_or(cap);
+        let others = self.budget.held.load(Ordering::SeqCst).saturating_sub(held);
+        share.min(cap.saturating_sub(others))
+    }
+
     /// A frame came to count `bytes`.
     fn add(&self, bytes: usize) {
+        let _previous = self
+            .budget
+            .held
+            .update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                held.saturating_add(bytes)
+            });
         let _previous = self
             .held
             .update(Ordering::SeqCst, Ordering::SeqCst, |held| {
@@ -266,6 +340,12 @@ impl PrerecordShared {
 
     /// A frame that counted `bytes` is gone.
     fn sub(&self, bytes: usize) {
+        let _previous = self
+            .budget
+            .held
+            .update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                held.saturating_sub(bytes)
+            });
         let _previous = self
             .held
             .update(Ordering::SeqCst, Ordering::SeqCst, |held| {
@@ -393,6 +473,8 @@ pub(crate) struct ChargedFrame {
 /// A GOP outgrew what the ring may hold and a log line is due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Truncation {
+    /// Bytes this connection could use at the time of truncation.
+    pub(crate) limit: usize,
     /// What the GOP would have counted with the frame that did not fit.
     pub(crate) gop_bytes: usize,
     /// What the connection's pre-record frames would have counted with it,
@@ -617,7 +699,7 @@ impl Prerecord {
             self.push_floor_key(frame);
             let start = self.window_start(frame.arrival, window);
             self.drop_front(start);
-            let (start, _) = self.fitting_start(self.shared.held(), cap);
+            let (start, _, _) = self.fitting_start(cap);
             self.drop_front(start);
             return None;
         }
@@ -627,9 +709,9 @@ impl Prerecord {
             return None;
         }
         self.append(frame, cost);
-        let (start, held) = self.fitting_start(self.shared.held(), cap);
+        let (start, held, limit) = self.fitting_start(cap);
         self.drop_front(start);
-        if held > cap {
+        if held > limit {
             // Even from its keyframe the GOP does not fit what the rest
             // leaves: the frame goes again, and the GOP stops here.
             let gop_bytes = self.bytes;
@@ -640,6 +722,7 @@ impl Prerecord {
                 .truncation_log
                 .hit(frame.arrival)
                 .map(|count| Truncation {
+                    limit,
                     gop_bytes,
                     held,
                     count,
@@ -674,7 +757,7 @@ impl Prerecord {
             }),
         };
         self.drop_front(stale);
-        let (start, _) = self.fitting_start(self.shared.held(), cap);
+        let (start, _, _) = self.fitting_start(cap);
         self.drop_front(start);
     }
 
@@ -865,24 +948,27 @@ impl Prerecord {
     /// Where the ring starts so that the connection's pre-record frames,
     /// counting `held` with this ring's newest, fit in `cap`: the oldest
     /// start that fits, else the newest start, which is always kept; and
-    /// what they count from there. Dropping a frame frees what it counts
+    /// what they count from there and the effective limit.
+    /// Dropping a frame frees what it counts
     /// only when the ring is its last holder ([`RingFrame::frees`]): one
     /// a recording has not written yet stays counted, so the ring holds that
     /// much less. Stops at the first start that fits, so it costs what it
     /// drops.
-    fn fitting_start(&self, held: usize, cap: usize) -> (usize, usize) {
+    fn fitting_start(&self, cap: usize) -> (usize, usize, usize) {
+        let held = self.shared.held();
+        let limit = self.shared.limit(cap, held);
         let mut left = held;
         let mut start = (0, held);
         for (index, entry) in self.frames.iter().enumerate() {
             if self.starts_at(&entry.frame) {
                 start = (index, left);
-                if left <= cap {
+                if left <= limit {
                     break;
                 }
             }
             left = left.saturating_sub(entry.frees());
         }
-        start
+        (start.0, start.1, limit)
     }
 
     /// The held frames from the newest keyframe captured at or before
@@ -1020,6 +1106,54 @@ mod tests {
     }
 
     #[test]
+    fn only_enabled_connections_split_the_camera_budget_and_snapshots_stay_charged() {
+        let budget = Arc::new(PrerecordBudget::default());
+        let mut main = PrerecordShare::new(Arc::clone(&budget));
+        let mut sub = PrerecordShare::new(Arc::clone(&budget));
+        let mut a = Prerecord::new(true, main.shared());
+        let mut b = Prerecord::new(true, sub.shared());
+        let recording = Recording::new();
+        let cap = 4 * c(10);
+        let window = Some(Duration::from_secs(10));
+        main.set_enabled(true);
+        main.set_enabled(true);
+        a.set_window(window);
+        for ms in 0..4 {
+            a.push(&recording.frame(ms, true, 10), cap, || None);
+        }
+        assert_eq!(held(&a), [0, 1, 2, 3]);
+        sub.set_enabled(true);
+        b.set_window(window);
+        for ms in 4..8 {
+            a.push(&recording.frame(ms, true, 10), cap, || None);
+        }
+        assert_eq!(
+            held(&a),
+            [6, 7],
+            "an enabled but idle stream gets its share"
+        );
+        for ms in 4..8 {
+            b.push(&recording.frame(ms, true, 10), cap, || None);
+        }
+        assert_eq!(held(&a), [6, 7]);
+        assert_eq!(held(&b), [6, 7]);
+        let snapshot = b.snapshot(recording.at(6)).unwrap();
+        b.set_window(None);
+        drop(sub);
+        for ms in 8..12 {
+            a.push(&recording.frame(ms, true, 10), cap, || None);
+        }
+        assert_eq!(held(&a), [10, 11]);
+        drop(snapshot);
+        for ms in 12..14 {
+            a.push(&recording.frame(ms, true, 10), cap, || None);
+        }
+        assert_eq!(held(&a), [10, 11, 12, 13]);
+        main.set_enabled(false);
+        assert_eq!(budget.enabled.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn a_video_ring_drops_whole_gops_once_the_second_keyframe_is_a_window_old() {
         let recording = Recording::new();
         let mut ring = ring(true, 2000);
@@ -1140,6 +1274,7 @@ mod tests {
         assert_eq!(
             ring.push(&recording.frame(500, false, 3 * c(10)), cap, || None),
             Some(Truncation {
+                limit: cap,
                 gop_bytes: 2 * c(10) + c(3 * c(10)),
                 held: 2 * c(10) + c(3 * c(10)),
                 count: 1
@@ -1173,6 +1308,7 @@ mod tests {
         assert_eq!(
             ring.push(&recording.frame(750, false, 10), cap, || None),
             Some(Truncation {
+                limit: cap,
                 gop_bytes: 4 * c(10),
                 held: 4 * c(10),
                 count: 1
@@ -1284,6 +1420,7 @@ mod tests {
             recording.shifted(capture, arrival, keyframe)
         };
         let truncation = Some(Truncation {
+            limit: cap,
             gop_bytes: 3 * c(10),
             held: 3 * c(10),
             count: 1,
@@ -2074,6 +2211,7 @@ mod tests {
         assert_eq!(
             ring.push(&recording.frame(1500, false, 10), cap, || None),
             Some(Truncation {
+                limit: cap,
                 gop_bytes: 3 * c(10),
                 held: 7 * c(10),
                 count: 1

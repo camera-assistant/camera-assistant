@@ -14,8 +14,13 @@ use serde::{Deserialize, Serialize};
 /// What the supervisor tells a worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToWorker {
-    /// Run this source connection until told to stop. A worker runs one.
+    /// Run this source connection until told to stop. One per channel.
     RunSource(SourceSpec),
+    /// Start another connection on the attached control socket. Its
+    /// commands and reports (including grants, statistics and shutdown)
+    /// use that socket exclusively. Only the inherited channel accepts
+    /// attachments, owns the shared viewer sockets and stops the process.
+    Attach(SourceSpec),
     /// The grant for the connection attempt the worker last announced
     /// (`Connecting` or `Reconnecting`): it may connect now. The supervisor
     /// holds a `sources.connect_concurrency` permit for it until the
@@ -195,6 +200,7 @@ impl ToWorker {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::RunSource(_) => "run_source",
+            Self::Attach(_) => "attach",
             Self::ConnectGranted => "connect_granted",
             Self::Shutdown { .. } => "shutdown",
             Self::Sockets => "sockets",
@@ -1652,6 +1658,7 @@ mod tests {
         };
         vec![
             (ToWorker::RunSource(source.clone()), "run_source"),
+            (ToWorker::Attach(source.clone()), "attach"),
             (ToWorker::ConnectGranted, "connect_granted"),
             (ToWorker::Shutdown { deadline_ms: 1 }, "shutdown"),
             (ToWorker::Sockets, "sockets"),

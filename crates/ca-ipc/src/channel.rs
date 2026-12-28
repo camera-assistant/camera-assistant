@@ -1,4 +1,4 @@
-//! The control channel: one `SOCK_STREAM` socketpair per worker, carrying
+//! Control channels: one `SOCK_STREAM` socketpair per connection, carrying
 //! length-prefixed messages with descriptors attached by `SCM_RIGHTS`.
 //!
 //! Implements `unix(7)` socketpairs and `cmsg(3)` `SCM_RIGHTS`. A frame is
@@ -230,11 +230,16 @@ impl Sender {
     }
 }
 
-/// One `sendmsg`.
+/// Use `sendmsg` only for descriptors. The worker sandbox restricts it
+/// to the inherited control socket and shared UDP socket. Reports on
+/// attached sockets carry only bytes and use `send(2)`.
 fn send_once(fd: BorrowedFd<'_>, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
+    if fds.is_empty() {
+        return Ok(rustix::net::send(fd, bytes, send_flags())?);
+    }
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
-    if !fds.is_empty() && !ancillary.push(SendAncillaryMessage::ScmRights(fds)) {
+    if !ancillary.push(SendAncillaryMessage::ScmRights(fds)) {
         return Err(io::Error::other(
             "ancillary buffer too small for the descriptors",
         ));

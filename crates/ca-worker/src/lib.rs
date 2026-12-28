@@ -2,15 +2,16 @@
 //! derived tracks, the session manager with each session's talk-back
 //! uplink track, the arbiter that picks the backchannel's one talker, the
 //! event recordings written from the tracks' pre-record rings into the pipes the
-//! supervisor passes, and the once-per-second stats push, for one camera
-//! connection.
+//! supervisor passes, and the once-per-second stats push, for the connections
+//! of one camera.
 //!
 //! Everything a worker does apart from parsing protocols. It takes the factory
 //! registries the binary filled, receives control messages from the
 //! supervisor on the channel it inherited as stdin and runs `ca-core` for
 //! its `SourceConnection`. Kept out of the binary so it is a library with
-//! tests; the counterpart of `ca-supervisor`. A worker runs exactly one
-//! source; a second `RunSource` is a protocol error. Its sockets come
+//! tests; the counterpart of `ca-supervisor`. Each control channel runs one
+//! source. The inherited channel owns the process and receives further
+//! connections with their own sockets via `Attach`. The viewer sockets come
 //! once too: a second `Sockets` message is refused and its descriptors
 //! closed.
 //!
@@ -36,6 +37,7 @@ mod talkback;
 #[cfg(test)]
 mod test_logs;
 
+use std::collections::HashSet;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::Arc;
@@ -46,6 +48,7 @@ use ca_codec::transcode::recording::ToOpus;
 use ca_core::backoff::{BackoffPosition, ReconnectBackoff};
 use ca_core::clock::{Clock, SystemClock};
 use ca_core::clock_map::ClockMapper;
+use ca_core::prerecord::{PrerecordBudget, PrerecordShare};
 use ca_core::registry::Registries;
 use ca_core::runner::{ConnectGate, ProbeAsk, ProbeGate, RunnerConfig, RunnerEvent, SourceRunner};
 use ca_core::session::SessionLimits;
@@ -62,6 +65,7 @@ use ca_ipc::{
     RecordingSpec, Sender, SessionEvent, SessionSpec, SignalCommand, SignalReport, SourceSpec,
     SourceState, SourceTarget, ToSupervisor, ToWorker, TrackInfo, TrackStats, WorkerStats,
 };
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -137,8 +141,11 @@ pub enum Error {
         /// What was wrong.
         message: String,
     },
-    /// A second `RunSource` on a worker that runs one.
-    #[error("a worker runs one source; a second RunSource is a protocol error")]
+    /// An invalid attachment or a switch targeting a different connection.
+    #[error("invalid camera connection channel")]
+    InvalidConnection,
+    /// A second `RunSource` on a channel that runs one.
+    #[error("a connection runs one source; a second RunSource is a protocol error")]
     SecondSource,
     /// A `SwitchSource` before any `RunSource`.
     #[error("a source switch before any source is a protocol error")]
@@ -187,7 +194,7 @@ pub fn run(
     Ok(reason)
 }
 
-/// The one source a worker runs.
+/// The active source of a connection.
 struct Running {
     /// Stops the runner.
     cancel: CancellationToken,
@@ -266,15 +273,170 @@ pub async fn serve(
     settings: &Settings,
     memory: Option<OwnedFd>,
 ) -> Result<ExitReason, Error> {
-    let (tx, mut rx) = channel.split();
+    let (attach, mut requests) = mpsc::channel(1);
+    let (stop, shutdown) = watch::channel(None);
+    let budget = Arc::new(PrerecordBudget::default());
+    let main = serve_connection(
+        channel,
+        Arc::clone(&registries),
+        Arc::clone(&clock),
+        settings,
+        Arc::clone(&budget),
+        Role::Main {
+            memory,
+            attach,
+            stop,
+        },
+    );
+    tokio::pin!(main);
+    let mut ids = HashSet::new();
+    let mut streams = FuturesUnordered::new();
+    let mut result = loop {
+        tokio::select! {
+            result = &mut main => break result,
+            Some((spec, channel)) = requests.recv() => {
+                let id = spec.connection_id.clone();
+                if !ids.insert(id.clone()) {
+                    tracing::warn!(connection = %id, "duplicate camera connection refused");
+                    continue;
+                }
+                let stream = serve_connection(channel, Arc::clone(&registries), Arc::clone(&clock),
+                    settings, Arc::clone(&budget), Role::Stream { spec, shutdown: shutdown.clone() });
+                streams.push(async move {
+                    let result = stream.await;
+                    (id, result)
+                });
+            }
+            Some((id, result)) = streams.next() => {
+                ids.remove(&id);
+                match result {
+                    Ok(reason) => tracing::info!(connection = %id, ?reason, "camera connection ended"),
+                    Err(error) => tracing::warn!(connection = %id, %error, "camera connection failed"),
+                }
+            }
+        }
+    };
+    // The main channel has broadcast shutdown or dropped the sender on
+    // EOF. Drain the remaining connections so their recordings can finish.
+    while let Some((_, ended)) = streams.next().await {
+        result = result.and_then(|reason| ended.map(|_| reason));
+    }
+    result
+}
+
+/// Only the inherited socket can add connections and stop the worker.
+enum Role {
+    /// Process control plus the original single-stream protocol.
+    Main {
+        /// Passed once, with Ready.
+        memory: Option<OwnedFd>,
+        /// New connections for the camera loop.
+        attach: mpsc::Sender<(SourceSpec, Channel)>,
+        /// Broadcast before starting local teardown.
+        stop: watch::Sender<Option<u32>>,
+    },
+    /// A connection whose entire protocol uses the passed descriptor.
+    Stream {
+        /// Starts without a second `Ready` or `RunSource`.
+        spec: SourceSpec,
+        /// Parent deadline, or channel closure on supervisor loss.
+        shutdown: watch::Receiver<Option<u32>>,
+    },
+}
+
+impl Role {
+    /// Announces process readiness once, or starts the attached stream.
+    async fn start(&mut self, serving: &mut Serving<'_>) -> Result<(), Error> {
+        match self {
+            Self::Stream { spec, .. } => return serving.on_run_source(spec),
+            Self::Main { memory, .. } => {
+                let fds: Vec<BorrowedFd<'_>> = memory.iter().map(AsFd::as_fd).collect();
+                serving
+                    .tx
+                    .send_msg(
+                        &ToSupervisor::Ready {
+                            pid: std::process::id(),
+                        },
+                        &fds,
+                    )
+                    .await?;
+                drop(fds);
+                tracing::info!(memory = memory.is_some(), "worker ready");
+                drop(memory.take());
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Process-wide commands stay on the inherited channel. A stream
+    /// cannot replace the shared UDP descriptor or create nested streams.
+    async fn dispatch(
+        &self,
+        serving: &mut Serving<'_>,
+        decoded: Decoded<ToWorker>,
+    ) -> Result<Option<ExitReason>, Error> {
+        match (self, &decoded.message) {
+            (Self::Main { attach, .. }, ToWorker::Attach(spec)) => {
+                if serving.connection.as_ref() == Some(&spec.connection_id) {
+                    tracing::warn!(connection = %spec.connection_id, "duplicate main connection refused");
+                    return Ok(None);
+                }
+                let [fd]: [OwnedFd; 1] = decoded
+                    .fds
+                    .try_into()
+                    .map_err(|_| Error::InvalidConnection)?;
+                if serving.connection.is_none() || decoded.fds_truncated {
+                    return Err(Error::InvalidConnection);
+                }
+                let channel = Channel::from_fd(fd).map_err(IpcError::Io)?;
+                attach
+                    .send((spec.clone(), channel))
+                    .await
+                    .map_err(|_| Error::InvalidConnection)?;
+                return Ok(None);
+            }
+            (Self::Main { stop, .. }, ToWorker::Shutdown { deadline_ms }) => {
+                stop.send_replace(Some(*deadline_ms));
+            }
+            (Self::Stream { .. }, ToWorker::Sockets) => return Err(Error::InvalidConnection),
+            _ => {}
+        }
+        serving.on_decoded(decoded).await
+    }
+
+    /// Waits for process shutdown on attached connections only.
+    async fn stopping(&mut self) -> Option<u32> {
+        match self {
+            Self::Main { .. } => std::future::pending().await,
+            Self::Stream { shutdown, .. } => {
+                let _changed = shutdown.changed().await;
+                *shutdown.borrow()
+            }
+        }
+    }
+}
+
+/// Drives a single addressable connection with its own grants and reports.
+async fn serve_connection(
+    channel: Channel,
+    registries: Arc<Registries>,
+    clock: Arc<dyn Clock>,
+    settings: &Settings,
+    budget: Arc<PrerecordBudget>,
+    mut role: Role,
+) -> Result<ExitReason, Error> {
+    let (tx, rx) = channel.split();
     let (runner_tx, runner_rx) = mpsc::channel::<RunnerEvent>(64);
     let (standby_tx, standby_rx) = mpsc::channel::<RunnerEvent>(64);
-    let (session_tx, mut session_rx) = mpsc::channel::<(String, SessionEvent)>(256);
+    let (session_tx, session_rx) = mpsc::channel::<(String, SessionEvent)>(256);
     let (recording_tx, recording_rx) = mpsc::channel::<(String, RecordingReport)>(64);
     let (live_tx, live_rx) = mpsc::channel::<(String, LiveReport)>(64);
-    let (probes, mut probe_asks) = ProbeGate::closed();
+    let (probes, probe_asks) = ProbeGate::closed();
     let (signaling, signal_rx) = WorkerSignaling::new();
     let mut serving = Serving {
+        share: PrerecordShare::new(budget),
+        connection: None,
         tx,
         registries,
         clock: Arc::clone(&clock),
@@ -300,31 +462,42 @@ pub async fn serve(
         signaling,
         signal_rx,
     };
-    let fds: Vec<BorrowedFd<'_>> = memory.iter().map(AsFd::as_fd).collect();
-    serving
-        .tx
-        .send_msg(
-            &ToSupervisor::Ready {
-                pid: std::process::id(),
-            },
-            &fds,
-        )
-        .await?;
-    drop(fds);
-    tracing::info!(memory = memory.is_some(), "worker ready");
-    drop(memory);
+    role.start(&mut serving).await?;
+    let result = drive(&mut serving, &mut role, rx, session_rx, probe_asks).await;
+    if let (Err(_), Role::Stream { .. }) = (&result, role) {
+        // A failed attachment leaves the process alive. Stop its tasks
+        // before releasing its identity for a later attachment.
+        let _stopped = serving.on_supervisor_gone().await;
+    }
+    result
+}
 
+/// Multiplexes control, runner events, output reports and the stats timer
+/// for one connection. Its caller also tears down a failed attachment.
+async fn drive(
+    serving: &mut Serving<'_>,
+    role: &mut Role,
+    mut rx: ca_ipc::Receiver,
+    mut session_rx: mpsc::Receiver<(String, SessionEvent)>,
+    mut probe_asks: mpsc::UnboundedReceiver<ProbeAsk>,
+) -> Result<ExitReason, Error> {
+    let clock = Arc::clone(&serving.clock);
     let mut stats_tick = clock.sleep(STATS_INTERVAL);
     loop {
         tokio::select! {
             message = rx.recv_decoded::<ToWorker>() => match message? {
                 None => return serving.on_supervisor_gone().await,
                 Some(decoded) => {
-                    if let Some(reason) = serving.on_decoded(decoded).await? {
+                    if let Some(reason) = role.dispatch(serving, decoded).await? {
                         return serving.flush(reason, &mut session_rx).await;
                     }
                 }
             },
+            deadline = role.stopping() => {
+                let Some(ms) = deadline else { return serving.on_supervisor_gone().await };
+                let reason = serving.on_shutdown(ms).await?;
+                return serving.flush(reason, &mut session_rx).await;
+            }
             Some(event) = serving.runner_rx.recv() => serving.on_runner_event(event).await?,
             Some(event) = serving.standby_rx.recv() => {
                 serving.on_standby_event(event).await?;
@@ -376,6 +549,10 @@ async fn output_report(
 
 /// What `serve` keeps between control messages.
 struct Serving<'a> {
+    /// This channel's identity once its first source starts.
+    connection: Option<String>,
+    /// Counts this connection once regardless of tracks or standbys.
+    share: PrerecordShare,
     /// The channel to the supervisor.
     tx: Sender,
     /// The factories.
@@ -536,6 +713,7 @@ impl Serving<'_> {
         fds: Vec<OwnedFd>,
     ) -> Result<Option<ExitReason>, Error> {
         match message {
+            ToWorker::Attach(_) => return Err(Error::InvalidConnection),
             ToWorker::RunSource(spec) => self.on_run_source(&spec)?,
             ToWorker::ConnectGranted => self.on_connect_granted(),
             ToWorker::SwitchSource(spec) => self.on_switch_source(&spec).await?,
@@ -647,7 +825,7 @@ impl Serving<'_> {
         Ok(())
     }
 
-    /// `RunSource`: starts the worker's one source, its tracks keeping
+    /// `RunSource`: starts this connection's source, its tracks keeping
     /// the window `spec` names once they are declared.
     fn on_run_source(&mut self, spec: &SourceSpec) -> Result<(), Error> {
         if self.running.is_some() {
@@ -655,6 +833,7 @@ impl Serving<'_> {
         }
         self.running = Some(start_source(
             spec,
+            &self.share,
             &self.registries,
             &self.clock,
             self.settings,
@@ -663,7 +842,8 @@ impl Serving<'_> {
             &self.signaling,
             self.runner_tx.clone(),
         )?);
-        self.prerecord = prerecord_window(spec.prerecord_ms);
+        self.connection = Some(spec.connection_id.clone());
+        self.on_prerecord(spec.prerecord_ms);
         Ok(())
     }
 
@@ -671,6 +851,7 @@ impl Serving<'_> {
     /// once; nothing reconnects.
     fn on_prerecord(&mut self, ms: u32) {
         self.prerecord = prerecord_window(ms);
+        self.share.set_enabled(self.prerecord.is_some());
         tracing::debug!(window_ms = ms, "pre-record window received");
         self.apply_prerecord();
     }
@@ -1009,9 +1190,11 @@ impl Serving<'_> {
         let Some(running) = self.running.as_ref() else {
             return Err(Error::SwitchWithoutSource);
         };
+        if self.connection.as_ref() != Some(&spec.connection_id) {
+            return Err(Error::InvalidConnection);
+        }
         let staging = TrackSet::staging(running.tracks.tracks());
-        self.prerecord = prerecord_window(spec.prerecord_ms);
-        self.apply_prerecord();
+        self.on_prerecord(spec.prerecord_ms);
         if let Some(replaced) = self.standby.take() {
             tracing::info!("standby source replaced before it took over");
             replaced.staging.disarm();
@@ -1369,6 +1552,7 @@ async fn refuse_reoffer(tx: &mut Sender, session_id: String, message: &str) -> R
 )]
 fn start_source(
     spec: &SourceSpec,
+    share: &PrerecordShare,
     registries: &Registries,
     clock: &Arc<dyn Clock>,
     settings: &Settings,
@@ -1377,7 +1561,7 @@ fn start_source(
     signaling: &Arc<WorkerSignaling>,
     events: mpsc::Sender<RunnerEvent>,
 ) -> Result<Running, Error> {
-    let native = TrackSet::new(settings.limits, clock.now());
+    let native = TrackSet::with_prerecord(settings.limits, clock.now(), share);
     let runner = start_runner(
         spec,
         registries,
@@ -5398,6 +5582,8 @@ mod tests {
         let (runner_tx, runner_rx) = mpsc::channel(64);
         let (standby_tx, standby_rx) = mpsc::channel(64);
         let serving = Serving {
+            share: PrerecordShare::default(),
+            connection: None,
             tx,
             registries: registries(),
             clock: Arc::new(FakeClock::default()),
@@ -6315,6 +6501,166 @@ mod tests {
             ended(h.worker).await.unwrap().unwrap(),
             ExitReason::Shutdown
         );
+    }
+
+    /// Refused attachments close their own sockets. The primary channel
+    /// stays available even when an attached channel breaks protocol.
+    #[tokio::test]
+    async fn duplicate_ids_and_cross_connection_commands_cannot_replace_a_stream() {
+        async fn attach(h: &mut Harness, id: &str) -> (Sender, Receiver) {
+            let (channel, fd) = Channel::pair().unwrap();
+            let mut source = spec("fake://cam/sub", "null");
+            source.connection_id = id.into();
+            h.tx.send_msg(&ToWorker::Attach(source), &[fd.as_fd()])
+                .await
+                .unwrap();
+            channel.split()
+        }
+        let mut h = start();
+        h.next().await;
+        h.tx.send_msg(&ToWorker::RunSource(spec("fake://cam/main", "null")), &[])
+            .await
+            .unwrap();
+        until_live(&mut h).await;
+        let (mut sub, mut reports) = attach(&mut h, "sub").await;
+        assert!(matches!(
+            within(reports.recv_msg::<ToSupervisor>()).await.unwrap(),
+            Some((ToSupervisor::SourceState(SourceState::Connecting { .. }), _))
+        ));
+        for id in ["c1", "sub"] {
+            let (_tx, mut refused) = attach(&mut h, id).await;
+            assert!(within(refused.recv()).await.unwrap().is_none());
+        }
+        sub.send_msg(
+            &ToWorker::SwitchSource(spec("fake://cam/main", "null")),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(within(reports.recv()).await.unwrap().is_none());
+        for (id, command) in [
+            ("sockets", ToWorker::Sockets),
+            ("nested", ToWorker::Attach(spec("fake://cam/", "null"))),
+        ] {
+            let (mut tx, mut rx) = attach(&mut h, id).await;
+            assert!(within(rx.recv()).await.unwrap().is_some());
+            tx.send_msg(&command, &[]).await.unwrap();
+            assert!(within(rx.recv()).await.unwrap().is_none());
+        }
+        let (_tx, mut rx) = attach(&mut h, "last").await;
+        assert!(within(rx.recv()).await.unwrap().is_some());
+        drop((h.tx, h.rx));
+        assert_eq!(
+            ended(h.worker).await.unwrap().unwrap(),
+            ExitReason::SupervisorGone
+        );
+        assert!(within(rx.recv()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_attachment_requires_a_main_source_and_one_socket() {
+        for has_socket in [false, true] {
+            let mut h = start();
+            h.next().await;
+            let (_channel, remote) = Channel::pair().unwrap();
+            let fds = [remote.as_fd()];
+            h.tx.send_msg(
+                &ToWorker::Attach(spec("fake://cam/sub", "null")),
+                if has_socket { &fds } else { &[] },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                ended(h.worker).await.unwrap(),
+                Err(Error::InvalidConnection)
+            ));
+        }
+    }
+
+    /// Runs a silent substream next to a main stream producing keyframes.
+    /// Holding the substream's retry grant must leave the main ring filling.
+    #[tokio::test]
+    async fn substream_reconnects_independently_of_the_main_ring() {
+        async fn next(rx: &mut Receiver) -> ToSupervisor {
+            within(rx.recv_msg::<ToSupervisor>())
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+        }
+
+        let mut settings = settings();
+        settings.runner.stall_video = Duration::from_secs(3);
+        let mut h = start_with_settings(registries(), settings);
+        h.next().await;
+        let mut main = spec("fake://cam/main", r#"{"keyframes_every_ms":100}"#);
+        main.prerecord_ms = 30_000;
+        h.tx.send_msg(&ToWorker::RunSource(main), &[])
+            .await
+            .unwrap();
+        until_live(&mut h).await;
+        let mut sub = spec("fake://cam/sub", "null");
+        sub.connection_id = "sub".into();
+        let (channel, fd) = Channel::pair().unwrap();
+        h.tx.send_msg(&ToWorker::Attach(sub), &[fd.as_fd()])
+            .await
+            .unwrap();
+        drop(fd);
+        let (mut tx, mut rx) = channel.split();
+        assert!(matches!(
+            next(&mut rx).await,
+            ToSupervisor::SourceState(SourceState::Connecting { .. })
+        ));
+        tx.send_msg(&ToWorker::ConnectGranted, &[]).await.unwrap();
+        while !matches!(
+            next(&mut rx).await,
+            ToSupervisor::SourceState(SourceState::Live)
+        ) {}
+        let mut saw_sub_stats = false;
+        within(async {
+            loop {
+                tokio::select! {
+                    message = rx.recv_msg::<ToSupervisor>() => {
+                        let report = message.unwrap().unwrap().0;
+                        if matches!(report, ToSupervisor::SourceState(SourceState::Reconnecting { .. })) {
+                            break;
+                        }
+                        if let ToSupervisor::Stats(stats) = report {
+                            assert!(stats.tracks.iter().any(|(id, _)| id == "v0"));
+                            assert!(video_prerecord(&stats).is_none());
+                            saw_sub_stats = true;
+                        }
+                    },
+                    () = tokio::task::yield_now() => h.clock.advance(Duration::from_millis(20)),
+                }
+            }
+        })
+        .await;
+        assert!(saw_sub_stats);
+        let seen = messages_until(&mut h, |seen| seen.iter().any(|m| {
+            matches!(m, ToSupervisor::Stats(s) if video_prerecord(s).is_some_and(|r| r.held_ms >= 4_000))
+        })).await;
+        assert!(!seen.iter().any(|m| matches!(
+            source_state(m),
+            Some(SourceState::Reconnecting { .. } | SourceState::Backoff { .. })
+        )));
+        tx.send_msg(&ToWorker::ConnectGranted, &[]).await.unwrap();
+        while !matches!(
+            next(&mut rx).await,
+            ToSupervisor::SourceState(SourceState::Live)
+        ) {}
+        h.tx.send_msg(&ToWorker::Shutdown { deadline_ms: 2_000 }, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            ended(h.worker).await.unwrap().unwrap(),
+            ExitReason::Shutdown
+        );
+        let mut stopped = false;
+        while let Some((report, _)) = rx.recv_msg::<ToSupervisor>().await.unwrap() {
+            stopped |= matches!(report, ToSupervisor::SourceState(SourceState::Stopped));
+        }
+        assert!(stopped);
     }
 
     /// The source's `prerecord_ms` gives its tracks the window once they are
