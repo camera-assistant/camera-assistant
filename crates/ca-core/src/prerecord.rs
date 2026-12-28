@@ -686,6 +686,8 @@ impl Prerecord {
         floor: impl FnOnce() -> Option<Instant>,
     ) -> Option<Truncation> {
         let window = self.window?;
+        // Reading the floor may itself trigger a push on another track.
+        let audio_floor = if self.video { None } else { floor() };
         let shared = Arc::clone(&self.shared);
         let _admission = shared
             .budget
@@ -695,7 +697,7 @@ impl Prerecord {
         if self.video {
             self.push_video(frame, window, cap)
         } else {
-            self.push_audio(frame, window, cap, floor());
+            self.push_audio(frame, window, cap, audio_floor);
             None
         }
     }

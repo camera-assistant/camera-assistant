@@ -3800,11 +3800,19 @@ mod tests {
         let mut rig = Rig::with(Some(h264()), None, false, 16);
         let _reader = rig.start(spec(0, LONG, true));
         settle().await;
-        rig.recordings.running.clear();
+        let Handle { stop, task } = rig.recordings.running.remove("k1").unwrap();
+        drop(stop);
         assert_eq!(
             rig.until_closed().await,
             vec![closed("shutting_down", 0, 0, 0)]
         );
+        task.await.unwrap();
+
+        let mut rig = Rig::with(Some(h264()), None, false, 16);
+        let reader = rig.start(spec(0, LONG, true));
+        settle().await;
+        rig.recordings.running.clear();
+        assert_eq!(reader.rest().await, b"");
     }
 
     /// A recording reports its first `MAX_GAP_REPORTS` gaps one by one and
