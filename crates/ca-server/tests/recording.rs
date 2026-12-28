@@ -269,7 +269,7 @@ fn assert_ended_whole(fetched: &Fetched, recording_id: &str, events: &[Value], r
 }
 
 /// Supply only the test registry's input. The real core process opens
-/// its own socket and sends every put and reconciliation.
+/// its own socket and sends the complete snapshot.
 #[cfg(feature = "source-fake")]
 fn with_demand(test: &str, cam: &FakeCamera) -> (Daemon, SocketDir) {
     let dir = socket_dir(test);
@@ -295,8 +295,8 @@ fn with_demand(test: &str, cam: &FakeCamera) -> (Daemon, SocketDir) {
     (daemon, dir)
 }
 
-/// A fresh supervisor has no stream definitions. Replay them before
-/// committing demand, with no changes to the surviving core process.
+/// A fresh supervisor has no stream definitions. Replay them with
+/// the demand, with no changes to the surviving core process.
 #[cfg(feature = "source-fake")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn supervisor_restart_accepts_replayed_sources_and_demand() {
@@ -345,6 +345,19 @@ async fn core_crash_retains_the_camera_and_recovers_recording_from_its_ring() {
     daemon.first("core demand reconciled");
     let before = control.wait_window("main", 3000).await;
     let worker = before["sources"][0]["connection"]["worker"]["pid"].clone();
+    // A bad second definition must not clear the already warm first ring.
+    let invalid = control
+        .send(
+            json!({"type":"stream/reconcile","stream_ids":["main","other"],
+        "definitions":[{"id":1,"stream_id":"main","camera_id":"front",
+        "sources":[ca_testing::source(&cam.url(),json!({}))],"prerecord_ms":0},
+        {"id":2,"stream_id":"other","sources":[]}]}),
+        )
+        .await;
+    assert_eq!(
+        control.result_of(invalid).await["error"]["code"],
+        "invalid_request"
+    );
     let (id, first) = control
         .start_recording(json!({"stream_id":"main","duration_ms":60000}))
         .await;

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ca_api_types::command::{Command, StreamPut};
+use ca_api_types::command::StreamPut;
 use ca_core::backoff::CrashBackoff;
 use ca_core::clock::{Clock as _, SystemClock};
 use serde_json::json;
@@ -60,22 +60,11 @@ pub(crate) async fn follow(socket: PathBuf, mut demand: Demand) {
     }
 }
 
-/// Fresh command IDs belong to this socket. Suppress independent preloads
-/// so a partial replay cannot activate a new stream before the commit.
+/// Send one snapshot so failed or interrupted replays never leave partial puts.
 async fn replay(socket: &Path, streams: &[StreamPut]) -> Option<Client> {
     let mut client = Client::connect(socket).await.ok()?;
-    let mut ids = Vec::with_capacity(streams.len());
-    for stream in streams {
-        let mut put = stream.clone();
-        put.preload = false;
-        let mut command = serde_json::to_value(Command::StreamPut(put)).ok()?;
-        command.as_object_mut()?.remove("id");
-        if !client.call(command).await.ok()?.get("success")?.as_bool()? {
-            return None;
-        }
-        ids.push(&stream.stream_id);
-    }
-    let commit = json!({"type":"stream/reconcile","stream_ids":ids});
+    let ids: Vec<_> = streams.iter().map(|stream| &stream.stream_id).collect();
+    let commit = json!({"type":"stream/reconcile","stream_ids":ids,"definitions":streams});
     client
         .call(commit)
         .await
@@ -130,7 +119,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_put_never_commits_and_a_new_snapshot_replaces_the_previous_one() {
+    async fn rejected_snapshot_never_commits_and_a_new_snapshot_replaces_the_previous_one() {
         let socket = std::env::temp_dir().join(format!("ca-demand-{}.sock", std::process::id()));
         let listener = UnixListener::bind(&socket).unwrap();
         let (registry, rx) = watch::channel(None);
@@ -144,18 +133,16 @@ mod tests {
         let test = async {
             registry.send_replace(Some(vec![source("front"), source("rear")]));
             let mut ws = accept(&listener).await;
-            let first = request(&mut ws, 1, true).await;
-            assert_eq!(first["preload"], false);
-            assert_eq!(first["stream_id"], "front");
-            assert_eq!(request(&mut ws, 2, false).await["stream_id"], "rear");
+            let first = request(&mut ws, 1, false).await;
+            assert_eq!(first["type"], "stream/reconcile");
+            assert_eq!(first["stream_ids"], json!(["front", "rear"]));
+            assert_eq!(first["definitions"][1]["stream_id"], "rear");
             assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
             registry.send_replace(Some(vec![source("rear")]));
             let mut ws = accept(&listener).await;
-            assert_eq!(request(&mut ws, 1, true).await["stream_id"], "rear");
-            assert_eq!(
-                request(&mut ws, 2, true).await,
-                json!({"id":2,"type":"stream/reconcile","stream_ids":["rear"]})
-            );
+            let second = request(&mut ws, 1, true).await;
+            assert_eq!(second["stream_ids"], json!(["rear"]));
+            assert_eq!(second["definitions"].as_array().unwrap().len(), 1);
             // A pong proves the client has consumed the commit response and
             // is listening on the established connection before the change.
             ws.send(Message::Ping(b"ready".to_vec().into()))

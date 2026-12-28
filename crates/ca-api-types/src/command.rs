@@ -166,7 +166,7 @@ pub struct StreamList {
     pub id: u64,
 }
 
-/// Replace core demand only after all desired streams have been put.
+/// Validate and install definitions and replace core demand together.
 /// A missing list is an error. An empty one releases every core claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -177,6 +177,10 @@ pub struct StreamReconcile {
     /// Configured streams to keep connected across control disconnects.
     #[cfg_attr(feature = "schema", schemars(inner(regex(pattern = ID_PATTERN))))]
     pub stream_ids: Vec<String>,
+    /// Optional definitions to validate and install with the claims. Their
+    /// command IDs and preload flags do not affect independent clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub definitions: Vec<StreamPut>,
 }
 
 /// `stream/delete`; idempotent.
@@ -1017,27 +1021,31 @@ fn check_recording(start: &RecordingCreate) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Apply the same wire limits to standalone and reconciled definitions.
+fn check_put(put: &StreamPut) -> Result<(), ApiError> {
+    cap_stream_id(&put.stream_id)?;
+    if let Some(camera) = &put.camera_id {
+        cap_chars("camera_id", camera, MAX_ID_CHARS)?;
+    }
+    cap_items("sources", put.sources.len(), MAX_SOURCES)?;
+    for source in &put.sources {
+        cap_chars(
+            "sources[].url",
+            source.url().unwrap_or_default(),
+            MAX_URL_CHARS,
+        )?;
+        let pin = source.tls().and_then(TlsTrust::pin).unwrap_or_default();
+        cap_chars("sources[].tls.pin", pin, MAX_PIN_CHARS)?;
+    }
+    Ok(())
+}
+
 /// Holds a parsed command to the caps of [`crate::limits`], which the
 /// schema advertises; the first field over its cap is named, its value is
 /// not repeated.
 fn check_limits(command: &Command) -> Result<(), ApiError> {
     match command {
-        Command::StreamPut(put) => {
-            cap_stream_id(&put.stream_id)?;
-            if let Some(camera) = &put.camera_id {
-                cap_chars("camera_id", camera, MAX_ID_CHARS)?;
-            }
-            cap_items("sources", put.sources.len(), MAX_SOURCES)?;
-            for source in &put.sources {
-                cap_chars(
-                    "sources[].url",
-                    source.url().unwrap_or_default(),
-                    MAX_URL_CHARS,
-                )?;
-                let pin = source.tls().and_then(TlsTrust::pin).unwrap_or_default();
-                cap_chars("sources[].tls.pin", pin, MAX_PIN_CHARS)?;
-            }
-        }
+        Command::StreamPut(put) => check_put(put)?,
         Command::WebrtcOffer(offer) => {
             cap_stream_id(&offer.stream_id)?;
             let session_id = offer.session_id.as_deref().unwrap_or_default();
@@ -1071,10 +1079,13 @@ fn check_limits(command: &Command) -> Result<(), ApiError> {
         | Command::SessionAdopt(session) => {
             cap_chars("session_id", &session.session_id, MAX_ID_CHARS)?;
         }
-        Command::StreamReconcile(snapshot) => snapshot
-            .stream_ids
-            .iter()
-            .try_for_each(|id| cap_stream_id(id))?,
+        Command::StreamReconcile(snapshot) => {
+            snapshot
+                .stream_ids
+                .iter()
+                .try_for_each(|id| cap_stream_id(id))?;
+            snapshot.definitions.iter().try_for_each(check_put)?;
+        }
         Command::StreamGet(StreamGet { stream_id, .. })
         | Command::StreamDelete(StreamDelete { stream_id, .. }) => {
             cap_stream_id(stream_id)?;
@@ -1412,6 +1423,9 @@ mod tests {
     #[test]
     fn reconciliation_requires_a_list_and_bounds_every_stream_id() {
         assert!(parse_command(r#"{"id":1,"type":"stream/reconcile"}"#).is_err());
+        let nested = serde_json::json!({"id":1,"type":"stream/reconcile","stream_ids":["front"],
+            "definitions":[{"id":2,"stream_id":"front","camera_id":"x".repeat(MAX_ID_CHARS+1),"sources":[]}]});
+        assert!(parse_command(&nested.to_string()).is_err());
         let text = serde_json::json!({"id":1,"type":"stream/reconcile","stream_ids":["front", "x".repeat(MAX_ID_CHARS + 1)]});
         assert_eq!(
             parse_command(&text.to_string()).unwrap_err().error.code,

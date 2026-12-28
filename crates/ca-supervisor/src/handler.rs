@@ -17,7 +17,7 @@
 //! subscription for its stream, and the client's answer, candidates and
 //! errors back to its worker ([`crate::signaling`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -569,9 +569,7 @@ impl Supervisor {
             Err(error) => return Outcome::Error(error),
         };
         let mut state = self.shared.lock();
-        let before = state.stream_status(stream_id.as_str());
-        let existing = state.streams.get(stream_id.as_str());
-        let created = existing.is_none();
+        let created = !state.streams.contains_key(stream_id.as_str());
         if created
             && state.streams.len()
                 >= usize::try_from(self.settings.limits.max_streams).unwrap_or(usize::MAX)
@@ -581,6 +579,26 @@ impl Supervisor {
                     .with_detail("limit", "max_streams"),
             );
         }
+        if let Some(error) = source_in_use(&state, stream_id.as_str(), &validated) {
+            return Outcome::Error(error);
+        }
+        state.core_owned.remove(stream_id.as_str());
+        self.install_stream(&mut state, put, &stream_id, validated);
+        drop(state);
+        Outcome::Result(serde_json::to_value(StreamPutResult { created }).unwrap_or_default())
+    }
+
+    /// Infallible once the complete set has passed capacity and URL checks.
+    fn install_stream(
+        &self,
+        state: &mut State,
+        put: &StreamPut,
+        stream_id: &StreamId,
+        validated: Vec<ValidatedSource>,
+    ) {
+        let before = state.stream_status(stream_id.as_str());
+        let existing = state.streams.get(stream_id.as_str());
+        let created = existing.is_none();
         if let Some(entry) = existing.filter(|entry| {
             unchanged(entry, put, &validated)
                 && entry.sources.iter().all(|source| {
@@ -601,12 +619,7 @@ impl Supervisor {
                 state.follow_prerecord(connection, stream_id.as_str());
             }
             tracing::debug!(stream.id = %stream_id, "stream/put: unchanged");
-            return Outcome::Result(
-                serde_json::to_value(StreamPutResult { created: false }).unwrap_or_default(),
-            );
-        }
-        if let Some(error) = source_in_use(&state, stream_id.as_str(), &validated) {
-            return Outcome::Error(error);
+            return;
         }
         let reoriented = existing.is_some_and(|entry| entry.orientation != put.orientation);
         // The counters outlive a change of the stream.
@@ -615,14 +628,9 @@ impl Supervisor {
             entry.sources.iter().map(|s| s.connection.clone()).collect()
         });
 
-        let sources = self.bind_sources(
-            &mut state,
-            (&stream_id, put.prerecord_ms),
-            &previous,
-            validated,
-        );
+        let sources = self.bind_sources(state, (stream_id, put.prerecord_ms), &previous, validated);
         // Each once: a source that stays on its connection is in both.
-        let connections: std::collections::BTreeSet<String> = previous
+        let connections: BTreeSet<String> = previous
             .iter()
             .chain(sources.iter().map(|s| &s.connection))
             .cloned()
@@ -646,14 +654,14 @@ impl Supervisor {
             state.follow_prerecord(&connection, stream_id.as_str());
             state.route_waiting_opens(&connection, now);
         }
-        close_moved_sessions(&mut state, stream_id.as_str());
+        close_moved_sessions(state, stream_id.as_str());
         if reoriented {
             state.reorient_sessions(stream_id.as_str(), put.orientation);
         }
         if state.stream_status(stream_id.as_str()) != before {
             state.notify_stream(stream_id.as_str());
         }
-        drop(state);
+
         tracing::info!(
             event = "stream_put",
             stream.id = %stream_id,
@@ -663,7 +671,6 @@ impl Supervisor {
             prerecord_ms = put.prerecord_ms,
             "stream desired state set"
         );
-        Outcome::Result(serde_json::to_value(StreamPutResult { created }).unwrap_or_default())
     }
 
     /// Checks a `stream/put`'s stream id, its pre-record window against
@@ -791,7 +798,7 @@ impl Supervisor {
                 demand,
                 snapshot: ConnectionSnapshot::idle(self.shared.clock.wall_now()),
                 switches: 0,
-                streams: std::collections::BTreeSet::new(),
+                streams: BTreeSet::new(),
                 commands: commands.clone(),
                 talker: Talker::default(),
             },
@@ -848,26 +855,48 @@ impl Supervisor {
 
     /// Replace the complete set under one lock. A failed replay cannot
     /// release a ring, and a shared connection never sees a transient zero.
-    fn stream_reconcile(&self, ids: Vec<String>) -> Outcome {
+    fn stream_reconcile(&self, snapshot: ca_api_types::command::StreamReconcile) -> Outcome {
+        let desired: BTreeSet<_> = snapshot.stream_ids.into_iter().collect();
+        let mut staged = BTreeMap::new();
+        for put in snapshot.definitions {
+            if !desired.contains(&put.stream_id) || staged.contains_key(&put.stream_id) {
+                return Outcome::Error(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "each definition must name a claimed stream exactly once",
+                ));
+            }
+            let (id, sources) = match self.validate_put(&put) {
+                Ok(valid) => valid,
+                Err(error) => return Outcome::Error(error),
+            };
+            staged.insert(put.stream_id.clone(), (put, id, sources));
+        }
         let mut state = self.shared.lock();
-        let mut desired = std::collections::BTreeSet::new();
-        for id in ids {
-            if StreamId::new(&id).is_err() {
+        for id in &desired {
+            if StreamId::new(id).is_err() {
                 return Outcome::Error(ApiError::new(
                     ErrorCode::InvalidStreamId,
                     "invalid stream id",
                 ));
             }
-            if !state.streams.contains_key(&id) {
+            if !state.streams.contains_key(id) && !staged.contains_key(id) {
                 return Outcome::Error(
                     ApiError::new(ErrorCode::StreamNotFound, "no such stream")
-                        .with_detail("stream_id", id),
+                        .with_detail("stream_id", id.clone()),
                 );
             }
-            desired.insert(id);
+        }
+        let retired: BTreeSet<_> = state
+            .core_owned
+            .difference(&desired)
+            .filter(|id| !state.independently_used(id))
+            .cloned()
+            .collect();
+        if let Err(error) = self.check_snapshot(&state, &staged, &retired) {
+            return Outcome::Error(error);
         }
         let count = desired.len();
-        let changed: std::collections::BTreeSet<_> = state
+        let changed: BTreeSet<_> = state
             .core_demand
             .symmetric_difference(&desired)
             .filter_map(|id| state.streams.get(id))
@@ -879,12 +908,65 @@ impl Supervisor {
             })
             .collect();
         state.core_demand = desired;
+        for id in retired {
+            state.remove_definition(&id);
+        }
+        for (name, (mut put, id, sources)) in staged {
+            if !state.streams.contains_key(&name) {
+                state.core_owned.insert(name.clone());
+            }
+            put.preload = state.streams.get(&name).is_some_and(|entry| entry.preload);
+            self.install_stream(&mut state, &put, &id, sources);
+        }
         for connection in changed {
             state.refresh_connection(&connection);
         }
         drop(state);
         tracing::info!(streams = count, "core services restated stream demand");
         Outcome::Result(serde_json::json!({}))
+    }
+
+    /// Check the projected registry, allowing a retired URL or slot to be
+    /// reused immediately. Never include credentials in conflict errors.
+    fn check_snapshot(
+        &self,
+        state: &State,
+        staged: &BTreeMap<String, (StreamPut, StreamId, Vec<ValidatedSource>)>,
+        retired: &BTreeSet<String>,
+    ) -> Result<(), ApiError> {
+        let mut owners = BTreeMap::new();
+        let mut count = staged.len();
+        for (id, entry) in &state.streams {
+            if retired.contains(id) || staged.contains_key(id) {
+                continue;
+            }
+            count = count.saturating_add(1);
+            for url in entry
+                .sources
+                .iter()
+                .filter_map(|source| source.target.url())
+            {
+                owners.insert(url.expose_url().as_str(), id);
+            }
+        }
+        if count > usize::try_from(self.settings.limits.max_streams).unwrap_or(usize::MAX) {
+            return Err(ApiError::new(ErrorCode::LimitReached, "too many streams")
+                .with_detail("limit", "max_streams"));
+        }
+        for (id, (_, _, sources)) in staged {
+            for url in sources.iter().filter_map(|source| source.target.url()) {
+                if let Some(other) = owners.insert(url.expose_url().as_str(), id)
+                    && other != id
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::SourceInUse,
+                        "source already belongs to another stream",
+                    )
+                    .with_detail("stream_id", other.clone()));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `stream/delete`: idempotent; the stream's sessions close and its
@@ -906,17 +988,9 @@ impl Supervisor {
                 |live| live.stream_id == stream_id,
                 LiveCloseReason::StreamDeleted,
             );
-            state.core_demand.remove(stream_id);
-            state.streams.remove(stream_id).map(|entry| {
-                for source in entry.sources {
-                    state.refresh_connection(&source.connection);
-                    state.follow_backchannel(&source.connection, stream_id);
-                    state.follow_prerecord(&source.connection, stream_id);
-                }
-                state.notify_removed(stream_id);
-            })
+            state.remove_definition(stream_id)
         };
-        if removed.is_some() {
+        if removed {
             tracing::info!(
                 event = "stream_deleted",
                 stream.id = stream_id,
@@ -1770,7 +1844,7 @@ impl Supervisor {
             Command::StreamPut(put) => self.stream_put(&put),
             Command::StreamGet(get) => self.stream_get(&get.stream_id).await,
             Command::StreamList(_) => self.stream_list().await,
-            Command::StreamReconcile(snapshot) => self.stream_reconcile(snapshot.stream_ids),
+            Command::StreamReconcile(snapshot) => self.stream_reconcile(snapshot),
             Command::StreamDelete(delete) => self.stream_delete(&delete.stream_id),
             Command::StreamSubscribe(subscribe) => {
                 self.stream_subscribe(connection, subscribe.stream_id)
@@ -2063,7 +2137,9 @@ fn driver_spec(id: &str, source: &ValidatedSource) -> DriverSpec {
 /// streams.
 fn switchable(state: &State, id: &str, source: &ValidatedSource) -> bool {
     state.connections.get(id).is_some_and(|entry| {
-        entry.key.camera == source.key.camera
+        // During a snapshot another stream may already have taken this URL.
+        entry.streams.len() == 1
+            && entry.key.camera == source.key.camera
             && !entry.key.target.signaled()
             && !source.target.signaled()
             && entry.port == source.port()
@@ -2948,6 +3024,151 @@ pub(crate) mod tests {
             let connection = &state.streams["main"].sources[0].connection;
             assert_eq!(state.connections[connection].key.camera.as_deref(), camera);
             assert_eq!(state.connections.len(), 1);
+        }
+        s.shutdown().await;
+    }
+
+    fn definition(id: &str, path: &str) -> Value {
+        json!({"id":1, "stream_id":id, "sources":[{"protocol":"fake","url":format!("fake://cam/{path}")}]})
+    }
+
+    fn core_snapshot(ids: &[&str], definitions: &[Value]) -> String {
+        json!({"id":2,"type":"stream/reconcile","stream_ids":ids,"definitions":definitions})
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn reconciliation_reuses_retired_capacity_and_urls_but_preserves_manual_preloads() {
+        let mut config = settings(PathBuf::from("/nonexistent/ca-server.sock"));
+        config.limits.max_streams = 2;
+        let s = Supervisor::new(config, environment("/bin/true"), Arc::new(SystemClock));
+        result(call(&s, &put("back", "fake://cam/back", true)).await);
+        let back = definition("back", "back");
+        result(
+            call(
+                &s,
+                &core_snapshot(
+                    &["front", "back"],
+                    &[definition("front", "front"), back.clone()],
+                ),
+            )
+            .await,
+        );
+        assert_eq!(
+            error(
+                call(
+                    &s,
+                    &core_snapshot(&["front", "back", "side"], &[definition("side", "side")])
+                )
+                .await
+            )
+            .code,
+            ErrorCode::LimitReached
+        );
+        result(
+            call(
+                &s,
+                &core_snapshot(&["side", "back"], &[definition("side", "front"), back]),
+            )
+            .await,
+        );
+        assert!(!s.shared.lock().streams.contains_key("front"));
+        result(call(&s, &core_snapshot(&[], &[])).await);
+        {
+            let state = s.shared.lock();
+            assert_eq!(state.streams.len(), 1);
+            assert!(state.streams["back"].preload);
+            assert_eq!(state.connections["c1"].demand.borrow().total(), 1);
+            assert!(state.core_owned.is_empty());
+            drop(state);
+        }
+        result(call(&s, &put("fresh", "fake://cam/front", false)).await);
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_omitted_core_definition_lives_until_its_recording_finishes() {
+        let dir = private_dir("core-recording");
+        let s = with_recordings(&blocking_worker(&dir), Arc::new(SystemClock));
+        result(
+            call(
+                &s,
+                &core_snapshot(&["front"], &[definition("front", "front")]),
+            )
+            .await,
+        );
+        let _commands = intercept(&s, 16);
+        let (_result, mut events) =
+            started(call_on(&s, 1, &recording(1, "front", Some("k1"))).await);
+        result(call(&s, &core_snapshot(&[], &[])).await);
+        assert_eq!(demand(&s).total(), 1);
+        assert!(s.shared.lock().streams.contains_key("front"));
+        recording_report(&s, "k1", closed_report("completed", 5));
+        assert_eq!(next(&mut events).await["reason"], "completed");
+        assert!(s.shared.lock().streams.is_empty());
+        assert!(s.shared.lock().connections.is_empty());
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconciliation_can_swap_urls_without_switching_the_new_owners_connection() {
+        let s = supervisor("/bin/true", Arc::new(SystemClock));
+        for (front, rear) in [("a", "b"), ("b", "a")] {
+            result(
+                call(
+                    &s,
+                    &core_snapshot(
+                        &["front", "rear"],
+                        &[definition("front", front), definition("rear", rear)],
+                    ),
+                )
+                .await,
+            );
+            let state = s.shared.lock();
+            for id in ["front", "rear"] {
+                let source = &state.streams[id].sources[0];
+                let connection = &state.connections[&source.connection];
+                assert_eq!(
+                    connection.key.target.url().unwrap().expose_url(),
+                    source.target.url().unwrap().expose_url()
+                );
+                assert_eq!(connection.streams.len(), 1);
+            }
+            drop(state);
+        }
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rejected_snapshot_leaves_the_old_source_window_and_claims_intact() {
+        let s = supervisor("/bin/true", Arc::new(SystemClock));
+        s.shared.lock().recording_limits.max_prerecord_ms = 10000;
+        let mut original = definition("front", "front");
+        original["prerecord_ms"] = json!(5000);
+        result(call(&s, &core_snapshot(&["front"], &[original])).await);
+        for (bad, code) in [
+            ("back", ErrorCode::SourceInUse),
+            ("bad id", ErrorCode::InvalidStreamId),
+            ("front", ErrorCode::InvalidRequest),
+        ] {
+            let update = core_snapshot(
+                &["front", bad],
+                &[definition("front", "updated"), definition(bad, "updated")],
+            );
+            assert_eq!(error(call(&s, &update).await).code, code);
+            let state = s.shared.lock();
+            assert_eq!(state.streams["front"].prerecord_ms, 5000);
+            assert_eq!(state.streams["front"].sources[0].connection, "c1");
+            assert_eq!(state.core_demand.len(), 1);
+            assert_eq!(
+                state.streams["front"].sources[0]
+                    .target
+                    .url()
+                    .unwrap()
+                    .expose_url()
+                    .as_str(),
+                "fake://cam/front"
+            );
         }
         s.shutdown().await;
     }
