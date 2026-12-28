@@ -37,7 +37,7 @@ mod talkback;
 #[cfg(test)]
 mod test_logs;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::sync::Arc;
@@ -297,33 +297,61 @@ pub async fn serve(
         },
     );
     tokio::pin!(main);
-    let mut ids = HashSet::new();
+    // One running source and at most one replacement per id. The driver's
+    // stop budget can expire before the old source finishes joining.
+    let mut active = HashMap::<String, Option<Attachment>>::new();
     let mut streams = FuturesUnordered::new();
     let result = loop {
-        tokio::select! {
+        let request = tokio::select! {
             result = &mut main => break result,
-            Some((spec, channel, sessions)) = requests.recv() => {
-                let id = spec.connection_id.clone();
-                if !ids.insert(id.clone()) {
-                    tracing::warn!(connection = %id, "duplicate camera connection refused");
+            Some(request) = requests.recv() => {
+                let id = &request.spec.connection_id;
+                if let Some(waiting) = active.get_mut(id) {
+                    if request.camera_control {
+                        tracing::info!(connection = %id, "waiting for previous camera connection to finish");
+                        *waiting = Some(request);
+                    } else {
+                        tracing::warn!(connection = %id, "duplicate camera connection refused");
+                    }
                     continue;
                 }
-                let stream = serve_connection(channel, Arc::clone(&registries), Arc::clone(&clock),
-                    settings, Arc::clone(&budget), Role::Stream { spec, sessions, shutdown: shutdown.clone() });
-                streams.push(async move {
-                    let result = stream.await;
-                    (id, result)
-                });
+                request
             }
             Some((id, result)) = streams.next() => {
-                ids.remove(&id);
                 match result {
                     Ok(reason) => tracing::info!(connection = %id, ?reason, "camera connection ended"),
                     Err(error) => tracing::warn!(connection = %id, %error, "camera connection failed"),
                 }
+                let Some(Some(next)) = active.remove(&id) else { continue };
+                next
             }
-        }
+        };
+        let Attachment {
+            spec,
+            channel,
+            sessions,
+            ..
+        } = request;
+        let id = spec.connection_id.clone();
+        active.insert(id.clone(), None);
+        let stream = serve_connection(
+            channel,
+            Arc::clone(&registries),
+            Arc::clone(&clock),
+            settings,
+            Arc::clone(&budget),
+            Role::Stream {
+                spec,
+                sessions,
+                shutdown: shutdown.clone(),
+            },
+        );
+        streams.push(async move {
+            let result = stream.await;
+            (id, result)
+        });
     };
+    drop(active);
     // The main channel has broadcast shutdown or dropped the sender on
     // EOF. Drain the remaining connections so their recordings can finish.
     let remaining = shutdown.borrow().map_or(Duration::from_secs(1), |by| {
@@ -366,6 +394,18 @@ struct CameraLimits {
     recordings: Arc<tokio::sync::Semaphore>,
 }
 
+/// An attachment received on the inherited control socket.
+struct Attachment {
+    /// Identifies the source whose previous runner must exit first.
+    spec: SourceSpec,
+    /// Commands and reports for this attachment only.
+    channel: Channel,
+    /// The stream's branch of the shared viewer router.
+    sessions: Option<Box<SessionManager>>,
+    /// Only the camera driver may renew demand for an id during teardown.
+    camera_control: bool,
+}
+
 /// Only the inherited socket can add connections and stop the worker.
 enum Role {
     /// Process control plus the original single-stream protocol.
@@ -373,7 +413,7 @@ enum Role {
         /// Passed once, with Ready.
         memory: Option<OwnedFd>,
         /// New connections for the camera loop.
-        attach: mpsc::Sender<(SourceSpec, Channel, Option<Box<SessionManager>>)>,
+        attach: mpsc::Sender<Attachment>,
         /// Broadcast before starting local teardown.
         stop: watch::Sender<Option<Instant>>,
     },
@@ -462,11 +502,12 @@ impl Role {
                     }
                 };
                 attach
-                    .send((
-                        spec.clone(),
+                    .send(Attachment {
+                        spec: spec.clone(),
                         channel,
-                        serving.sessions.as_ref().map(SessionManager::branch),
-                    ))
+                        sessions: serving.sessions.as_ref().map(SessionManager::branch),
+                        camera_control: serving.camera_control,
+                    })
                     .await
                     .map_err(|_| Error::InvalidConnection)?;
                 return Ok(None);
@@ -6796,6 +6837,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_running_main_source_cannot_enable_camera_reattachments() {
+        let mut h = start();
+        h.next().await;
+        h.tx.send_msg(&ToWorker::RunSource(spec("fake://cam/", "null")), &[])
+            .await
+            .unwrap();
+        until_live(&mut h).await;
+        h.tx.send_msg(&ToWorker::Camera, &[]).await.unwrap();
+        assert!(matches!(
+            ended(h.worker).await.unwrap(),
+            Err(Error::InvalidConnection)
+        ));
+    }
+
+    #[tokio::test]
     async fn camera_control_cannot_become_a_permanent_source() {
         let mut h = start();
         h.next().await;
@@ -6901,6 +6957,57 @@ mod tests {
         }
         finish_attachments(&mut streams, &FakeClock::default(), Duration::from_secs(1)).await;
         assert_eq!(streams.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn renewed_camera_demand_waits_for_teardown_without_blocking_a_sibling() {
+        async fn attach(h: &mut Harness, id: &str, url: &str) -> (Sender, Receiver) {
+            let (channel, fd) = Channel::pair().unwrap();
+            let mut source = spec(url, "null");
+            source.connection_id = id.into();
+            h.tx.send_msg(&ToWorker::Attach(source), &[fd.as_fd()])
+                .await
+                .unwrap();
+            channel.split()
+        }
+
+        let (mut h, cancelled, released) = stubborn_worker();
+        h.next().await;
+        h.tx.send_msg(&ToWorker::Camera, &[]).await.unwrap();
+        let (mut old, mut reports) = attach(&mut h, "main", "stubborn://cam/").await;
+        assert!(within(reports.recv()).await.unwrap().is_some());
+        old.send_msg(&ToWorker::ConnectGranted, &[]).await.unwrap();
+        while !matches!(
+            within(reports.recv_msg::<ToSupervisor>())
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            ToSupervisor::SourceState(SourceState::Live)
+        ) {}
+        old.send_msg(&ToWorker::Shutdown { deadline_ms: 100 }, &[])
+            .await
+            .unwrap();
+        within(cancelled.notified()).await;
+        let (_new, mut replacement) = attach(&mut h, "main", "fake://cam/").await;
+        let (_sub, mut sibling) = attach(&mut h, "sub", "fake://cam/sub").await;
+        assert!(within(sibling.recv()).await.unwrap().is_some());
+        tokio::select! {
+            biased;
+            result = replacement.recv() => panic!("premature replacement or refusal: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        h.clock.advance(Duration::from_millis(100));
+        assert!(within(reports.recv()).await.unwrap().is_none());
+        assert!(within(replacement.recv()).await.unwrap().is_some());
+        assert_eq!(Arc::strong_count(&released), 2);
+        h.tx.send_msg(&ToWorker::Shutdown { deadline_ms: 1000 }, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            ended(h.worker).await.unwrap().unwrap(),
+            ExitReason::Shutdown
+        );
     }
 
     #[tokio::test]
