@@ -3086,6 +3086,58 @@ pub(crate) mod tests {
         s.shutdown().await;
     }
 
+    async fn install_core_pair(s: &Supervisor) {
+        let pair = core_snapshot(
+            &["front", "rear"],
+            &[definition("front", "front"), definition("rear", "rear")],
+        );
+        result(call(s, &pair).await);
+    }
+
+    async fn release_core_pair_with_front_viewer(s: &Supervisor) {
+        result(call(s, &core_snapshot(&[], &[])).await);
+        assert!(s.shared.lock().streams.contains_key("front"));
+        assert!(!s.shared.lock().streams.contains_key("rear"));
+        assert_eq!(demand(s).viewers, 1);
+    }
+
+    #[tokio::test]
+    async fn an_omitted_core_definition_lives_until_its_webrtc_session_closes() {
+        let dir = private_dir("core-webrtc");
+        let s = with_webrtc(&blocking_worker(&dir), Arc::new(SystemClock));
+        install_core_pair(&s).await;
+        let _session = subscription(call_on(&s, 1, &offer(5, "front", Some("s1"))).await);
+        release_core_pair_with_front_viewer(&s).await;
+        assert!(s.unsubscribed(ConnectionId(1), 5).is_some());
+        assert!(s.shared.lock().streams.is_empty());
+        assert!(s.shared.lock().connections.is_empty());
+        s.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_omitted_core_definition_lives_until_its_live_output_closes() {
+        let dir = private_dir("core-live");
+        let s = Arc::new(with_live(&blocking_worker(&dir), Arc::new(SystemClock)));
+        install_core_pair(&s).await;
+        let mut commands = intercept(&s, 16);
+        let create = spawn_named("test.live_create", {
+            let s = Arc::clone(&s);
+            async move { call(&s, &live_create(2, "front")).await }
+        });
+        let id = live_start(&mut commands).await;
+        live_report(&s, &id, live_started());
+        let (_answer, _events) = started(within(create).await.unwrap());
+        release_core_pair_with_front_viewer(&s).await;
+        assert!(s.unsubscribed(ConnectionId(1), 2).is_none());
+        assert!(s.shared.lock().streams.contains_key("front"));
+        live_report(&s, &id, live_closed(ca_ipc::STOPPED_AS_ASKED));
+        assert!(s.shared.lock().streams.is_empty());
+        assert!(s.shared.lock().connections.is_empty());
+        s.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn an_omitted_core_definition_lives_until_its_recording_finishes() {
         let dir = private_dir("core-recording");
