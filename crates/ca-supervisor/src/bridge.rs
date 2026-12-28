@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ca_api::{
-    ConnectionId, Event, Handler, HlsAnswer, HlsError, HlsRequest, InFlight, LiveBody,
-    LiveBodyError, Outcome, RecordingBody, RecordingBodyError,
+    ConnectionId, Event, Handler, HlsAnswer, HlsRequest, LiveBody, LiveBodyError, Outcome,
+    RecordingBody, RecordingBodyError,
 };
 use ca_api_types::command::Command;
 use ca_api_types::error::{ApiError, ErrorCode};
@@ -316,8 +316,8 @@ impl Link {
         let _queued = self.push(Request::Failed(id, reason), None);
     }
 
-    /// Notify the supervisor of every LL-HLS request for its idle clock.
-    async fn touch(&self, id: &str) -> Option<String> {
+    /// Refresh the idle clock on session creation and admitted requests.
+    pub(crate) async fn touch(&self, id: &str) -> Option<String> {
         self.call(Request::Touch(id.to_owned()))?
             .recv_msg::<Option<String>>()
             .await
@@ -507,11 +507,7 @@ impl Handler for Core {
         })
     }
     async fn hls(&self, id: &HlsId, request: HlsRequest) -> HlsAnswer {
-        self.link()
-            .touch(id.as_str())
-            .await
-            .ok_or_else(|| (HlsError::NotFound, InFlight::default()))?;
-        self.windows.serve(id, request).await
+        self.windows.serve(id, request, &self.link()).await
     }
 }
 
@@ -602,6 +598,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::{environment, settings};
+    use ca_api::HlsError;
 
     fn pair() -> (Sender, Receiver) {
         let (left, right) = Channel::pair().unwrap();
@@ -765,10 +762,10 @@ mod tests {
         };
         let windows = Windows::new(limits, Duration::from_secs(1));
         let id = HlsId::new("session").unwrap();
-        windows.join(id.to_string(), "output".into(), link);
+        windows.join(id.to_string(), "output".into(), link.clone());
         let request = HlsRequest::Media(ca_hls::Resource::Init);
         assert!(matches!(
-            windows.serve(&id, request).await,
+            windows.serve(&id, request, &link).await,
             Err((HlsError::TooManyRequests { .. }, _))
         ));
         let (request, fd) = queue.recv().await.unwrap();
@@ -777,14 +774,84 @@ mod tests {
         assert!(
             matches!(queue.recv().await,Some((Request::Failed(key,HlsCloseReason::InternalError),None)) if key=="output")
         );
-        assert!(queue.recv().await.is_none());
         windows.remove(id.as_str());
         assert!(matches!(
             windows
-                .serve(&id, HlsRequest::Media(ca_hls::Resource::Init))
+                .serve(&id, HlsRequest::Media(ca_hls::Resource::Init), &link)
                 .await,
             Err((HlsError::NotFound, _))
         ));
+        drop(link);
+        assert!(queue.recv().await.is_none());
+    }
+
+    /// RFC 6585 §4. While one admitted GET is stuck on the supervisor,
+    /// reject excess requests locally and keep charging error responses.
+    #[tokio::test]
+    async fn hls_admission_precedes_touch_and_lasts_until_the_response_is_dropped() {
+        let (requests, mut queue) = mpsc::channel(8);
+        let link = Link {
+            requests,
+            gone: CancellationToken::new(),
+        };
+        let limits = crate::HlsLimits {
+            max_requests: 1,
+            max_requests_per_session: 1,
+            ..crate::HlsLimits::DEFAULT
+        };
+        let supervisor = Supervisor::new(
+            settings("test.sock".into()),
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+        );
+        let (_publish, current) = watch::channel(link.clone());
+        let core = Core {
+            hello: supervisor.hello(),
+            current,
+            windows: Arc::new(Windows::new(limits, Duration::from_secs(1))),
+        };
+        let first = HlsId::new("first").unwrap();
+        let second = HlsId::new("second").unwrap();
+        let request = HlsRequest::Media(ca_hls::Resource::Init);
+        let get = |id| core.hls(id, request);
+        assert!(
+            matches!(get(&first).now_or_never(), Some(Err((HlsError::NotFound, flight))) if flight.is_empty())
+        );
+        assert!(queue.try_recv().is_err());
+        for id in [&first, &second] {
+            core.windows
+                .join(id.to_string(), "output".into(), link.clone());
+        }
+        let mut pending = std::pin::pin!(get(&first));
+        assert!(pending.as_mut().now_or_never().is_none());
+        let (touch, reply) = queue.try_recv().unwrap();
+        assert!(matches!(touch, Request::Touch(key) if key == "first"));
+        let check_limits = || {
+            for (id, expected) in [
+                (&first, "max_hls_requests_per_session"),
+                (&second, "max_hls_requests"),
+            ] {
+                assert!(matches!(
+                    get(id).now_or_never(),
+                    Some(Err((HlsError::TooManyRequests { limit }, flight)))
+                        if limit == expected && flight.is_empty()
+                ));
+            }
+        };
+        check_limits();
+        assert!(queue.try_recv().is_err());
+        drop(reply.unwrap());
+        let (error, flight) = pending.await.unwrap_err();
+        assert_eq!(error, HlsError::NotFound);
+        assert!(!flight.is_empty());
+        check_limits();
+        drop(flight);
+        let mut next = std::pin::pin!(get(&second));
+        assert!(next.as_mut().now_or_never().is_none());
+        core.windows.remove(second.as_str());
+        let (error, flight) = next.await.unwrap_err();
+        assert_eq!(error, HlsError::NotFound);
+        assert!(!flight.is_empty());
     }
 
     #[tokio::test]

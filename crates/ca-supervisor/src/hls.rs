@@ -1347,13 +1347,20 @@ pub(crate) async fn serve(shared: &Arc<Shared>, hls_id: &HlsId, request: HlsRequ
     let now = shared.clock.now();
     let none = |error| (error, InFlight::default());
     let asked = shared.lock().hls_asked(hls_id, now).map_err(none)?;
-    respond(shared.clock.as_ref(), hls_id, request, &asked, |cap| {
-        shared
-            .lock()
-            .hls
-            .caps
-            .refused(cap, hls_id, shared.clock.now())
-    })
+    respond(
+        shared.clock.as_ref(),
+        hls_id,
+        request,
+        &asked,
+        None,
+        |cap| {
+            shared
+                .lock()
+                .hls
+                .caps
+                .refused(cap, hls_id, shared.clock.now())
+        },
+    )
     .await
 }
 
@@ -1363,11 +1370,23 @@ async fn respond(
     hls_id: &HlsId,
     request: HlsRequest,
     asked: &Asked,
+    link: Option<&crate::bridge::Link>,
     refused: impl Fn(Cap) -> HlsError + Sync,
 ) -> HlsAnswer {
     let in_flight = InFlight::new(
         take(&asked.in_flight, &refused).map_err(|error| (error, InFlight::default()))?,
     );
+    // The embedded handler touched the session during lookup. In core,
+    // charge both limits before opening a reply socket or waiting on IPC.
+    if let Some(link) = link {
+        let active = tokio::select! {
+            () = asked.gone.cancelled() => false,
+            output = link.touch(hls_id.as_str()) => output.is_some(),
+        };
+        if !active {
+            return Err((HlsError::NotFound, in_flight));
+        }
+    }
     match answer(&refused, clock, hls_id, request, asked).await {
         Ok(reply) => Ok((reply, in_flight)),
         Err(error) => Err((error, in_flight)),
@@ -1523,7 +1542,12 @@ impl Windows {
     }
 
     /// Serve only local media, retaining the same blocking and flight limits.
-    pub(crate) async fn serve(&self, id: &HlsId, request: HlsRequest) -> HlsAnswer {
+    pub(crate) async fn serve(
+        &self,
+        id: &HlsId,
+        request: HlsRequest,
+        link: &crate::bridge::Link,
+    ) -> HlsAnswer {
         let asked = self
             .sessions
             .lock()
@@ -1532,7 +1556,7 @@ impl Windows {
             .cloned()
             .ok_or_else(|| (HlsError::NotFound, InFlight::default()))?;
         let clock = ca_core::clock::SystemClock;
-        respond(&clock, id, request, &asked, |cap| {
+        respond(&clock, id, request, &asked, Some(link), |cap| {
             self.caps
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
