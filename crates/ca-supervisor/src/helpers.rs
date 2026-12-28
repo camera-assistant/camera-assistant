@@ -166,6 +166,12 @@ mod tests {
         runtime.block_on(async {
             let shutdown = crate::signals().unwrap();
             start(parent).unwrap();
+            // Do not leave a test helper behind if a regression removes
+            // the parent-death protection itself.
+            assert_eq!(
+                rustix::process::parent_process_death_signal().unwrap(),
+                Some(Signal::KILL)
+            );
             let lock = fs::File::create(format!("{role}.lock")).unwrap();
             if lock.try_lock().is_err() {
                 fs::write("duplicate", []).unwrap();
