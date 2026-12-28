@@ -119,6 +119,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_an_unloaded_registry_does_not_publish_empty_demand() {
+        let (registry, rx) = watch::channel(None);
+        drop(registry);
+        tokio::select! {
+            biased;
+            () = follow(PathBuf::new(), rx) => {}
+            () = std::future::ready(()) => panic!("waited for a control socket without a registry"),
+        }
+    }
+
+    #[tokio::test]
     async fn rejected_put_never_commits_and_a_new_snapshot_replaces_the_previous_one() {
         let socket = std::env::temp_dir().join(format!("ca-demand-{}.sock", std::process::id()));
         let listener = UnixListener::bind(&socket).unwrap();
@@ -144,6 +155,15 @@ mod tests {
             assert_eq!(
                 request(&mut ws, 2, true).await,
                 json!({"id":2,"type":"stream/reconcile","stream_ids":["rear"]})
+            );
+            // A pong proves the client has consumed the commit response and
+            // is listening on the established connection before the change.
+            ws.send(Message::Ping(b"ready".to_vec().into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                ws.next().await.unwrap().unwrap(),
+                Message::Pong(b"ready".to_vec().into())
             );
             registry.send_replace(Some(vec![]));
             let mut ws = accept(&listener).await;
