@@ -320,9 +320,28 @@ fn seal_snapshot(
     Ok(file)
 }
 
+/// A root launch must still be able to signal both children after setresuid(2).
+fn check_signal_access(
+    root: bool,
+    effective: impl FnOnce() -> rustix::io::Result<rustix::thread::CapabilitySet>,
+) -> anyhow::Result<()> {
+    if root {
+        anyhow::ensure!(
+            effective()
+                .context("reading effective capabilities")?
+                .contains(rustix::thread::CapabilitySet::KILL),
+            "root launch requires effective CAP_KILL to signal children after they drop privileges"
+        );
+    }
+    Ok(())
+}
+
 /// Only main keeps the launching credentials for future privileged binds.
 /// It never opens a listener or starts a runtime.
 fn start_tree(settings: &config::Settings, text: Option<&str>) -> anyhow::Result<()> {
+    check_signal_access(rustix::process::geteuid().is_root(), || {
+        rustix::thread::capabilities(None).map(|sets| sets.effective)
+    })?;
     let parent = std::process::id().to_string();
     let supervisor = [
         "serve".into(),
@@ -457,6 +476,17 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn root_must_be_able_to_signal_children_after_the_drop() {
+        use rustix::thread::CapabilitySet;
+        let drop_only = CapabilitySet::SETUID | CapabilitySet::SETGID;
+        let error = check_signal_access(true, || Ok(drop_only)).unwrap_err();
+        assert!(error.to_string().contains("CAP_KILL"));
+        check_signal_access(true, || Ok(drop_only | CapabilitySet::KILL)).unwrap();
+        check_signal_access(false, || panic!("non-root keeps its uid")).unwrap();
+        assert!(check_signal_access(true, || Err(rustix::io::Errno::PERM)).is_err());
+    }
 
     #[test]
     fn a_missing_or_unsealable_snapshot_stops_startup() {

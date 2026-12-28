@@ -74,16 +74,30 @@ mod tests {
             let warning = json(&daemon.wait_for("heartbeat timeout"));
             assert_eq!(warning["pid"], target.as_raw_pid());
         }
-        let started = json(&daemon.wait_for("child started"));
-        assert_eq!(started["role"], role);
-        assert_eq!(started["restarts"], 1);
-        assert_ne!(started["pid"], target.as_raw_pid());
-        assert!(test_kill_process(target).is_err());
-        daemon.wait_for(if role == "core" {
+        let ready = if role == "core" {
             "core services ready"
         } else {
             "supervisor ready"
-        });
+        };
+        let mut started = None;
+        let mut running = None;
+        while started.is_none() || running.is_none() {
+            let line = daemon.wait_for_any(&["child started", ready]);
+            if line.contains(ready) {
+                running = Some(child_pid(&line));
+            } else {
+                let event = json(&line);
+                if event["restarts"] == 0 {
+                    continue;
+                }
+                assert_eq!(event["role"], role);
+                assert_eq!(event["restarts"], 1);
+                started = Pid::from_raw(i32::try_from(event["pid"].as_i64().unwrap()).unwrap());
+            }
+        }
+        assert_eq!(started, running);
+        assert_ne!(running, Some(target));
+        assert!(test_kill_process(target).is_err());
         test_kill_process(sibling).unwrap();
         let (exit, lines) = daemon.stop(if role == "core" {
             Signal::INT
@@ -91,6 +105,24 @@ mod tests {
             Signal::TERM
         });
         assert_eq!(exit, Some(0));
+        let (expected_core, reason) = if role == "core" {
+            (running.unwrap(), "sigint")
+        } else {
+            (core, "sigterm")
+        };
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("core services stopped")
+                    && json(line)["reason"] == reason
+                    && child_pid(line) == expected_core),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("shutdown deadline expired"))
+        );
         let stopped: Vec<_> = lines
             .iter()
             .filter(|line| line.contains("child stopped"))

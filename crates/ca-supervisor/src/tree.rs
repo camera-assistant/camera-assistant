@@ -289,6 +289,141 @@ mod tests {
     use super::*;
     use ca_core::clock::FakeClock;
 
+    // Trigger from inside the child runtime at readiness. Unlike SIGSTOP,
+    // occupying the executor leaves any independent timer thread running.
+    #[derive(Clone)]
+    struct OnReady {
+        dir: std::path::PathBuf,
+        stall: bool,
+    }
+
+    impl io::Write for OnReady {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let line = String::from_utf8_lossy(bytes);
+            if line.contains("core services ready") || line.contains("supervisor ready") {
+                if !self.stall {
+                    std::fs::write(self.dir.join(std::process::id().to_string()), [])?;
+                    return Ok(bytes.len());
+                }
+                let count = tokio::runtime::Handle::current().metrics().num_workers();
+                for n in 0..count {
+                    let marker = self.dir.join(format!("blocked-{n}"));
+                    let _task = ca_core::task::spawn_named("stall", async move {
+                        std::fs::write(marker, []).unwrap();
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "intentionally block each executor thread until the watchdog intervenes"
+                        )]
+                        std::thread::sleep(Duration::from_secs(30));
+                    });
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "launch isolated copies of the two real runtimes under test"
+    )]
+    fn only_the_stalled_runtime_restarts() {
+        use crate::test_support::{environment, private_dir, settings};
+        use std::os::unix::fs::DirBuilderExt as _;
+        const CHILD: &str = "CA_TEST_RUNTIME_ROLE";
+        const DIR: &str = "CA_TEST_RUNTIME_DIR";
+        if let Some(role) = std::env::var_os(CHILD) {
+            let dir = std::path::PathBuf::from(std::env::var_os(DIR).unwrap());
+            let action = OnReady {
+                dir: dir.clone(),
+                stall: std::env::var_os("CA_TEST_STALL").is_some(),
+            };
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || action.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            if role == "core" {
+                run_core().unwrap();
+            } else {
+                let settings = settings(dir.join("media.sock"));
+                let listeners = crate::bind(&settings).unwrap();
+                crate::run_supervised(&settings, listeners, environment("/bin/sh")).unwrap();
+            }
+            return;
+        }
+
+        let dir = private_dir("runtime-stalls");
+        // Run both cases concurrently. Each pair has one healthy sibling.
+        let mut cases = Vec::new();
+        for target in ["core", "supervisor"] {
+            let path = dir.join(target);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            for role in ["core", "supervisor"] {
+                cases.push((role, role == target, path.clone(), Watchdog::new(role), 0));
+            }
+        }
+        let start = SystemClock.now();
+        let mut ready = Vec::new();
+        while ready.len() < cases.len()
+            || !ready.iter().all(|path: &std::path::PathBuf| path.exists())
+        {
+            assert!(SystemClock.now().duration_since(start) < Duration::from_secs(18));
+            for (role, stall, path, watch, starts) in &mut cases {
+                let change = watch
+                    .poll(&SystemClock, &mut |writer| {
+                        let mut command = Command::new("/proc/self/exe");
+                        command
+                            .args([
+                                "--exact",
+                                "tree::tests::only_the_stalled_runtime_restarts",
+                                "--nocapture",
+                            ])
+                            .env(CHILD, *role)
+                            .env(DIR, &*path)
+                            .stdout(writer);
+                        if *stall && *starts == 0 {
+                            command.env("CA_TEST_STALL", "1");
+                        }
+                        command.spawn()
+                    })
+                    .unwrap();
+                match change {
+                    Some(Change::Started { restarts, pid }) => {
+                        assert_eq!(restarts, *starts);
+                        assert!(restarts == 0 || (*stall && restarts == 1));
+                        if !*stall || restarts == 1 {
+                            ready.push(path.join(pid.to_string()));
+                        }
+                        *starts += 1;
+                    }
+                    Some(Change::Waiting { reason, .. }) => {
+                        assert!(
+                            *stall && *starts == 1 && matches!(reason, Reason::Silent),
+                            "{role}: {reason:?}"
+                        );
+                        let workers = if *role == "core" {
+                            1
+                        } else {
+                            crate::RUNTIME_THREADS
+                        };
+                        assert!((0..workers).all(|n| path.join(format!("blocked-{n}")).exists()));
+                    }
+                    None => {}
+                }
+            }
+            std::thread::park_timeout(TICK);
+        }
+        drop(cases);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn waitid_leaves_both_direct_statuses_for_their_watchdogs() {
         let owned = [Some(123), Some(456)];
