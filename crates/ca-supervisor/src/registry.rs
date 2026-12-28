@@ -384,6 +384,8 @@ pub(crate) struct State {
     pub(crate) streams: BTreeMap<String, StreamEntry>,
     /// Connections by id (`c1`, `c2`, ...).
     pub(crate) connections: BTreeMap<String, ConnectionEntry>,
+    /// The last complete core demand survives the control socket and its subscriptions.
+    pub(crate) core_demand: BTreeSet<String>,
     /// The number of the next connection.
     pub(crate) next_connection: u64,
     /// Open subscriptions.
@@ -631,7 +633,10 @@ impl State {
         let preloads = entry
             .streams
             .iter()
-            .filter(|stream| streams.get(*stream).is_some_and(|s| s.preload))
+            .filter(|stream| {
+                self.core_demand.contains(*stream)
+                    || streams.get(*stream).is_some_and(|s| s.preload)
+            })
             .count();
         // A recording and a live output are viewers: each keeps the
         // connection up while it runs.

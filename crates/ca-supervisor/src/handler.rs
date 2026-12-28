@@ -846,6 +846,47 @@ impl Supervisor {
         Outcome::Result(serde_json::to_value(StreamList { streams }).unwrap_or_default())
     }
 
+    /// Replace the complete set under one lock. A failed replay cannot
+    /// release a ring, and a shared connection never sees a transient zero.
+    fn stream_reconcile(&self, ids: Vec<String>) -> Outcome {
+        let mut state = self.shared.lock();
+        let mut desired = std::collections::BTreeSet::new();
+        for id in ids {
+            if StreamId::new(&id).is_err() {
+                return Outcome::Error(ApiError::new(
+                    ErrorCode::InvalidStreamId,
+                    "invalid stream id",
+                ));
+            }
+            if !state.streams.contains_key(&id) {
+                return Outcome::Error(
+                    ApiError::new(ErrorCode::StreamNotFound, "no such stream")
+                        .with_detail("stream_id", id),
+                );
+            }
+            desired.insert(id);
+        }
+        let count = desired.len();
+        let changed: std::collections::BTreeSet<_> = state
+            .core_demand
+            .symmetric_difference(&desired)
+            .filter_map(|id| state.streams.get(id))
+            .flat_map(|stream| {
+                stream
+                    .sources
+                    .iter()
+                    .map(|source| source.connection.clone())
+            })
+            .collect();
+        state.core_demand = desired;
+        for connection in changed {
+            state.refresh_connection(&connection);
+        }
+        drop(state);
+        tracing::info!(streams = count, "core services restated stream demand");
+        Outcome::Result(serde_json::json!({}))
+    }
+
     /// `stream/delete`: idempotent; the stream's sessions close and its
     /// recordings end first.
     fn stream_delete(&self, stream_id: &str) -> Outcome {
@@ -865,6 +906,7 @@ impl Supervisor {
                 |live| live.stream_id == stream_id,
                 LiveCloseReason::StreamDeleted,
             );
+            state.core_demand.remove(stream_id);
             state.streams.remove(stream_id).map(|entry| {
                 for source in entry.sources {
                     state.refresh_connection(&source.connection);
@@ -1728,6 +1770,7 @@ impl Supervisor {
             Command::StreamPut(put) => self.stream_put(&put),
             Command::StreamGet(get) => self.stream_get(&get.stream_id).await,
             Command::StreamList(_) => self.stream_list().await,
+            Command::StreamReconcile(snapshot) => self.stream_reconcile(snapshot.stream_ids),
             Command::StreamDelete(delete) => self.stream_delete(&delete.stream_id),
             Command::StreamSubscribe(subscribe) => {
                 self.stream_subscribe(connection, subscribe.stream_id)
@@ -2906,6 +2949,34 @@ pub(crate) mod tests {
             assert_eq!(state.connections[connection].key.camera.as_deref(), camera);
             assert_eq!(state.connections.len(), 1);
         }
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconciliation_replaces_only_core_demand_and_rejects_partial_snapshots() {
+        let s = supervisor("/bin/true", Arc::new(SystemClock));
+        let reconcile =
+            |ids: &[&str]| json!({"id":2,"type":"stream/reconcile","stream_ids":ids}).to_string();
+        result(call(&s, &put("front", "fake://cam/front", false)).await);
+        result(call(&s, &put("back", "fake://cam/back", true)).await);
+        for _ in 0..2 {
+            result(call(&s, &reconcile(&["front", "front", "back"])).await);
+            assert_eq!(demand(&s).total(), 1);
+        }
+        s.connection_closed(ConnectionId(1));
+        for (bad, code) in [
+            ("bad id", ErrorCode::InvalidStreamId),
+            ("missing", ErrorCode::StreamNotFound),
+        ] {
+            assert_eq!(error(call(&s, &reconcile(&["back", bad])).await).code, code);
+            assert_eq!(demand(&s).total(), 1);
+        }
+        result(call(&s, &reconcile(&[])).await);
+        assert_eq!(demand(&s).total(), 0);
+        assert_eq!(s.shared.lock().connections["c2"].demand.borrow().total(), 1);
+        result(call(&s, &reconcile(&["front"])).await);
+        result(call(&s, r#"{"id":3,"type":"stream/delete","stream_id":"front"}"#).await);
+        assert!(s.shared.lock().core_demand.is_empty());
         s.shutdown().await;
     }
 

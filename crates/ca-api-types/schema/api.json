@@ -545,6 +545,37 @@
         },
         {
           "additionalProperties": false,
+          "description": "Atomically replace the core services' demand.",
+          "properties": {
+            "id": {
+              "description": "The command id.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "stream_ids": {
+              "description": "Configured streams to keep connected across control disconnects.",
+              "items": {
+                "pattern": "^[A-Za-z0-9._-]{1,128}$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "stream/reconcile",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "stream_ids"
+          ],
+          "title": "StreamReconcileCommand",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "`stream/delete`: removes a stream and closes its sessions; idempotent.",
           "properties": {
             "id": {
@@ -5029,6 +5060,9 @@
     },
     "stream/put": {
       "$ref": "#/$defs/Success_for_StreamPutResult"
+    },
+    "stream/reconcile": {
+      "$ref": "#/$defs/Success_for_Empty"
     },
     "stream/subscribe": {
       "$ref": "#/$defs/Success_for_Empty"

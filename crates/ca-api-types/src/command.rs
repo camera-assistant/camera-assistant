@@ -166,6 +166,19 @@ pub struct StreamList {
     pub id: u64,
 }
 
+/// Replace core demand only after all desired streams have been put.
+/// A missing list is an error. An empty one releases every core claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StreamReconcile {
+    /// The command id.
+    pub id: u64,
+    /// Configured streams to keep connected across control disconnects.
+    #[cfg_attr(feature = "schema", schemars(inner(regex(pattern = ID_PATTERN))))]
+    pub stream_ids: Vec<String>,
+}
+
 /// `stream/delete`; idempotent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -639,6 +652,10 @@ pub enum Command {
     #[serde(rename = "stream/list")]
     #[cfg_attr(feature = "schema", schemars(title = "StreamListCommand"))]
     StreamList(StreamList),
+    /// Atomically replace the core services' demand.
+    #[serde(rename = "stream/reconcile")]
+    #[cfg_attr(feature = "schema", schemars(title = "StreamReconcileCommand"))]
+    StreamReconcile(StreamReconcile),
     /// `stream/delete`: removes a stream and closes its sessions; idempotent.
     #[serde(rename = "stream/delete")]
     #[cfg_attr(feature = "schema", schemars(title = "StreamDeleteCommand"))]
@@ -749,6 +766,7 @@ impl Command {
         "stream/put",
         "stream/get",
         "stream/list",
+        "stream/reconcile",
         "stream/delete",
         "stream/subscribe",
         "unsubscribe",
@@ -785,6 +803,7 @@ impl Command {
             Self::StreamPut(c) => c.id,
             Self::StreamGet(c) => c.id,
             Self::StreamList(c) => c.id,
+            Self::StreamReconcile(c) => c.id,
             Self::StreamDelete(c) => c.id,
             Self::StreamSubscribe(c) => c.id,
             Self::Unsubscribe(c) => c.id,
@@ -820,6 +839,7 @@ impl Command {
             Self::StreamPut(_) => "stream/put",
             Self::StreamGet(_) => "stream/get",
             Self::StreamList(_) => "stream/list",
+            Self::StreamReconcile(_) => "stream/reconcile",
             Self::StreamDelete(_) => "stream/delete",
             Self::StreamSubscribe(_) => "stream/subscribe",
             Self::Unsubscribe(_) => "unsubscribe",
@@ -1051,6 +1071,10 @@ fn check_limits(command: &Command) -> Result<(), ApiError> {
         | Command::SessionAdopt(session) => {
             cap_chars("session_id", &session.session_id, MAX_ID_CHARS)?;
         }
+        Command::StreamReconcile(snapshot) => snapshot
+            .stream_ids
+            .iter()
+            .try_for_each(|id| cap_stream_id(id))?,
         Command::StreamGet(StreamGet { stream_id, .. })
         | Command::StreamDelete(StreamDelete { stream_id, .. }) => {
             cap_stream_id(stream_id)?;
@@ -1222,6 +1246,8 @@ mod tests {
         assert_eq!(Command::NAMES.len(), cases.len());
     }
 
+    const RECONCILE: &str = r#"{"id":32,"type":"stream/reconcile","stream_ids":["front"]}"#;
+
     /// One command of each type, as the contract shapes it, with its name;
     /// the ids count up from 1.
     fn contract_shapes() -> Vec<(&'static str, &'static str)> {
@@ -1323,6 +1349,7 @@ mod tests {
                 r#"{"id":31,"type":"clients/add","pin":"00","role":"metrics"}"#,
                 "clients/add",
             ),
+            (RECONCILE, "stream/reconcile"),
         ]
     }
 
@@ -1380,6 +1407,16 @@ mod tests {
             let_assert!(Err(err) = parse_command(&text), "{text}");
             assert_eq!(err.error.code, code, "{text}");
         }
+    }
+
+    #[test]
+    fn reconciliation_requires_a_list_and_bounds_every_stream_id() {
+        assert!(parse_command(r#"{"id":1,"type":"stream/reconcile"}"#).is_err());
+        let text = serde_json::json!({"id":1,"type":"stream/reconcile","stream_ids":["front", "x".repeat(MAX_ID_CHARS + 1)]});
+        assert_eq!(
+            parse_command(&text.to_string()).unwrap_err().error.code,
+            ErrorCode::InvalidStreamId
+        );
     }
 
     #[test]

@@ -83,6 +83,7 @@ mod generator {
             "clients/remove",
             "clients/add",
             "stream/delete",
+            "stream/reconcile",
             "stream/subscribe",
             "unsubscribe",
             "webrtc/offer",

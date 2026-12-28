@@ -55,6 +55,15 @@ is designed with.
   share the worker's recording limit, UDP socket and ICE router. The
   `stream_id` in `webrtc/offer` selects the viewer's tracks. A viewer stays
   on that stream until the client closes the session.
+- **Core recovery.** Core services register sources with `stream/put` and
+  `preload: false`, then send a complete demand snapshot such as
+  `{"id":3,"type":"stream/reconcile","stream_ids":["front","door"]}`.
+  The supervisor keeps the last accepted set connected across control
+  disconnects, including each stream's pre-record ring. Replay the puts
+  before reconciling after a reconnect, since a restarted supervisor has
+  no stream definitions. An unknown or invalid ID rejects the entire
+  snapshot. An empty list releases all core demand. Independent preloads,
+  recordings and viewers still count. Deleting a stream removes its claim.
 - **Least privilege by default.** The container image starts unprivileged
   and needs no capability. On a root launch only main keeps root so a new
   supervisor can bind the same sockets. Both children drop privileges before
