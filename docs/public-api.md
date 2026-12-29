@@ -51,6 +51,13 @@ do not extend the deadline. Password checks wait for a single hashing slot
 within this deadline. Wait for a successful reply before sending further
 commands.
 
+Choose exactly one login method. Password attempts across all sockets
+share a rolling 60-second window. Core admits up to five per TCP peer,
+or 15 for the configured Supervisor peer, with a global maximum of 30.
+Both successful and failed attempts count. Excess attempts receive
+`unauthorized` before entering the hashing queue. Wait a minute before
+retrying. Token and trusted ingress login remain available.
+
 ```json
 {"message_id":"1","command":"auth/login","args":{"token":"<your token>"}}
 ```

@@ -16,7 +16,7 @@ export type Input = { "enabled": boolean; "external_ids": Record<string, string>
 
 export type Line = { "camera_id"?: string | null; "level": string; "message": string; "target": string };
 
-export type Login = { "password": string; "username": string } | { "token": string } | Record<string, never>;
+export type Login = { "password": string; "username": string; "token"?: never } | { "token": string; "password"?: never; "username"?: never } | Record<string, never>;
 
 export type Mode = "off" | "events" | "continuous";
 

@@ -5,7 +5,12 @@ use ca_registry::{Owner, Registry};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Semaphore, watch};
 
@@ -132,7 +137,27 @@ pub fn login(
     }
 }
 
+/// A rolling window shared across sockets. Only admitted attempts consume
+/// space, so rotating source addresses cannot grow this beyond 30 entries.
+#[derive(Default)]
+struct Attempts(Vec<(Instant, IpAddr)>);
+
+impl Attempts {
+    fn admit(&mut self, now: Instant, peer: IpAddr, ingress: Option<IpAddr>) -> bool {
+        let peer = peer.to_canonical();
+        let limit = if ingress == Some(peer) { 15 } else { 5 };
+        self.0
+            .retain(|(at, _)| now.saturating_duration_since(*at) < Duration::from_secs(60));
+        if self.0.len() >= 30 || self.0.iter().filter(|(_, ip)| *ip == peer).count() >= limit {
+            return false;
+        }
+        self.0.push((now, peer));
+        true
+    }
+}
+
 pub struct Auth {
+    attempts: Mutex<Attempts>,
     pub ingress: Option<std::net::IpAddr>,
     pub passwords: Arc<Semaphore>,
     pub active: watch::Sender<Vec<String>>,
@@ -141,6 +166,13 @@ pub struct Auth {
 }
 
 impl Auth {
+    pub fn admit_password(&self, peer: IpAddr) -> bool {
+        use ca_core::clock::{Clock, SystemClock};
+        self.attempts
+            .lock()
+            .is_ok_and(|mut attempts| attempts.admit(SystemClock.now(), peer, self.ingress))
+    }
+
     pub fn load(registry: &mut Registry, ingress: Option<std::net::IpAddr>) -> Result<Self> {
         let key = match registry.store().and_then(|s| s.secrets().get("media_key")) {
             Some(key) => {
@@ -162,6 +194,7 @@ impl Auth {
         };
         Ok(Self {
             ingress: ingress.map(|ip| ip.to_canonical()),
+            attempts: Mutex::default(),
             passwords: Arc::new(Semaphore::new(1)),
             active: watch::channel(tokens(registry)?.into_keys().collect()).0,
             nonce: hex(&random::<32>()?),
@@ -268,4 +301,33 @@ fn dummy_password_uses_the_same_parameters_as_setup() {
         .hash_password(b"not-an-account", &salt)
         .unwrap();
     assert_eq!(expected.to_string(), DUMMY_HASH);
+}
+
+#[test]
+fn rolling_limits_count_only_admitted_attempts_and_expire_individually() {
+    use ca_core::clock::{Clock, SystemClock};
+    let start = SystemClock.now();
+    let later = start + Duration::from_secs(10);
+    let shared = IpAddr::from([192, 0, 2, 1]);
+    let ingress = Some(shared);
+    let peer = IpAddr::from([192, 0, 2, 2]);
+    let mut attempts = Attempts::default();
+    assert!(attempts.admit(start, peer, ingress));
+    for _ in 1..5 {
+        assert!(attempts.admit(later, peer, ingress));
+    }
+    assert!(!attempts.admit(later, "::ffff:192.0.2.2".parse().unwrap(), ingress));
+    for _ in 0..15 {
+        assert!(attempts.admit(later, shared, ingress));
+    }
+    assert!(!attempts.admit(later, shared, ingress));
+    for n in 3..13 {
+        assert!(attempts.admit(later, IpAddr::from([192, 0, 2, n]), ingress));
+    }
+    let other = IpAddr::from([192, 0, 2, 13]);
+    assert!(!attempts.admit(start + Duration::from_millis(59999), other, ingress));
+    let minute = start + Duration::from_secs(60);
+    assert!(attempts.admit(minute, peer, ingress));
+    assert!(!attempts.admit(minute, other, ingress));
+    assert!(attempts.admit(later + Duration::from_secs(60), other, ingress));
 }

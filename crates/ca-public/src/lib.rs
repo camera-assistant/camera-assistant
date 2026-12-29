@@ -140,7 +140,7 @@ async fn accept(listener: tokio::net::TcpListener, services: Services) {
                             ws.max_frame_size(65536).max_message_size(65536).on_upgrade(
                                 move |socket| async move {
                                     let _permit = permit;
-                                    session(socket, s).await;
+                                    session(socket, s, peer).await;
                                 },
                             ),
                         )
@@ -198,7 +198,7 @@ async fn send(socket: &mut WebSocket, value: &impl serde::Serialize) -> bool {
 
 type Subscription = broadcast::Receiver<ca_registry::Event>;
 
-async fn session(mut socket: WebSocket, mut s: Services) {
+async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr) {
     if !send(&mut socket, &s.info).await {
         return;
     }
@@ -233,7 +233,7 @@ async fn session(mut socket: WebSocket, mut s: Services) {
                             let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
                             break;
                         }
-                        reply = dispatch(&mut s, &text, &mut events) => reply,
+                        reply = dispatch(&mut s, &text, &mut events, peer) => reply,
                     };
                     if !send(&mut socket, &reply).await {
                         break;
@@ -268,7 +268,12 @@ async fn session(mut socket: WebSocket, mut s: Services) {
     }
 }
 
-async fn dispatch(s: &mut Services, text: &str, events: &mut Option<Subscription>) -> Reply {
+async fn dispatch(
+    s: &mut Services,
+    text: &str,
+    events: &mut Option<Subscription>,
+    peer: std::net::IpAddr,
+) -> Reply {
     #[derive(serde::Deserialize)]
     struct Envelope {
         message_id: String,
@@ -312,6 +317,9 @@ async fn dispatch(s: &mut Services, text: &str, events: &mut Option<Subscription
         let registry = s.registry.clone();
         let ingress = s.ingress;
         let permit = if matches!(login, Login::Password { .. }) {
+            if !s.auth.admit_password(peer) {
+                return failure(Code::Unauthorized);
+            }
             let Ok(permit) = s.auth.passwords.clone().acquire_owned().await else {
                 return failure(Code::InternalError);
             };

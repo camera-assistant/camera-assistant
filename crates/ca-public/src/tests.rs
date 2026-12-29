@@ -494,7 +494,25 @@ async fn setup_password_token_restart_and_revocation() {
     );
     let live = open(false);
     let mut user = signed_in(live.clone(), login).await;
+    // Successful password login above counts across sockets. Once the
+    // remaining four slots are used, reject before waiting for Argon2.
+    let local = "127.0.0.1".parse().unwrap();
+    for _ in 0..4 {
+        assert!(live.auth.admit_password(local));
+    }
+    let busy = live.auth.passwords.acquire().await.unwrap();
+    let mut limited = connect(live.clone()).await;
+    read(&mut limited).await;
+    let args = json!({"username":"admin","password":"短短短短"});
+    let denied = timeout(
+        Duration::from_secs(2),
+        call(&mut limited, "auth/login", args),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied["error_code"], "unauthorized");
     let mut client = signed_in(live.clone(), json!({"token":token})).await;
+    drop(busy);
     // Preview tokens are administrators, including integration tokens.
     let other = call(&mut client, "auth/token_create", json!({"name":"other"})).await;
     let other_id = other["result"]["id"].as_str().unwrap();
@@ -544,6 +562,13 @@ async fn ingress_requires_the_actual_configured_peer_and_user() {
         let mut s = stored(None, false, peer.map(|s| s.parse().unwrap()));
         s.ingress_origin =
             Some(IngressOrigin::try_from("https://ha.example:8123".to_owned()).unwrap());
+        if ok {
+            let local = "127.0.0.1".parse().unwrap();
+            for _ in 0..15 {
+                assert!(s.auth.admit_password(local));
+            }
+            assert!(!s.auth.admit_password(local));
+        }
         let addr = listen(s).await;
         let mut upgrade = format!("ws://{addr}/ws").into_client_request().unwrap();
         upgrade
