@@ -879,14 +879,19 @@ impl Supervisor {
         let mut state = self.shared.lock();
         let limit = usize::try_from(self.settings.limits.max_streams).unwrap_or(usize::MAX);
         let previous = state.core_parts.remove(&writer);
-        if part.more && part.stream_ids.is_empty() {
+        if part.more
+            && part.stream_ids.is_empty()
+            && (!part.registry_snapshot || part.definitions.is_empty())
+        {
             return Outcome::Error(ApiError::new(
                 ErrorCode::InvalidRequest,
                 "empty continuation",
             ));
         }
         if let Some(mut batch) = previous {
-            if batch.id.checked_add(1) != Some(part.id) {
+            if batch.registry_snapshot != part.registry_snapshot
+                || batch.id.checked_add(1) != Some(part.id)
+            {
                 return Outcome::Error(ApiError::new(
                     ErrorCode::InvalidRequest,
                     "out of order snapshot",
@@ -921,7 +926,9 @@ impl Supervisor {
         let desired: BTreeSet<_> = snapshot.stream_ids.into_iter().collect();
         let mut staged = BTreeMap::new();
         for put in snapshot.definitions {
-            if !desired.contains(&put.stream_id) || staged.contains_key(&put.stream_id) {
+            if (!snapshot.registry_snapshot && !desired.contains(&put.stream_id))
+                || staged.contains_key(&put.stream_id)
+            {
                 return Outcome::Error(ApiError::new(
                     ErrorCode::InvalidRequest,
                     "each definition must name a claimed stream exactly once",
@@ -947,19 +954,30 @@ impl Supervisor {
                     "invalid stream id",
                 ));
             }
-            if !state.streams.contains_key(id) && !staged.contains_key(id) {
+            if (snapshot.registry_snapshot || !state.streams.contains_key(id))
+                && !staged.contains_key(id)
+            {
                 return Outcome::Error(
                     ApiError::new(ErrorCode::StreamNotFound, "no such stream")
                         .with_detail("stream_id", id.clone()),
                 );
             }
         }
-        let retired: BTreeSet<_> = state
-            .core_owned
-            .difference(&desired)
-            .filter(|id| !state.independently_used(id))
-            .cloned()
-            .collect();
+        let retired = if snapshot.registry_snapshot {
+            state
+                .registry_owned
+                .iter()
+                .filter(|id| !staged.contains_key(*id))
+                .cloned()
+                .collect()
+        } else {
+            state
+                .core_owned
+                .difference(&desired)
+                .filter(|id| !state.independently_used(id))
+                .cloned()
+                .collect()
+        };
         if let Err(error) = self.check_snapshot(&state, &staged, &retired) {
             return Outcome::Error(error);
         }
@@ -968,12 +986,8 @@ impl Supervisor {
             .core_demand
             .symmetric_difference(&desired)
             .filter_map(|id| state.streams.get(id))
-            .flat_map(|stream| {
-                stream
-                    .sources
-                    .iter()
-                    .map(|source| source.connection.clone())
-            })
+            .flat_map(|stream| &stream.sources)
+            .map(|source| source.connection.clone())
             .collect();
         let reserved: BTreeSet<_> = staged
             .values()
@@ -984,7 +998,10 @@ impl Supervisor {
         state.core_demand = desired;
         let mut pending = Vec::new();
         for (name, (mut put, id, sources)) in staged {
-            if !state.streams.contains_key(&name) {
+            if snapshot.registry_snapshot {
+                state.core_owned.remove(&name);
+                state.registry_owned.insert(name.clone());
+            } else if !state.streams.contains_key(&name) {
                 state.core_owned.insert(name.clone());
             }
             put.preload = state.streams.get(&name).is_some_and(|entry| entry.preload);
@@ -993,7 +1010,7 @@ impl Supervisor {
             }
         }
         for id in retired {
-            state.remove_definition(&id);
+            revoke_stream(&mut state, &id);
         }
         for finish in pending {
             finish(&mut state);
@@ -1052,24 +1069,7 @@ impl Supervisor {
     /// `stream/delete`: idempotent; the stream's sessions close and its
     /// recordings end first.
     fn stream_delete(&self, stream_id: &str) -> Outcome {
-        let removed = {
-            let mut state = self.shared.lock();
-            state.close_sessions_where(
-                |session| session.stream_id == stream_id,
-                CloseCode::StreamDeleted,
-                "the stream was deleted",
-                CloseBy::Supervisor,
-            );
-            state.end_recordings_where(
-                |recording| recording.stream_id == stream_id,
-                RecordingCloseReason::StreamDeleted,
-            );
-            state.end_lives_where(
-                |live| live.stream_id == stream_id,
-                LiveCloseReason::StreamDeleted,
-            );
-            state.remove_definition(stream_id)
-        };
+        let removed = revoke_stream(&mut self.shared.lock(), stream_id);
         if removed {
             tracing::info!(
                 event = "stream_deleted",
@@ -2166,6 +2166,26 @@ async fn sample(probe: Option<&MemoryProbe>, now: Instant) -> Memory {
     }
 }
 
+/// Explicit deletion and registry revocation both terminate independent
+/// consumers before releasing the source and its credentials.
+fn revoke_stream(state: &mut State, stream_id: &str) -> bool {
+    state.close_sessions_where(
+        |session| session.stream_id == stream_id,
+        CloseCode::StreamDeleted,
+        "the stream was deleted",
+        CloseBy::Supervisor,
+    );
+    state.end_recordings_where(
+        |recording| recording.stream_id == stream_id,
+        RecordingCloseReason::StreamDeleted,
+    );
+    state.end_lives_where(
+        |live| live.stream_id == stream_id,
+        LiveCloseReason::StreamDeleted,
+    );
+    state.remove_definition(stream_id)
+}
+
 /// Whether `put` asks for what `entry` already is: its flags and its
 /// sources, URL and options alike, in order.
 fn unchanged(entry: &StreamEntry, put: &StreamPut, validated: &[ValidatedSource]) -> bool {
@@ -3132,6 +3152,48 @@ pub(crate) mod tests {
     fn core_snapshot(ids: &[&str], definitions: &[Value]) -> String {
         json!({"id":2,"type":"stream/reconcile","stream_ids":ids,"definitions":definitions})
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn registry_snapshots_keep_idle_definitions_and_revoke_manual_preloads_atomically() {
+        let s = supervisor("/bin/true", Arc::new(SystemClock));
+        result(call(&s, &put("other", "fake://cam/other", false)).await);
+        let part = json!({"id":1,"type":"stream/reconcile","registry_snapshot":true,
+            "stream_ids":[],"definitions":[definition("front","front")],"more":true});
+        let empty =
+            json!({"id":2,"type":"stream/reconcile","registry_snapshot":true,"stream_ids":[]});
+        result(call(&s, &part.to_string()).await);
+        assert_eq!(
+            error(call(&s, &core_snapshot(&[], &[])).await).code,
+            ErrorCode::InvalidRequest
+        );
+        assert!(!s.shared.lock().streams.contains_key("front"));
+        result(call(&s, &part.to_string()).await);
+        result(call(&s, &empty.to_string()).await);
+        {
+            let state = s.shared.lock();
+            assert!(state.streams.contains_key("front"));
+            assert!(state.core_demand.is_empty());
+            assert!(state.registry_owned.contains("front"));
+            drop(state);
+        }
+        result(call(&s, &put("front", "fake://cam/front", true)).await);
+        let mut invalid = empty.clone();
+        invalid["stream_ids"] = json!(["front"]);
+        assert_eq!(
+            error(call(&s, &invalid.to_string()).await).code,
+            ErrorCode::StreamNotFound
+        );
+        assert!(s.shared.lock().streams["front"].preload);
+        result(call(&s, &empty.to_string()).await);
+        {
+            let state = s.shared.lock();
+            assert!(state.registry_owned.is_empty());
+            assert!(!state.streams.contains_key("front"));
+            assert!(state.streams.contains_key("other"));
+            drop(state);
+        }
+        s.shutdown().await;
     }
 
     #[tokio::test]

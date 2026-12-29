@@ -392,6 +392,8 @@ pub(crate) struct State {
     pub(crate) core_writer: Option<ConnectionId>,
     /// Definitions created by core and never claimed by a standalone put.
     pub(crate) core_owned: BTreeSet<String>,
+    /// Enabled camera definitions, retained even with no recording demand.
+    pub(crate) registry_owned: BTreeSet<String>,
     /// The number of the next connection.
     pub(crate) next_connection: u64,
     /// Open subscriptions.
@@ -617,6 +619,7 @@ impl State {
     pub(crate) fn remove_definition(&mut self, stream_id: &str) -> bool {
         self.core_demand.remove(stream_id);
         self.core_owned.remove(stream_id);
+        self.registry_owned.remove(stream_id);
         let Some(entry) = self.streams.remove(stream_id) else {
             return false;
         };

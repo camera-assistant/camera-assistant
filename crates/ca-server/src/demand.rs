@@ -57,7 +57,8 @@ fn definition(stream: ca_registry::Demand) -> StreamPut {
         stream_id: stream.stream_id,
         camera_id: Some(stream.worker_group),
         sources: vec![source],
-        preload: false,
+        // Carried locally until replay splits claims from definitions.
+        preload: stream.recording,
         audio: ca_api_types::stream::AudioMode::default(),
         orientation: ca_api_types::stream::Orientation::default(),
         prerecord_ms: stream.prerecord_ms,
@@ -121,9 +122,13 @@ async fn replay(socket: &Path, mut streams: &[StreamPut]) -> Option<Client> {
         let mut count = streams.len().min(256);
         let command = loop {
             let part = streams.get(..count)?;
-            let ids: Vec<_> = part.iter().map(|stream| &stream.stream_id).collect();
+            let ids: Vec<_> = part
+                .iter()
+                .filter(|s| s.preload)
+                .map(|stream| &stream.stream_id)
+                .collect();
             let request = json!({"id":id,"type":"stream/reconcile","stream_ids":ids,
-                "definitions":part,"more":count < streams.len()});
+                "registry_snapshot":true,"definitions":part,"more":count < streams.len()});
             if request.to_string().len() <= ca_api_types::limits::MAX_MESSAGE_BYTES {
                 break request;
             }
@@ -167,11 +172,12 @@ mod tests {
                 stream_id: "front.main".into(),
                 worker_group: "front.one".into(),
                 address: url.clone(),
+                recording: true,
                 prerecord_ms: 3000,
             });
             assert!(!format!("{put:?}").contains("sentinel"));
             let expected: StreamPut = serde_json::from_value(json!({
-                "id":1,"stream_id":"front.main","camera_id":"front.one",
+                "id":1,"stream_id":"front.main","camera_id":"front.one","preload":true,
                 "sources":[{"protocol":protocol,"url":url}],"prerecord_ms":3000
             }))
             .unwrap();
@@ -216,6 +222,8 @@ mod tests {
                 let frame = request(&mut ws, id, true).await;
                 assert!(frame.to_string().len() <= ca_api_types::limits::MAX_MESSAGE_BYTES);
                 assert_eq!(frame["more"], id == 1);
+                assert_eq!(frame["registry_snapshot"], true);
+                assert_eq!(frame["stream_ids"], json!([]));
                 received.extend(
                     serde_json::from_value::<Vec<StreamPut>>(frame["definitions"].clone()).unwrap(),
                 );

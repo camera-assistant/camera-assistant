@@ -26,14 +26,17 @@ fn input() -> Input {
 }
 
 #[test]
-fn recording_edits_restart_only_the_owned_group_and_events_never_include_credentials() {
+fn recording_edits_preserve_the_worker_group_and_events_never_include_credentials() {
     let (tx, rx) = mpsc::channel();
     let mut registry = Registry::open(None, false, LIMITS, move |d| tx.send(d).unwrap()).unwrap();
     let mut events = registry.subscribe();
     let camera = registry.add(Owner::HomeAssistant, input(), None).unwrap();
     let id = camera.id();
     let first = rx.recv().unwrap();
-    assert_eq!(first.len(), 1);
+    assert_eq!(first.len(), 2);
+    assert!(first[0].recording);
+    assert!(!first[1].recording);
+    assert_eq!(first[1].prerecord_ms, 0);
     assert_eq!(first[0].prerecord_ms, 3000);
     assert!(first[0].address.contains("reader:sentinel%40pw@"));
     let answer = serde_json::to_string(&camera).unwrap();
@@ -56,7 +59,8 @@ fn recording_edits_restart_only_the_owned_group_and_events_never_include_credent
     let both = rx.recv().unwrap();
     assert_eq!(both.len(), 2);
     assert_eq!(both[0].stream_id, first[0].stream_id);
-    assert_ne!(both[0].worker_group, first[0].worker_group);
+    assert_eq!(both[0].worker_group, first[0].worker_group);
+    assert!(both.iter().all(|s| s.recording));
     assert_eq!(both[0].worker_group, both[1].worker_group);
     assert!(both[1].address.starts_with("rtsps://reader:sentinel%40pw@"));
     registry.remove(Owner::HomeAssistant, id).unwrap();
@@ -102,10 +106,26 @@ fn invalid_inputs_do_not_publish_or_leak_secrets() {
 
 #[test]
 fn off_disabled_and_matter_have_no_rtsp_demand() {
-    let mut registry = Registry::open(None, false, LIMITS, |d| assert!(d.is_empty())).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut registry = Registry::open(None, false, LIMITS, move |d| tx.send(d).unwrap()).unwrap();
     let mut camera = input();
     camera.recording.mode = Mode::Off;
     let first = registry.add(Owner::Local, camera, None).unwrap();
+    let off = rx.recv().unwrap();
+    assert_eq!(off.len(), 2);
+    assert!(off.iter().all(|s| !s.recording && s.prerecord_ms == 0));
+    let other = Input {
+        source: Source::Rtsp {
+            main: "rtsp://second/main".into(),
+            sub: None,
+        },
+        ..input()
+    };
+    assert!(matches!(
+        registry.add(Owner::Local, other, None),
+        Err(Error::Invalid)
+    ));
+    assert!(rx.try_recv().is_err());
     registry
         .update(
             Owner::Local,
@@ -127,6 +147,8 @@ fn off_disabled_and_matter_have_no_rtsp_demand() {
             None,
         )
         .unwrap();
+    assert!(rx.recv().unwrap().is_empty());
+    assert!(rx.recv().unwrap().is_empty());
     assert_eq!(registry.cameras().count(), 2);
 }
 
@@ -220,7 +242,19 @@ fn changing_an_endpoint_never_forwards_a_saved_password() {
 fn an_edit_preserves_the_other_camera_and_invalid_changes_publish_nothing() {
     let (tx, rx) = mpsc::channel();
     let mut registry = Registry::open(None, false, LIMITS, move |d| tx.send(d).unwrap()).unwrap();
-    let first = registry.add(Owner::Local, input(), None).unwrap();
+    let first = registry
+        .add(
+            Owner::Local,
+            Input {
+                source: Source::Rtsp {
+                    main: "rtsp://first/main".into(),
+                    sub: None,
+                },
+                ..input()
+            },
+            None,
+        )
+        .unwrap();
     let _initial = rx.recv().unwrap();
     let second = registry
         .add(

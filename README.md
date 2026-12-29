@@ -61,7 +61,8 @@ and restart the server.
 
 An enabled RTSP camera with recording set to events or continuous requests
 its main stream and, if selected, its substream. Both share one worker and one
-credential pair. An edit replaces that camera’s worker group. Reconnecting
+credential pair. Source changes replace that camera’s worker group.
+Recording changes keep active viewers connected. Reconnecting
 without edits preserves the group and its pre-roll. Recording off, disabled
 cameras and Matter records create no RTSP demand.
 

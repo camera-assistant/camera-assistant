@@ -274,7 +274,7 @@ fn assert_ended_whole(fetched: &Fetched, recording_id: &str, events: &[Value], r
 fn with_demand(test: &str, cam: &FakeCamera) -> (Daemon, SocketDir) {
     let dir = socket_dir(test);
     let path = dir.join("registry.json");
-    let snapshot = json!([{"id":42, "stream_id":"main", "camera_id":"front",
+    let snapshot = json!([{"id":42, "stream_id":"main", "camera_id":"front","preload":true,
         "sources":[ca_testing::source(&cam.url(),json!({}))], "prerecord_ms":10000}]);
     std::fs::write(&path, snapshot.to_string()).unwrap();
     let daemon = Daemon::start(

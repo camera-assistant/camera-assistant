@@ -64,7 +64,7 @@ pub struct Recording {
     pub pre_roll: u32,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "source",
     content = "streams",
@@ -169,6 +169,7 @@ pub struct Demand {
     pub stream_id: String,
     pub worker_group: String,
     pub address: String,
+    pub recording: bool,
     pub prerecord_ms: u32,
 }
 
@@ -297,12 +298,14 @@ fn snapshot(records: &Records, secrets: &Secrets, limits: Limits) -> Result<Vec<
             {
                 return Err(Error::Invalid);
             }
-            if record.enabled && recording.mode != Mode::Off && recording.streams.contains(&kind) {
+            if record.enabled {
+                let claimed = recording.mode != Mode::Off && recording.streams.contains(&kind);
                 result.push(Demand {
                     stream_id: format!("{id}.{label}"),
                     worker_group: format!("{id}.{}", record.revision),
                     address,
-                    prerecord_ms: ms,
+                    recording: claimed,
+                    prerecord_ms: if claimed { ms } else { 0 },
                 });
             }
         }
@@ -430,8 +433,20 @@ impl Registry {
                 }
             }
         }
+        let revision = match self.records.get(id) {
+            Some(old)
+                if old.source == input.source
+                    && old.enabled == input.enabled
+                    && old.name == input.name
+                    && old.external_ids == input.external_ids
+                    && self.secrets.get(&old.revision) == credentials.as_ref() =>
+            {
+                old.revision.clone()
+            }
+            _ => identifier()?,
+        };
         let record = Record {
-            revision: identifier()?,
+            revision,
             authenticated: credentials.is_some(),
             name: input.name,
             owner: actor,
@@ -462,8 +477,9 @@ impl Registry {
             return Err(Error::Owner);
         }
         let credentials = self.secrets.get(&record.revision).cloned();
+        // Recording demand and pre-roll change in place. Rotating the worker
+        // group here would also disconnect independent viewers.
         record.recording = recording;
-        record.revision = identifier()?;
         self.commit(
             id,
             Some(record),
