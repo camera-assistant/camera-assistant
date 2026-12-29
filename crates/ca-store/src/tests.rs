@@ -71,6 +71,7 @@ fn bad_input_is_never_logged_or_overwritten() {
         "[]",
         "{}",
         r#"{"schema_version":"sentinel"}"#,
+        r#"{"schema_version":1}"#,
         r#"{"schema_version":1,"settings":[]}"#,
         r#"{"schema_version":7}"#,
     ] {
@@ -108,7 +109,7 @@ fn crash_before_rename_preserves_previous_document() {
     if let Some(path) = std::env::var_os(CHILD) {
         let dir = File::open(path).unwrap();
         dir.lock().unwrap();
-        replace(&dir, SECRETS, &Document::new(), || std::process::exit(73)).unwrap();
+        install(&dir, SECRETS, &Document::new(), || std::process::exit(73)).unwrap();
         panic!("rename unexpectedly completed");
     }
     let dir = Directory::new("crash");
@@ -151,4 +152,25 @@ fn a_stale_writer_cannot_overwrite_a_newer_schema() {
             supported: 1
         })
     ));
+}
+
+#[test]
+fn failed_directory_sync_reports_error_but_keeps_the_installed_snapshot() {
+    let dir = Directory::new("sync");
+    let mut store = Store::open(&dir.0).unwrap();
+    for (name, snapshot) in [(CONFIG, &mut store.config), (SECRETS, &mut store.secrets)] {
+        let mut updated = snapshot.clone();
+        updated.insert("marker".into(), true.into());
+        let result = save(&store.directory, name, snapshot, updated, |_| {
+            Err(io::Error::other("sync failed"))
+        });
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert_eq!(snapshot["marker"], true);
+        assert_eq!(
+            read(&store.directory, name).unwrap().as_ref(),
+            Some(&*snapshot)
+        );
+    }
+    store.save_settings(Document::new()).unwrap();
+    store.save_secrets(Document::new()).unwrap();
 }

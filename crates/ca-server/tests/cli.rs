@@ -224,7 +224,9 @@ fn the_control_tls_listener_starts_with_its_identity_and_identity_prints_its_pin
         .mode(0o700)
         .create(&data)
         .unwrap();
-    let data = data.to_str().expect("utf-8 path");
+    let link = dir.join("data-link");
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+    let data = link.to_str().expect("utf-8 path");
     let output = ca_server()
         .args(["identity", "--data-dir", data])
         .output()

@@ -449,8 +449,7 @@ fn start_tree(text: Option<&str>) -> anyhow::Result<()> {
 /// Only a root launch can initialize root-owned settings before the UID change.
 /// Service-owned directories must be opened with the service account's rights.
 fn root_owned_data(starting_uid: u32, data: Option<&std::path::Path>) -> bool {
-    starting_uid == 0
-        && data.is_some_and(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.uid() == 0))
+    starting_uid == 0 && data.is_some_and(|dir| dir.metadata().is_ok_and(|meta| meta.uid() == 0))
 }
 
 /// Core owns the authenticated API and consumes worker pipes after dropping privileges.

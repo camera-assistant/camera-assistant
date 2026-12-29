@@ -80,9 +80,11 @@ impl Store {
     /// Open an existing private directory. Validate both documents before
     /// changing either. A missing pair starts with empty settings and secrets.
     pub fn open(path: &Path) -> Result<Self, Error> {
+        // Like the TLS identity, follow the operator's directory path and
+        // validate its opened target. Document names still use NOFOLLOW.
         let directory = File::from(open(
             path,
-            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY,
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::RDONLY,
             Mode::empty(),
         )?);
         let meta = directory.metadata()?;
@@ -97,7 +99,7 @@ impl Store {
         let migrated = migrate(&mut config, MIGRATIONS)?;
         if config
             .get("settings")
-            .is_some_and(|settings| !settings.is_object())
+            .is_none_or(|settings| !settings.is_object())
         {
             return Err(Error::Invalid(CONFIG));
         }
@@ -105,12 +107,14 @@ impl Store {
             Some(data) => data,
             None => {
                 let empty = Document::new();
-                replace(&directory, SECRETS, &empty, || {})?;
+                install(&directory, SECRETS, &empty, || {})?;
+                directory.sync_all()?;
                 empty
             }
         };
         if fresh || migrated {
-            replace(&directory, CONFIG, &config, || {})?;
+            install(&directory, CONFIG, &config, || {})?;
+            directory.sync_all()?;
             tracing::info!(
                 fresh,
                 schema_version = MIGRATIONS.len(),
@@ -140,28 +144,47 @@ impl Store {
     pub fn save_settings(&mut self, settings: Document) -> Result<(), Error> {
         let mut config = self.config.clone();
         config.insert("settings".into(), Value::Object(settings));
-        self.save(CONFIG, &self.config, &config)?;
-        self.config = config;
-        Ok(())
+        save(
+            &self.directory,
+            CONFIG,
+            &mut self.config,
+            config,
+            File::sync_all,
+        )
     }
 
     pub fn save_secrets(&mut self, secrets: Document) -> Result<(), Error> {
-        self.save(SECRETS, &self.secrets, &secrets)?;
-        self.secrets = secrets;
-        Ok(())
+        save(
+            &self.directory,
+            SECRETS,
+            &mut self.secrets,
+            secrets,
+            File::sync_all,
+        )
     }
+}
 
-    fn save(&self, name: &'static str, previous: &Document, data: &Document) -> Result<(), Error> {
-        self.directory.try_lock().map_err(io::Error::from)?;
-        let result = read(&self.directory, name).and_then(|current| {
-            if current.as_ref() != Some(previous) {
-                return Err(Error::Changed(name));
-            }
-            replace(&self.directory, name, data, || {})
-        });
-        self.directory.unlock()?;
-        result
-    }
+/// Rename makes the new document visible even if durability confirmation
+/// fails. Advance the snapshot before either sync or unlock can fail.
+fn save(
+    dir: &File,
+    name: &'static str,
+    snapshot: &mut Document,
+    data: Document,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<(), Error> {
+    dir.try_lock().map_err(io::Error::from)?;
+    let result = read(dir, name).and_then(|current| {
+        if current.as_ref() != Some(snapshot) {
+            return Err(Error::Changed(name));
+        }
+        install(dir, name, &data, || {})?;
+        *snapshot = data;
+        sync(dir)?;
+        Ok(())
+    });
+    dir.unlock()?;
+    result
 }
 
 fn read(dir: &File, name: &'static str) -> Result<Option<Document>, Error> {
@@ -193,8 +216,8 @@ fn remove_staging(dir: &File, name: &str) -> Result<String, Error> {
 }
 
 /// The caller holds the directory lock. Remove only a stale staging name,
-/// never follow it. Sync the data before rename and the directory after.
-fn replace(
+/// never follow it. The caller must sync the directory after installation.
+fn install(
     dir: &File,
     name: &'static str,
     data: &Document,
@@ -214,7 +237,6 @@ fn replace(
     writer.get_ref().sync_all()?;
     before_rename();
     renameat(dir, &partial, dir, name)?;
-    dir.sync_all()?;
     Ok(())
 }
 
