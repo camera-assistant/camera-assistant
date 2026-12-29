@@ -129,19 +129,25 @@ def terminate(_signal, _frame):
     raise SystemExit("measurement interrupted")
 
 
-def main():
-    signal.signal(signal.SIGTERM, terminate)
+def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path)
+    # Keep ./ intact. Only a bare executable name should trigger a PATH search.
+    parser.add_argument("binary")
     parser.add_argument("--seconds", type=int, default=10800, help="duration per case")
     parser.add_argument("--interval", type=int, default=60)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if (
         args.interval < 5
         or args.seconds < args.interval
         or args.seconds % args.interval
     ):
         parser.error("use whole intervals of at least five seconds")
+    return args
+
+
+def main():
+    signal.signal(signal.SIGTERM, terminate)
+    args = parse_args(sys.argv[1:])
     output = csv.writer(sys.stdout, lineterminator="\n")
     output.writerow(
         [
