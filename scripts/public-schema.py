@@ -55,10 +55,16 @@ def check_node_ids(bundle):
         matter = next(v["properties"] for v in variants if v["properties"]["source"]["const"] == "matter")
         node = matter["streams"]["properties"]["node_id"]
         pattern = re.compile(node["pattern"])
-        for value in ("0", "01", "1", "9007199254740993", str(2**64 - 1), str(2**64)):
-            valid = not value.startswith("0") and int(value) < 2**64
-            if node["type"] != "string" or bool(pattern.fullmatch(value)) != valid:
-                raise ValueError(f"{name} has an invalid Matter node ID schema for {value}")
+        # JSON Schema searches for a match. fullmatch would hide a '$'
+        # anchor that matches just before a trailing newline in Python.
+        excluded = re.compile(node["not"]["pattern"]) if "not" in node else None
+        valid = ("1", "9007199254740993", str(2**64 - 1))
+        invalid = ("", "0", "01", "+1", " 1", "1 ", "1\n", "1\r\n", "1\u2028",
+                   "1\x00", "１", str(2**64), str(2**64 - 1) + "\n")
+        for value in (*valid, *invalid):
+            matches = bool(pattern.search(value)) and not (excluded and excluded.search(value))
+            if node["type"] != "string" or matches != (value in valid):
+                raise ValueError(f"{name} has an invalid Matter node ID schema for {value!r}")
 
 
 def main():

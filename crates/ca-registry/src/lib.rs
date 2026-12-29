@@ -79,7 +79,10 @@ pub enum Source<Id = u64> {
     },
     Matter {
         /// Nonzero unsigned 64-bit identifier, at most 18446744073709551615.
+        // Some validators match '$' before a final newline. Reject any
+        // non-digit separately without requiring regex lookaround support.
         #[schemars(regex(pattern = node_id_pattern()))]
+        #[schemars(extend("not" = {"type": "string", "pattern": "[^0-9]"}))]
         node_id: Id,
     },
 }

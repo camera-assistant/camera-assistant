@@ -254,6 +254,8 @@ async fn matter_node_ids_round_trip_as_decimal_strings_only() {
     for invalid in [
         json!(9007199254740993_u64),
         json!("18446744073709551616"),
+        json!("1\n"),
+        json!("18446744073709551615\n"),
         json!("+1"),
         json!("01"),
         json!("0"),
