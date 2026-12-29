@@ -18,7 +18,9 @@ pub struct Bundle {
 pub struct ServerInfo {
     pub server_id: String,
     pub server_version: String,
+    #[schemars(range(max = u32::MAX))]
     pub schema_version: u32,
+    #[schemars(range(max = u32::MAX))]
     pub min_supported_schema_version: u32,
 }
 

@@ -520,18 +520,23 @@ fn run_core(
     }
     ca_supervisor::tree::run_services(
         ca_supervisor::helpers::Commands::new(),
-        async move {
-            let follow = demand::follow(socket, demand);
-            if let Some((listener, hello)) = public.zip(info) {
-                tokio::join!(follow, async move {
-                    if let Err(error) = ca_public::serve(listener, hello, registry).await {
-                        tracing::error!(%error,"public API stopped");
-                    }
-                });
-            } else {
-                follow.await;
-                drop(registry);
-            }
+        move || {
+            let (api, retained) = match public.zip(info) {
+                Some((listener, hello)) => {
+                    (Some(ca_public::prepare(listener, hello, registry)?), None)
+                }
+                None => (None, Some(registry)),
+            };
+            Ok(async move {
+                // Keep the demand publisher alive even without a TCP listener.
+                let _registry = retained;
+                let follow = demand::follow(socket, demand);
+                if let Some(api) = api {
+                    tokio::join!(follow, api);
+                } else {
+                    follow.await;
+                }
+            })
         },
         Some((server, private, settings.supervisor)),
     )?;

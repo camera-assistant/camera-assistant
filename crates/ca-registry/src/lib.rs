@@ -61,6 +61,7 @@ pub enum Stream {
 pub struct Recording {
     pub mode: Mode,
     pub streams: Vec<Stream>,
+    #[schemars(range(max = u32::MAX / 1000))]
     pub pre_roll: u32,
 }
 
@@ -78,9 +79,25 @@ pub enum Source<Id = u64> {
     },
     Matter {
         /// Nonzero unsigned 64-bit identifier, at most 18446744073709551615.
-        #[schemars(regex(pattern = "^[1-9][0-9]{0,19}$"))]
+        #[schemars(regex(pattern = node_id_pattern()))]
         node_id: Id,
     },
+}
+
+/// Decimal IDs shorter than u64::MAX always fit. At full width, match
+/// the maximum itself or a first smaller digit after an equal prefix.
+fn node_id_pattern() -> String {
+    let max = u64::MAX.to_string();
+    let mut choices = vec![format!("[1-9][0-9]{{0,{}}}", max.len() - 2), max.clone()];
+    for (i, byte) in max.bytes().enumerate().skip(1) {
+        if byte != b'0' {
+            let last = char::from(byte - 1);
+            let prefix = &max[..i];
+            let remaining = max.len() - i - 1;
+            choices.push(format!("{prefix}[0-{last}][0-9]{{{remaining}}}"));
+        }
+    }
+    format!("^({})$", choices.join("|"))
 }
 
 /// Only public frames encode Matter IDs as decimal text. Stored records

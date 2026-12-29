@@ -78,22 +78,22 @@ struct Services {
     identity: Option<Owner>,
 }
 
-pub async fn serve(
+/// Register the bound socket on the core runtime before signaling readiness.
+pub fn prepare(
     listener: std::net::TcpListener,
     info: ServerInfo,
     registry: Registry,
-) -> std::io::Result<()> {
+) -> std::io::Result<impl Future<Output = ()>> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     tracing::info!(address=%listener.local_addr()?,"public API listening");
-    accept(
+    Ok(accept(
         listener,
         Services {
             info,
             registry: Arc::new(Mutex::new(registry)),
             identity: None,
         },
-    )
-    .await
+    ))
 }
 
 // Keep OS diagnostics in the operator log. The public buffer retains
@@ -102,7 +102,7 @@ fn warn_accept_error(error: &std::io::Error) {
     tracing::warn!(%error, "public API accept failed, retrying");
 }
 
-async fn accept(listener: tokio::net::TcpListener, services: Services) -> std::io::Result<()> {
+async fn accept(listener: tokio::net::TcpListener, services: Services) {
     // Upgraded sockets can live indefinitely. Only HTTP requests and
     // pending handshakes count against the short-lived HTTP budget.
     let http = Arc::new(Semaphore::new(64));

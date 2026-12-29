@@ -249,7 +249,7 @@ pub enum Error {
     /// A signal handler did not install.
     #[error("signal handler failed to install: {0}")]
     Signals(#[source] io::Error),
-    /// The demux thread or the ICE-TCP listener could not start.
+    /// The demux thread or a network listener could not start.
     #[error("network front door: {0}")]
     FrontDoor(#[source] io::Error),
 }

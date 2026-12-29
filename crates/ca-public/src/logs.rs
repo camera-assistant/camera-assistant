@@ -55,7 +55,6 @@ impl tracing::field::Visit for Line {
                     | "core services ready"
                     | "public API listening"
                     | "public API accept failed, retrying"
-                    | "public API stopped"
                     | "core credentials applied"
                     | "camera registry is read-only because the data directory is root-owned"
             ) {
