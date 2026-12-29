@@ -37,6 +37,8 @@ use tokio::{
 pub enum StartupError {
     #[error("cannot generate server identifier")]
     Entropy,
+    #[error("invalid stored administrator accounts")]
+    Accounts,
     #[error("invalid stored server identifier")]
     Invalid,
     #[error(transparent)]
@@ -50,6 +52,7 @@ impl ServerInfo {
             .and_then(|s| s.config()["settings"].as_object())
             .cloned()
             .unwrap_or_default();
+        auth::accounts(settings.get("users")).map_err(|_| StartupError::Accounts)?;
         let server_id = if let Some(value) = settings.get("server_id") {
             value
                 .as_str()
@@ -83,6 +86,27 @@ struct Services {
     identity: Option<Principal>,
     ingress: bool,
     ingress_origin: Option<IngressOrigin>,
+}
+
+impl Services {
+    // Serialize local read admission with token revocation. The watch guard
+    // is dropped before the caller awaits any socket write.
+    fn authorized_read<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
+        let principal = self.identity.as_ref()?;
+        let active = self.auth.active.borrow();
+        if principal
+            .token
+            .as_ref()
+            .is_some_and(|id| !active.contains(id))
+        {
+            return None;
+        }
+        Some(read())
+    }
+
+    fn admit_event(&self, event: ca_registry::Event) -> Option<Event> {
+        self.authorized_read(|| Event::from(event))
+    }
 }
 
 /// Register the bound socket on the core runtime before signaling readiness.
@@ -260,7 +284,8 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
             } => {
                 // A lagged subscriber must reconnect and refresh its snapshot.
                 let Ok(event) = event else { break };
-                if !send(&mut socket, &Event::from(event)).await {
+                let Some(event) = s.admit_event(event) else { continue };
+                if !send(&mut socket, &event).await {
                     break;
                 }
             }
@@ -317,7 +342,7 @@ async fn dispatch(
         let registry = s.registry.clone();
         let ingress = s.ingress;
         let permit = if matches!(login, Login::Password { .. }) {
-            if !s.auth.admit_password(peer) {
+            if !s.auth.configured() || !s.auth.admit_password(peer) {
                 return failure(Code::Unauthorized);
             }
             let Ok(permit) = s.auth.passwords.clone().acquire_owned().await else {
@@ -371,7 +396,10 @@ async fn dispatch(
         return success(Output::Info(s.info.clone()));
     }
     if matches!(request.command, Command::Logs {}) {
-        return success(Output::Logs(Logs::recent()));
+        return s.authorized_read(Logs::recent).map_or_else(
+            || failure(Code::Unauthorized),
+            |lines| success(Output::Logs(lines)),
+        );
     }
     let registry = s.registry.clone();
     let token = principal.token.clone();

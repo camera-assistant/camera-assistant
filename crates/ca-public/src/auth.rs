@@ -8,7 +8,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -56,36 +59,70 @@ fn tokens(registry: &Registry) -> Result<Tokens> {
         .unwrap_or_else(|| Ok(Tokens::new()))
 }
 
-pub fn configured(registry: &Registry) -> bool {
-    registry
-        .store()
-        .is_some_and(|s| s.config()["settings"].get("users").is_some())
+// Validate before creating a server ID or signing key. Only accept the
+// Argon2id profile written by setup, including its bounded work factors.
+pub fn accounts(users: Option<&serde_json::Value>) -> Result<bool> {
+    let Some(value) = users.filter(|v| !v.is_null()) else {
+        return Ok(false);
+    };
+    let users = value.as_object().ok_or(Code::InternalError)?;
+    let profile = PasswordHash::new(DUMMY_HASH).map_err(|_| Code::InternalError)?;
+    for (name, value) in users {
+        let encoded = value.as_str().ok_or(Code::InternalError)?;
+        let hash = PasswordHash::new(encoded).map_err(|_| Code::InternalError)?;
+        let mut salt = [0; 16];
+        if name.trim().is_empty()
+            || name.len() > 128
+            || hash.algorithm != profile.algorithm
+            || hash.version != profile.version
+            || hash.params != profile.params
+            || !hash
+                .salt
+                .is_some_and(|s| s.decode_b64(&mut salt).is_ok_and(|b| b.len() == 16))
+            || !hash.hash.is_some_and(|h| h.len() == 32)
+        {
+            return Err(Code::InternalError);
+        }
+    }
+    Ok(!users.is_empty())
 }
 
-pub fn setup(registry: &mut Registry, username: &str, password: &str) -> Result<()> {
-    if configured(registry) {
-        return Err(Code::Conflict);
+impl Auth {
+    pub fn configured(&self) -> bool {
+        self.configured.load(Ordering::Acquire)
     }
-    let store = registry.writable_store().ok_or(Code::ReadOnly)?;
-    if username.trim().is_empty() || username.len() > 128 || !(12..=1024).contains(&password.len())
-    {
-        return Err(Code::InvalidRequest);
+
+    pub fn setup(&self, registry: &mut Registry, username: &str, password: &str) -> Result<()> {
+        if self.configured() {
+            return Err(Code::Conflict);
+        }
+        let store = registry.writable_store().ok_or(Code::ReadOnly)?;
+        if username.trim().is_empty()
+            || username.len() > 128
+            || !(12..=1024).contains(&password.len())
+        {
+            return Err(Code::InvalidRequest);
+        }
+        let salt = SaltString::encode_b64(&random::<16>()?).map_err(|_| Code::InternalError)?;
+        let hash = Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map_err(|_| Code::InternalError)?
+            .to_string();
+        let mut settings = store.config()["settings"]
+            .as_object()
+            .ok_or(Code::InternalError)?
+            .clone();
+        settings.insert("users".into(), serde_json::json!({(username):hash}));
+        let saved = store.save_settings(settings);
+        // A failed directory sync can still leave the new document installed.
+        self.configured.store(
+            accounts(store.config()["settings"].get("users"))?,
+            Ordering::Release,
+        );
+        saved.map_err(|_| Code::InternalError)?;
+        tracing::info!("first administrator created");
+        Ok(())
     }
-    let salt = SaltString::encode_b64(&random::<16>()?).map_err(|_| Code::InternalError)?;
-    let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|_| Code::InternalError)?
-        .to_string();
-    let mut settings = store.config()["settings"]
-        .as_object()
-        .ok_or(Code::InternalError)?
-        .clone();
-    settings.insert("users".into(), serde_json::json!({(username):hash}));
-    store
-        .save_settings(settings)
-        .map_err(|_| Code::InternalError)?;
-    tracing::info!("first administrator created");
-    Ok(())
 }
 
 // Keep unknown-user checks on the same Argon2id path as wrong passwords.
@@ -157,6 +194,7 @@ impl Attempts {
 }
 
 pub struct Auth {
+    configured: AtomicBool,
     attempts: Mutex<Attempts>,
     pub ingress: Option<std::net::IpAddr>,
     pub passwords: Arc<Semaphore>,
@@ -174,6 +212,11 @@ impl Auth {
     }
 
     pub fn load(registry: &mut Registry, ingress: Option<std::net::IpAddr>) -> Result<Self> {
+        let configured = accounts(
+            registry
+                .store()
+                .and_then(|s| s.config()["settings"].get("users")),
+        )?;
         let key = match registry.store().and_then(|s| s.secrets().get("media_key")) {
             Some(key) => {
                 Some(serde_json::from_value(key.clone()).map_err(|_| Code::InternalError)?)
@@ -194,6 +237,7 @@ impl Auth {
         };
         Ok(Self {
             ingress: ingress.map(|ip| ip.to_canonical()),
+            configured: AtomicBool::new(configured),
             attempts: Mutex::default(),
             passwords: Arc::new(Semaphore::new(1)),
             active: watch::channel(tokens(registry)?.into_keys().collect()).0,
@@ -330,4 +374,23 @@ fn rolling_limits_count_only_admitted_attempts_and_expire_individually() {
     assert!(attempts.admit(minute, peer, ingress));
     assert!(!attempts.admit(minute, other, ingress));
     assert!(attempts.admit(later + Duration::from_secs(60), other, ingress));
+}
+
+#[test]
+fn account_validation_requires_the_setup_profile_and_complete_hashes() {
+    use serde_json::json;
+    assert!(matches!(
+        accounts(Some(&json!({"admin": DUMMY_HASH}))),
+        Ok(true)
+    ));
+    for bad in [
+        DUMMY_HASH.replace("argon2id", "argon2i"),
+        DUMMY_HASH.replace("v=19", "v=16"),
+        DUMMY_HASH.replace("m=19456", "m=65536"),
+        DUMMY_HASH.replace("cGxhY2Vob2xkZXItc2FsdA", "c2FsdA"),
+        DUMMY_HASH.rsplit_once('$').unwrap().0.to_owned(),
+    ] {
+        assert!(accounts(Some(&json!({"admin":DUMMY_HASH, "other":bad}))).is_err());
+    }
+    assert!(accounts(Some(&json!({" ":DUMMY_HASH}))).is_err());
 }

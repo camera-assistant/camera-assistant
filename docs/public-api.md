@@ -11,7 +11,10 @@ when a data directory is configured. Stateless core launches generate a fresh ID
 Open `/setup` from a browser on the server using a loopback address or through
 trusted Supervisor ingress. Choose a username and a Camera Assistant password
 of 12 to 1024 bytes. Setup closes after the first account is saved. Core stores
-the salted Argon2id hash under `settings.users` in `config.json`. All Preview
+the salted Argon2id hash under `settings.users` in `config.json`. A missing,
+null or empty user map leaves setup available. With the public listener
+enabled, malformed account records or hashes outside the setup Argon2id
+profile stop startup so the operator can restore the original data. All Preview
 users are administrators. Never enter Home Assistant credentials here.
 
 Setup and token edits require a private data directory and files owned by

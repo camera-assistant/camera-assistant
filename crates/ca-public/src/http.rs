@@ -121,9 +121,10 @@ pub async fn page(
     if !setup_peer(&s, peer, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let auth = s.auth.clone();
     let available = spawn_blocking_named("auth.setup_check", move || {
         let mut registry = s.registry.lock().map_err(|_| Code::InternalError)?;
-        if auth::configured(&registry) {
+        if auth.configured() {
             return Err(Code::Conflict);
         }
         registry.writable_store().ok_or(Code::ReadOnly)?;
@@ -170,7 +171,7 @@ pub async fn create(
     let result = spawn_blocking_named("auth.setup", move || {
         let _permit = permit;
         let mut registry = s.registry.lock().map_err(|_| Code::InternalError)?;
-        auth::setup(&mut registry, &name, &password)
+        s.auth.setup(&mut registry, &name, &password)
     })
     .await
     .unwrap_or(Err(Code::InternalError));

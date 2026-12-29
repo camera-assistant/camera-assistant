@@ -683,7 +683,7 @@ async fn ping_does_not_extend_login_deadline_and_signed_in_sessions_survive() {
 
 #[tokio::test]
 async fn password_queue_is_bounded_by_the_same_login_deadline() {
-    let s = services(None);
+    let s = configured_services();
     let _busy = s.auth.passwords.acquire().await.unwrap();
     let mut ws = connect(s.clone()).await;
     read(&mut ws).await;
@@ -778,11 +778,125 @@ async fn rfc6455_10_2_ingress_requires_one_exact_browser_origin() {
 
 #[tokio::test]
 async fn even_the_dummy_password_never_authenticates_an_unknown_user() {
-    let mut ws = connect(services(None)).await;
+    let mut ws = connect(configured_services()).await;
     read(&mut ws).await;
     let args = json!({"username":"unknown","password":"not-an-account"});
     assert_eq!(
         call(&mut ws, "auth/login", args).await["error_code"],
         "unauthorized"
     );
+}
+
+fn account_store(users: Value) -> (std::path::PathBuf, ca_store::Store) {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(ServerInfo::load(None).unwrap().server_id);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let mut store = ca_store::Store::open(&dir).unwrap();
+    let mut settings = ca_store::Document::new();
+    settings.insert("users".into(), users);
+    store.save_settings(settings).unwrap();
+    (dir, store)
+}
+
+fn configured_services() -> Services {
+    let (dir, store) = account_store(json!({}));
+    let s = stored(Some(store), false, None);
+    s.auth
+        .setup(&mut s.registry.lock().unwrap(), "admin", "test-password")
+        .ok()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    s
+}
+
+#[tokio::test]
+async fn empty_accounts_allow_setup_and_skip_the_password_queue() {
+    for users in [Value::Null, json!({})] {
+        let (dir, store) = account_store(users);
+        let s = stored(Some(store), false, None);
+        let addr = listen(s.clone()).await;
+        assert!(
+            request(addr, "/setup", "", "")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        let busy = s.auth.passwords.acquire().await.unwrap();
+        let mut ws = upgrade(addr).await.unwrap();
+        read(&mut ws).await;
+        let args = json!({"username":"admin","password":"test-password"});
+        let denied = timeout(
+            Duration::from_secs(2),
+            call(&mut ws, "auth/login", args.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied["error_code"], "unauthorized");
+        drop(busy);
+        let form = format!(
+            "username=admin&password=test-password&nonce={}",
+            s.auth.nonce
+        );
+        assert!(
+            request(addr, "/setup", "", &form)
+                .await
+                .starts_with("HTTP/1.1 201")
+        );
+        signed_in(s, args).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn invalid_accounts_refuse_startup_before_any_server_id_or_key_write() {
+    for users in [
+        json!([]),
+        json!({"admin":null}),
+        json!({"admin":"do-not-log"}),
+        json!({"admin":"$argon2id$v=19$m=19456,t=2,p=1"}),
+    ] {
+        let (dir, mut store) = account_store(users);
+        let config = std::fs::read(dir.join("config.json")).unwrap();
+        let secrets = std::fs::read(dir.join("secrets.json")).unwrap();
+        assert!(matches!(
+            ServerInfo::load(Some(&mut store)),
+            Err(StartupError::Accounts)
+        ));
+        let limits = ca_registry::Limits {
+            streams: 16,
+            prerecord_ms: 10000,
+            url_chars: 2048,
+        };
+        let mut registry = Registry::open(Some(store), false, limits, |_| {}).unwrap();
+        assert!(Auth::load(&mut registry, None).is_err());
+        assert_eq!(std::fs::read(dir.join("config.json")).unwrap(), config);
+        assert_eq!(std::fs::read(dir.join("secrets.json")).unwrap(), secrets);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn revocation_after_poll_blocks_log_reads_and_queued_events() {
+    let mut s = services(Some(Owner::Local));
+    s.identity.as_mut().unwrap().token = Some("session".into());
+    s.auth.active.send_replace(vec!["session".into()]);
+    let mut active = s.auth.active.subscribe();
+    let queued = ca_registry::Event::CameraAdded("front".into());
+    assert!(
+        s.admit_event(ca_registry::Event::CameraRemoved("rear".into()))
+            .is_some()
+    );
+    assert!(!active.has_changed().unwrap());
+    s.auth.active.send_replace(vec![]);
+    assert!(s.admit_event(queued).is_none());
+    assert!(s.authorized_read(|| panic!("revoked read")).is_none());
+    let command = r#"{"message_id":"1","command":"logs/get","args":{}}"#;
+    let reply = dispatch(&mut s, command, &mut None, "127.0.0.1".parse().unwrap()).await;
+    assert!(matches!(
+        reply,
+        Reply::Failure {
+            error_code: Code::Unauthorized,
+            ..
+        }
+    ));
+    active.changed().await.unwrap();
 }
