@@ -581,6 +581,22 @@ mod health {
             let old = media.as_raw_pid();
             let before = supervisor(&mut ws, "ok").await;
             assert_eq!(before["numbers"]["pid"].as_f64(), Some(f64::from(old)));
+            // Main is non-dumpable. Core needs the inherited rollup to
+            // report its kernel memory without elevated privileges.
+            let items = call(&mut ws, "health/get", json!({})).await;
+            let main = items
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["key"] == "process.main")
+                .unwrap();
+            let numbers = &main["numbers"];
+            assert_eq!(
+                numbers["pid"].as_f64(),
+                Some(f64::from(daemon.pid().as_raw_pid()))
+            );
+            let pss = numbers["pss_bytes"].as_f64().unwrap();
+            assert!(pss > 0.0 && numbers["rss_bytes"].as_f64().unwrap() >= pss);
             let series = r#"ca_process_pid{role="supervisor"}"#;
             let initial = request(&address, "/v0/metrics", token).await;
             assert!(

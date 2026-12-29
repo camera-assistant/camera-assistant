@@ -547,7 +547,16 @@ mod tests {
     fn bootstrap_requires_all_descriptors() {
         let file = std::fs::File::open("/dev/null").unwrap();
         let socket = bootstrap(&[file.as_fd(), file.as_fd()]).unwrap();
-        assert_eq!(take_bootstrap(socket.as_fd()).unwrap().len(), 2);
+        let descriptors = take_bootstrap(socket.as_fd()).unwrap();
+        assert_eq!(descriptors.len(), 2);
+        for fd in descriptors {
+            assert!(
+                rustix::io::fcntl_getfd(&fd)
+                    .unwrap()
+                    .contains(FdFlags::CLOEXEC)
+            );
+            assert_eq!(rustix::io::write(&fd, b"x"), Err(rustix::io::Errno::BADF));
+        }
         assert!(take_bootstrap(socket.as_fd()).is_err());
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         send_once(a.as_fd(), &[1], &[]).unwrap();
