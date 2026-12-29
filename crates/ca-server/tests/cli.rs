@@ -349,6 +349,59 @@ fn persisted_camera_reaches_the_supervisor_without_disclosing_credentials() {
 }
 
 #[test]
+fn occupied_public_port_refuses_startup_before_either_service_reports_ready() {
+    let dir = socket_dir("public-busy");
+    let socket = dir.join("control.sock");
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = busy.local_addr().unwrap().to_string();
+    let start = || {
+        Daemon::start(
+            &[
+                "--socket",
+                socket.to_str().unwrap(),
+                "--api-listen",
+                &address,
+                "--webrtc-udp-listen",
+                "127.0.0.1:0",
+                "--webrtc-tcp-listen",
+                "off",
+                "--log-format",
+                "json",
+            ],
+            &[],
+        )
+    };
+
+    let (status, lines) = start().exit();
+    assert_eq!(status, Some(1), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| {
+            line.contains("core startup failed") && line.contains("public API socket")
+        }),
+        "{lines:?}"
+    );
+    for marker in [
+        "public API listening",
+        "core services ready",
+        "supervisor ready",
+        "\"event\":\"ready\"",
+    ] {
+        assert!(!lines.iter().any(|line| line.contains(marker)), "{lines:?}");
+    }
+
+    // The same launch must succeed once the conflict is gone.
+    drop(busy);
+    let mut daemon = start();
+    assert_eq!(
+        json(&daemon.first("public API listening"))["address"],
+        address
+    );
+    daemon.first("core services ready");
+    daemon.first("\"event\":\"ready\"");
+    assert_eq!(daemon.terminate().0, Some(0));
+}
+
+#[test]
 fn public_http_is_opt_in_and_does_not_expose_internal_routes() {
     use std::io::{Read as _, Write as _};
     let dir = socket_dir("public");
