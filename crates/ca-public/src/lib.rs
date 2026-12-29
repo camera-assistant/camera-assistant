@@ -6,6 +6,7 @@ mod http;
 mod logs;
 pub use auth::MediaKey;
 use auth::{Auth, Principal};
+pub use http::IngressOrigin;
 mod protocol;
 pub use logs::Logs;
 pub use protocol::*;
@@ -81,6 +82,7 @@ struct Services {
     auth: Arc<Auth>,
     identity: Option<Principal>,
     ingress: bool,
+    ingress_origin: Option<IngressOrigin>,
 }
 
 /// Register the bound socket on the core runtime before signaling readiness.
@@ -89,6 +91,7 @@ pub fn prepare(
     info: ServerInfo,
     mut registry: Registry,
     ingress_peer: Option<std::net::IpAddr>,
+    ingress_origin: Option<IngressOrigin>,
 ) -> std::io::Result<impl Future<Output = ()>> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let auth = Arc::new(
@@ -104,6 +107,7 @@ pub fn prepare(
             identity: None,
             auth,
             ingress: false,
+            ingress_origin,
         },
     ))
 }
@@ -128,7 +132,7 @@ async fn accept(listener: tokio::net::TcpListener, services: Services) {
                       State(mut s): State<Services>,
                       axum::Extension(peer): axum::Extension<std::net::IpAddr>,
                       headers: axum::http::HeaderMap| {
-                    s.ingress = http::ingress(&s, peer, &headers);
+                    s.ingress = http::websocket_ingress(&s, peer, &headers);
                     let permit = sessions.clone().try_acquire_owned();
                     async move {
                         let permit = permit.map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;

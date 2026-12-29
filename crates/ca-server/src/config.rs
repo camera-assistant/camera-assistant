@@ -239,6 +239,8 @@ pub(crate) struct Settings {
     pub(crate) api_listen: Option<SocketAddr>,
     /// Trusted Supervisor ingress source, disabled by default.
     pub(crate) ingress_peer: Option<std::net::IpAddr>,
+    /// Exact browser origin required for ingress WebSocket login.
+    pub(crate) ingress_origin: Option<ca_public::IngressOrigin>,
     /// Optional persistent state.
     pub(crate) data_dir: Option<PathBuf>,
     /// For `ca-sandbox`.
@@ -309,6 +311,8 @@ struct FileConfig {
     api_listen: Option<SocketAddr>,
     /// Trusted Supervisor ingress source.
     ingress_peer: Option<std::net::IpAddr>,
+    /// Exact browser origin required for ingress WebSocket login.
+    ingress_origin: Option<ca_public::IngressOrigin>,
     /// `[webrtc]`.
     #[serde(default)]
     webrtc: WebrtcFile,
@@ -866,6 +870,21 @@ impl fmt::Display for DisplayPath {
 }
 
 impl Resolver<'_> {
+    /// Resolve the origin independently of peer trust so HTTP-only ingress
+    /// can leave WebSocket sign-in disabled.
+    fn ingress_origin(
+        &mut self,
+        args: &ServeArgs,
+        file: Option<ca_public::IngressOrigin>,
+    ) -> Option<ca_public::IngressOrigin> {
+        self.pick_required(
+            "ingress_origin",
+            "ingress_origin",
+            args.ingress_origin.clone(),
+            file,
+        )
+    }
+
     /// Resolve persistent storage independently of the public listener.
     fn data_directory(&mut self, args: &ServeArgs, file: Option<PathBuf>) -> Option<PathBuf> {
         self.pick_required(
@@ -967,6 +986,7 @@ pub(crate) fn load(
 
     let settings = Settings {
         api_listen,
+        ingress_origin: r.ingress_origin(args, file.ingress_origin),
         ingress_peer: r.pick_required(
             "ingress_peer",
             "ingress_peer",
@@ -1526,6 +1546,7 @@ mod tests {
         );
         assert_eq!(settings.api_listen, None);
         assert_eq!(settings.ingress_peer, None);
+        assert!(settings.ingress_origin.is_none());
         let (enabled, _) = resolve(&[
             "ca-server",
             "serve",
@@ -1533,11 +1554,17 @@ mod tests {
             "/run/z.sock",
             "--api-listen",
             "127.0.0.1:0",
+            "--ingress-origin",
+            "https://ha.example:8123",
             "--ingress-peer",
             "192.0.2.1",
         ])
         .unwrap();
         assert_eq!(enabled.api_listen, Some("127.0.0.1:0".parse().unwrap()));
+        assert_eq!(
+            enabled.ingress_origin.unwrap().to_string(),
+            "https://ha.example:8123"
+        );
         assert_eq!(enabled.ingress_peer, Some("192.0.2.1".parse().unwrap()));
     }
 

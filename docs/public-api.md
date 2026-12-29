@@ -26,6 +26,13 @@ Use a dedicated peer that strips client-supplied identity headers. Never
 expose loopback setup through a reverse proxy. Use TLS termination before
 sending credentials over a network.
 
+For ingress WebSocket login, also set `--ingress-origin`, `CA_INGRESS_ORIGIN`
+or TOML `ingress_origin` to the exact origin shown by the Home Assistant
+browser, such as `https://ha.example:8123`. Use the scheme and host with
+any non-default port, without a trailing slash or path. The upgrade must
+carry exactly one matching `Origin` header. Without this setting, ingress
+WebSocket login is disabled. Password and token login remain available.
+
 HTTP clients can use `Authorization: Bearer <token>`. The reserved web and
 media routes return 401 without authentication and 404 until their content
 ships. A player can also GET a signed `/media/` URL for one minute. The
@@ -74,6 +81,11 @@ the token into the integration when issued. Core stores only a SHA-256
 digest and metadata in `secrets.json`. Up to 128 tokens can remain active
 until revoked.
 
+Every Preview token grants administrator access, including permission to
+issue and revoke other tokens. The Home Assistant flag selects camera
+ownership only. Revoking a token closes its sessions. Tokens created through
+those sessions remain valid until individually revoked.
+
 For Matter cameras, `streams.node_id` is a decimal string from `"1"` through
 `"18446744073709551615"`. Send digits without a sign or leading zeros. Keep
 the string intact when editing a camera, since JavaScript numbers lose
@@ -98,7 +110,11 @@ state after changes and supervisor restarts.
 
 ## Compatibility and generation
 
-The schema starts at 1. Raise `schema_version` for a change that would break
+Version 1 is the unreleased Preview contract. It requires login immediately
+after the greeting. Clients built against the earlier anonymous prototype
+must update before connecting.
+
+After release, raise `schema_version` for a change that would break
 an older client, including removal or incompatible changes to commands, fields
 or events. Adding an optional field leaves it unchanged. Raise
 `min_supported_schema_version` only when dropping support for older clients.

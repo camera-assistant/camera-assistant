@@ -28,6 +28,7 @@ fn stored(
         identity: None,
         auth: Arc::new(auth),
         ingress: false,
+        ingress_origin: None,
         info: ServerInfo::load(None).unwrap(),
         registry: Arc::new(Mutex::new(registry)),
     }
@@ -481,6 +482,13 @@ async fn setup_password_token_restart_and_revocation() {
     let live = open(false);
     let mut user = signed_in(live.clone(), login).await;
     let mut client = signed_in(live.clone(), json!({"token":token})).await;
+    // Preview tokens are administrators, including integration tokens.
+    let other = call(&mut client, "auth/token_create", json!({"name":"other"})).await;
+    let other_id = other["result"]["id"].as_str().unwrap();
+    assert_eq!(
+        call(&mut client, "auth/token_revoke", json!({"id":other_id})).await["result"],
+        json!({})
+    );
     let camera = json!({"name":"front","source":"rtsp","streams":{"main":"rtsp://reader:sentinel@cam/front"},"recording":{"mode":"off","streams":["main"],"pre_roll":0},"enabled":true,"external_ids":{}});
     assert_eq!(
         call(&mut client, "cameras/add", json!({"camera":camera})).await["result"]["owner"],
@@ -520,11 +528,17 @@ async fn ingress_requires_the_actual_configured_peer_and_user() {
         (Some("127.0.0.1"), false, false),
         (Some("127.0.0.1"), true, true),
     ] {
-        let addr = listen(stored(None, false, peer.map(|s| s.parse().unwrap()))).await;
+        let mut s = stored(None, false, peer.map(|s| s.parse().unwrap()));
+        s.ingress_origin =
+            Some(IngressOrigin::try_from("https://ha.example:8123".to_owned()).unwrap());
+        let addr = listen(s).await;
         let mut upgrade = format!("ws://{addr}/ws").into_client_request().unwrap();
         upgrade
             .headers_mut()
             .insert("x-forwarded-for", "192.0.2.1".parse().unwrap());
+        upgrade
+            .headers_mut()
+            .insert("origin", "https://ha.example:8123".parse().unwrap());
         if header {
             upgrade
                 .headers_mut()
@@ -656,4 +670,70 @@ async fn password_queue_is_bounded_by_the_same_login_deadline() {
         timeout(Duration::from_secs(2), ws.next()).await.unwrap(),
         Some(Ok(Frame::Close(_)))
     ));
+}
+
+#[test]
+fn ingress_configuration_requires_a_serialized_http_origin() {
+    for invalid in [
+        "null",
+        "*",
+        "file:///tmp",
+        "https://ha.example/",
+        "https://ha.example/panel",
+        "https://ha.example?x",
+        "https://user@ha.example",
+        "https://ha.example#panel",
+    ] {
+        assert!(IngressOrigin::try_from(invalid.to_owned()).is_err());
+    }
+    for valid in [
+        "http://ha.example:8123",
+        "https://ha.example",
+        "https://[::1]:8123",
+    ] {
+        assert_eq!(
+            serde_json::from_value::<IngressOrigin>(json!(valid))
+                .unwrap()
+                .to_string(),
+            valid
+        );
+    }
+}
+
+#[tokio::test]
+async fn rfc6455_10_2_ingress_requires_one_exact_browser_origin() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let expected = "https://ha.example:8123";
+    for (configured, origins) in [
+        (false, vec![expected]),
+        (true, vec![]),
+        (true, vec!["null"]),
+        (true, vec!["http://ha.example:8123"]),
+        (true, vec!["https://ha.example"]),
+        (true, vec!["https://ha.example.invalid:8123"]),
+        (true, vec![expected, expected]),
+        (true, vec![expected, "https://other.example"]),
+    ] {
+        let mut s = stored(None, false, Some("127.0.0.1".parse().unwrap()));
+        s.ingress_origin =
+            configured.then(|| IngressOrigin::try_from(expected.to_owned()).unwrap());
+        let addr = listen(s).await;
+        let mut upgrade = format!("ws://{addr}/ws").into_client_request().unwrap();
+        upgrade
+            .headers_mut()
+            .insert("x-remote-user-id", "test-user".parse().unwrap());
+        for origin in origins {
+            upgrade
+                .headers_mut()
+                .append("origin", origin.parse().unwrap());
+        }
+        let (mut ws, _) = client_async(upgrade, TcpStream::connect(addr).await.unwrap())
+            .await
+            .unwrap();
+        read(&mut ws).await;
+        assert_eq!(
+            call(&mut ws, "auth/login", json!({})).await["error_code"],
+            "unauthorized"
+        );
+    }
 }

@@ -10,6 +10,53 @@ use axum::{
 use ca_core::clock::{Clock, SystemClock};
 use std::net::IpAddr;
 
+/// Exact serialized HTTP(S) origin sent by the Home Assistant browser.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub struct IngressOrigin(String);
+
+impl TryFrom<String> for IngressOrigin {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if let Ok(url) = url::Url::parse(&value)
+            && matches!(url.scheme(), "http" | "https")
+            && url.origin().ascii_serialization() == value
+        {
+            return Ok(Self(value));
+        }
+        Err("expected an exact HTTP or HTTPS origin without a path")
+    }
+}
+
+impl std::str::FromStr for IngressOrigin {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl std::fmt::Display for IngressOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+// RFC 6455 §10.2. Only an exact, single Origin enables cookie-backed
+// ingress login. Explicit credentials remain usable on the same socket.
+pub fn websocket_ingress(s: &Services, peer: IpAddr, headers: &HeaderMap) -> bool {
+    let Some(expected) = &s.ingress_origin else {
+        return false;
+    };
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    ingress(s, peer, headers)
+        && origins
+            .next()
+            .is_some_and(|origin| origin.as_bytes() == expected.0.as_bytes())
+        && origins.next().is_none()
+}
+
 pub fn ingress(s: &Services, peer: IpAddr, headers: &HeaderMap) -> bool {
     let mut ids = headers.get_all("x-remote-user-id").iter();
     s.auth.ingress == Some(peer.to_canonical())

@@ -528,6 +528,7 @@ fn run_core(
                         hello,
                         registry,
                         settings.ingress_peer,
+                        settings.ingress_origin,
                     )?),
                     None,
                 ),
