@@ -154,6 +154,23 @@ impl Sample {
                 format!("{role} {layer}: {reason}"),
             ));
         }
+        // These protections have diagnostics only, with no status field.
+        // Emit one warning per affected protection, never arbitrary notes.
+        for (layer, description) in [
+            ("rlimit", "resource limit unavailable"),
+            ("setpriority", "could not lower scheduling priority"),
+        ] {
+            if let Some(reason) = report.notes.iter().find_map(|note| {
+                let (name, reason) = note.split_once(": ")?;
+                (name == layer).then_some(reason)
+            }) {
+                self.items.push(item(
+                    format!("sandbox.{role}.{layer}"),
+                    HealthState::Warning,
+                    format!("{role} {description}: {reason}"),
+                ));
+            }
+        }
     }
 
     /// The supervisor can be restarting while core continues serving health.
@@ -428,6 +445,46 @@ mod tests {
                 assert_eq!(warnings[0].message, format!("{role} {layer}: {reason}"));
             }
         }
+    }
+
+    #[test]
+    fn worker_limit_and_priority_failures_are_independent_warnings() {
+        let limit = "no RLIMIT_FSIZE of 0, standard error is a regular file the worker logs to";
+        let mut sample = Sample::default();
+        sample.sandbox(
+            "worker.c1",
+            &SandboxInfo {
+                uid: 1,
+                gid: 1,
+                no_new_privs: true,
+                seccomp: LayerStatus::Enforced,
+                landlock: ca_api_types::info::LandlockInfo {
+                    fs: LayerStatus::Enforced,
+                    net: LayerStatus::Enforced,
+                    abi: 4,
+                },
+                notes: vec![
+                    format!("rlimit: {limit}"),
+                    "setpriority: Operation not permitted".into(),
+                    "landlock: private path not granted: missing".into(),
+                ],
+            },
+        );
+        let warnings: BTreeMap<_, _> = sample
+            .items
+            .iter()
+            .filter(|item| item.state == HealthState::Warning)
+            .map(|item| (item.key.as_str(), item.message.as_str()))
+            .collect();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings["sandbox.worker.c1.rlimit"].contains(limit));
+        assert!(warnings["sandbox.worker.c1.setpriority"].contains("Operation not permitted"));
+        assert!(
+            sample
+                .items
+                .iter()
+                .all(|item| !item.message.contains("private path"))
+        );
     }
 
     #[test]

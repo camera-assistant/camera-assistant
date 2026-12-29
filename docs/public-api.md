@@ -148,6 +148,8 @@ finishes its first sample. Core waits two seconds between samples.
   omitted. Main passes core a read-only handle to its own `smaps_rollup`.
 - `sandbox.<role>.<layer>` reports each supervisor and worker protection.
   A warning explains why a layer is unavailable or only partially enforced.
+  Workers also report `rlimit` when a resource limit is skipped and
+  `setpriority` when they cannot lower their scheduling priority.
 
 Scrape `GET /v0/metrics` with `Authorization: Bearer <API token>`, including
 through Supervisor ingress. The response contains the supervisor's Prometheus
