@@ -25,13 +25,54 @@ async fn connect(s: Services) -> Client {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     spawn_named("test.public", accept(listener, s));
-    let (ws, _) = client_async(
-        format!("ws://{addr}/ws"),
-        TcpStream::connect(addr).await.unwrap(),
-    )
+    upgrade(addr).await.unwrap()
+}
+
+async fn upgrade(
+    addr: std::net::SocketAddr,
+) -> Result<Client, tokio_tungstenite::tungstenite::Error> {
+    let stream = TcpStream::connect(addr).await?;
+    let (ws, _) = client_async(format!("ws://{addr}/ws"), stream).await?;
+    Ok(ws)
+}
+
+#[tokio::test]
+async fn upgraded_connections_hold_all_64_permits_until_disconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    spawn_named("test.public", accept(listener, services(None)));
+    let mut clients = Vec::new();
+    for _ in 0..64 {
+        let mut ws = upgrade(addr).await.unwrap();
+        assert_eq!(read(&mut ws).await["schema_version"], 1);
+        clients.push(ws);
+    }
+
+    let refused = timeout(Duration::from_secs(3), upgrade(addr))
+        .await
+        .unwrap();
+    assert!(refused.is_err(), "a 65th connection was admitted");
+    drop(clients.pop().unwrap());
+
+    // The peer observes the disconnect asynchronously. Bound the wait for
+    // admission without assuming a particular ordering of accept and EOF.
+    let mut replacement = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(ws) = upgrade(addr).await {
+                break ws;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .unwrap();
-    ws
+    .expect("disconnect did not release a permit");
+    assert_eq!(read(&mut replacement).await["schema_version"], 1);
+    for client in &mut clients {
+        assert_eq!(
+            call(client, "server/info", json!({})).await["result"]["schema_version"],
+            1
+        );
+    }
 }
 
 async fn read(ws: &mut Client) -> Value {
