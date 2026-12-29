@@ -464,3 +464,40 @@ fn public_http_is_opt_in_and_does_not_expose_internal_routes() {
         assert_eq!(daemon.terminate().0, Some(0));
     }
 }
+
+#[test]
+fn malformed_media_key_refuses_public_startup_without_disclosure() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = socket_dir("invalid-key");
+    let socket = dir.join("control.sock");
+    let secrets = dir.join("secrets.json");
+    let invalid = r#"{"media_key":"invalid-do-not-log"}"#;
+    std::fs::write(&secrets, invalid).unwrap();
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (status, lines) = Daemon::start(
+        &[
+            "--socket",
+            socket.to_str().unwrap(),
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--api-listen",
+            "127.0.0.1:0",
+            "--webrtc-udp-listen",
+            "127.0.0.1:0",
+            "--webrtc-tcp-listen",
+            "off",
+        ],
+        &[],
+    )
+    .exit();
+    let logs = lines.join("\n");
+    assert_eq!(status, Some(1), "{logs}");
+    assert!(
+        logs.contains("cannot initialize authentication storage"),
+        "{logs}"
+    );
+    assert!(!logs.contains("core services ready"));
+    assert!(!logs.contains("public API listening"));
+    assert!(!logs.contains("invalid-do-not-log"));
+    assert_eq!(std::fs::read_to_string(secrets).unwrap(), invalid);
+}
