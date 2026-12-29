@@ -1054,3 +1054,29 @@ async fn health_notifications_invalidate_the_snapshot_only_on_item_changes() {
         json!([])
     );
 }
+
+#[tokio::test]
+async fn queued_camera_events_get_a_turn_before_pending_health() {
+    let s = services(Some(Owner::Local));
+    let mut ws = connect(s.clone()).await;
+    read(&mut ws).await;
+    call(&mut ws, "subscribe_events", json!({})).await;
+    // Queue both without yielding, as if the prior socket write just finished.
+    let camera=serde_json::from_value(json!({"name":"front","source":"rtsp","streams":{"main":"rtsp://cam/front"},"recording":{"mode":"off","streams":["main"],"pre_roll":0},"enabled":true,"external_ids":{}})).unwrap();
+    s.health.publish(
+        vec![HealthItem {
+            key: "test".into(),
+            state: HealthState::Ok,
+            message: String::new(),
+            numbers: Default::default(),
+        }],
+        None,
+    );
+    s.registry
+        .lock()
+        .unwrap()
+        .add(Owner::Local, camera, None)
+        .unwrap();
+    assert_eq!(read(&mut ws).await["event"], "camera_added");
+    assert_eq!(read(&mut ws).await["event"], "health_changed");
+}

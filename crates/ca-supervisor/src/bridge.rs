@@ -681,6 +681,9 @@ pub struct HealthSnapshot {
 }
 
 impl HealthSnapshot {
+    /// Additional worker series must share the control exporter's limit.
+    pub const MAX_EXPORTED_WORKERS: usize = ca_api::exporter::MAX_EXPORTED_WORKERS;
+
     /// Render the same capped exposition as the control listener.
     pub fn prometheus(&self) -> Option<String> {
         ca_api::exporter::prometheus(&self.metrics).ok()

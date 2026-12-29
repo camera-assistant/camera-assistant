@@ -195,10 +195,24 @@ impl Sample {
     /// Add process counters alongside the existing per-stream exposition.
     fn metrics(&self, snapshot: &HealthSnapshot) -> Option<String> {
         let mut text = snapshot.prometheus()?;
+        self.append_process_metrics(&mut text)?;
+        Some(text)
+    }
+
+    /// Workers arrive in the same connection ID order as the exporter's
+    /// `BTreeMap`. Only the scrape is capped, never the health snapshot.
+    fn append_process_metrics(&self, text: &mut String) -> Option<()> {
+        let mut workers = 0usize;
         // Prometheus text 0.0.4 requires all samples in a family together.
         let mut families = BTreeMap::<_, String>::new();
         for item in &self.items {
             if let Some(role) = item.key.strip_prefix("process.") {
+                if role.starts_with("worker.") {
+                    if workers >= HealthSnapshot::MAX_EXPORTED_WORKERS {
+                        continue;
+                    }
+                    workers = workers.saturating_add(1);
+                }
                 let role = role
                     .replace('\\', "\\\\")
                     .replace('"', "\\\"")
@@ -215,7 +229,7 @@ impl Sample {
         for samples in families.values() {
             text.push_str(samples);
         }
-        Some(text)
+        Some(())
     }
 }
 
@@ -355,6 +369,27 @@ mod tests {
         };
         next.process("core", pid, memory(Some(&probe)).await, &sample.current);
         assert!(next.items[0].numbers["cpu_percent"] >= 0.0);
+    }
+
+    #[test]
+    fn process_scrape_caps_only_workers_and_preserves_health() {
+        let limit = HealthSnapshot::MAX_EXPORTED_WORKERS;
+        let mut sample = Sample::default();
+        for role in (0..=limit)
+            .map(|i| format!("worker.c{i:05}"))
+            .chain(["helper.test".into()])
+        {
+            let mut process = item(format!("process.{role}"), HealthState::Ok, String::new());
+            process.numbers.insert("pid".into(), 1.0);
+            sample.items.push(process);
+        }
+        let mut text = String::new();
+        sample.append_process_metrics(&mut text).unwrap();
+        assert_eq!(text.matches("role=\"worker.").count(), limit);
+        assert!(text.contains(&format!("worker.c{:05}", limit - 1)));
+        assert!(!text.contains(&format!("worker.c{limit:05}")));
+        assert!(text.contains("helper.test"));
+        assert_eq!(sample.items.len(), limit + 2);
     }
 
     #[test]

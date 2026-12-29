@@ -249,18 +249,13 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
             let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
             break;
         }
-        let event = tokio::select! {
+        let (event, health_ready) = tokio::select! {
             biased;
             _ = &mut deadline, if s.identity.is_none() => {
                 let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
                 break;
             }
             _ = active.changed() => continue,
-            _ = changes.changed(), if events.is_some() => {
-                if s.authorized_read(|| ()).is_none() { continue; }
-                if !send(&mut socket, &Event::HealthChanged {}).await { break; }
-                continue;
-            }
             frame = socket.recv() => {
                 match frame {
                     Some(Ok(Message::Text(text))) => {
@@ -295,8 +290,8 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
                 // subscription. Admit one queued event after each frame.
                 let Some(rx) = &mut events else { continue };
                 match rx.try_recv() {
-                    Ok(event) => event,
-                    Err(broadcast::error::TryRecvError::Empty) => continue,
+                    Ok(event) => (Some(event), false),
+                    Err(broadcast::error::TryRecvError::Empty) => (None, false),
                     Err(_) => break,
                 }
             },
@@ -308,14 +303,25 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
             } => {
                 // A lagged subscriber must reconnect and refresh its snapshot.
                 let Ok(event) = event else { break };
-                event
+                (Some(event), false)
             }
+            _ = changes.changed(), if events.is_some() => (None, true),
         };
-        let Some(event) = s.admit_event(event) else {
-            continue;
-        };
-        if !send(&mut socket, &event).await {
+        if let Some(event) = event.and_then(|event| s.admit_event(event))
+            && !send(&mut socket, &event).await
+        {
             break;
+        }
+        // One turn each for a command, a queued camera event and the latest
+        // health change, even when each write takes longer than a sample.
+        if health_ready || changes.has_changed().unwrap_or(false) {
+            changes.borrow_and_update();
+            if s.authorized_read(|| ()).is_none() {
+                continue;
+            }
+            if !send(&mut socket, &Event::HealthChanged {}).await {
+                break;
+            }
         }
     }
 }
