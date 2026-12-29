@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ca_core::SourceUrl;
-use ca_store::Store;
+use ca_store::{Store, Writer};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -338,15 +338,13 @@ impl Registry {
         limits: Limits,
         publish: impl Fn(Vec<Demand>) + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let records: Records = load(
-            store
-                .as_ref()
-                .and_then(|s| s.config()["settings"].get("cameras")),
-        )?;
-        let mut secrets: Secrets = load(store.as_ref().and_then(|s| s.secrets().get("cameras")))?;
+        let view = store.as_ref();
+        let records: Records = load(view.and_then(|s| s.config()["settings"].get("cameras")))?;
+        let mut secrets: Secrets = load(view.and_then(|s| s.secrets().get("cameras")))?;
         let demand = snapshot(&records, &secrets, limits)?;
         if !read_only {
-            cleanup(&records, &mut secrets, store.as_mut(), true);
+            let mut writer = store.as_mut().map(Store::writer).transpose()?;
+            cleanup(&records, &mut secrets, writer.as_mut(), true);
         }
         if read_only {
             tracing::warn!("camera registry is read-only because the data directory is root-owned");
@@ -513,7 +511,8 @@ impl Registry {
         let demand = snapshot(&records, &secrets, self.limits)?;
         // Keep both generations until the configuration rename is durable.
         let mut durability = None;
-        if let Some(store) = &mut self.store {
+        let mut writer = self.store.as_mut().map(Store::writer).transpose()?;
+        if let Some(store) = writer.as_mut() {
             if secrets != self.secrets {
                 write_secrets(store, &secrets)?;
             }
@@ -535,9 +534,10 @@ impl Registry {
         cleanup(
             &records,
             &mut secrets,
-            self.store.as_mut(),
+            writer.as_mut(),
             durability.is_none(),
         );
+        drop(writer);
         self.records = records;
         self.secrets = secrets;
         (self.publish)(demand);
@@ -549,7 +549,12 @@ impl Registry {
 
 /// Only a durable configuration authorizes retiring older generations.
 /// Keep them in memory on failure so a later credential edit stages them too.
-fn cleanup(records: &Records, secrets: &mut Secrets, store: Option<&mut Store>, durable: bool) {
+fn cleanup(
+    records: &Records,
+    secrets: &mut Secrets,
+    store: Option<&mut Writer<'_>>,
+    durable: bool,
+) {
     if !durable {
         return;
     }
@@ -574,7 +579,7 @@ fn cleanup(records: &Records, secrets: &mut Secrets, store: Option<&mut Store>, 
     *secrets = retained;
 }
 
-fn write_secrets(store: &mut Store, secrets: &Secrets) -> Result<(), Error> {
+fn write_secrets(store: &mut Writer<'_>, secrets: &Secrets) -> Result<(), Error> {
     let mut doc = store.secrets().clone();
     doc.insert(
         "cameras".into(),

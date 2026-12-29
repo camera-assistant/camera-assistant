@@ -294,17 +294,16 @@ fn uncertain_config_keeps_old_credentials_through_the_next_staging_write() {
         Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, |_| {}).unwrap();
     registry.add(Owner::Local, input(), None).unwrap();
     // The visible configuration removed the camera, but sync failed.
-    cleanup(
-        &Records::new(),
-        &mut registry.secrets,
-        registry.store.as_mut(),
-        false,
-    );
+    cleanup(&Records::new(), &mut registry.secrets, None, false);
     registry.secrets.insert(
         identifier().unwrap(),
         Credentials::new("u".into(), "next".into()),
     );
-    write_secrets(registry.store.as_mut().unwrap(), &registry.secrets).unwrap();
+    write_secrets(
+        &mut registry.store.as_mut().unwrap().writer().unwrap(),
+        &registry.secrets,
+    )
+    .unwrap();
     // Recovery with the previous configuration still has its password.
     let loaded = Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, |d| {
         assert!(d[0].address.contains("sentinel%40pw"));
@@ -326,7 +325,7 @@ fn cleanup_failure_preserves_active_demand_and_retries_on_the_next_edit() {
         identifier().unwrap(),
         Credentials::new("u".into(), "unused".into()),
     );
-    write_secrets(&mut store, &registry.secrets).unwrap();
+    write_secrets(&mut store.writer().unwrap(), &registry.secrets).unwrap();
     // Prevent the cleanup write after the store has opened successfully.
     let staging = dir.join(".secrets.json.tmp");
     fs::create_dir(&staging).unwrap();
@@ -340,5 +339,66 @@ fn cleanup_failure_preserves_active_demand_and_retries_on_the_next_edit() {
         .unwrap();
     let stored = Store::open(&dir).unwrap();
     assert_eq!(stored.secrets()["cameras"].as_object().unwrap().len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_second_registry_cannot_clean_up_an_in_progress_credential_generation() {
+    let dir = std::env::temp_dir().join(identifier().unwrap());
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let mut original = Store::open(&dir).unwrap();
+    let before = Store::open(&dir).unwrap();
+    let mut pending = Registry::open(None, false, LIMITS, |_| {}).unwrap();
+    pending.add(Owner::Local, input(), None).unwrap();
+    let mut writer = original.writer().unwrap();
+    write_secrets(&mut writer, &pending.secrets).unwrap();
+
+    // The staged revision has no reference yet. Neither a fresh load nor
+    // a previously opened handle can acquire the cleanup lock.
+    assert!(
+        matches!(Store::open(&dir),Err(ca_store::Error::Io(e)) if e.kind()==std::io::ErrorKind::WouldBlock)
+    );
+    assert!(
+        matches!(Registry::open(Some(before),false,LIMITS,|_|panic!()),Err(Error::Store(ca_store::Error::Io(e))) if e.kind()==std::io::ErrorKind::WouldBlock)
+    );
+    let mut settings = ca_store::Document::new();
+    settings.insert(
+        "cameras".into(),
+        serde_json::to_value(&pending.records).unwrap(),
+    );
+    writer.save_settings(settings).unwrap();
+    assert!(Store::open(&dir).is_err());
+    drop(writer);
+    let loaded = Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, |d| {
+        assert!(d[0].address.contains("sentinel%40pw"));
+    })
+    .unwrap();
+    assert_eq!(loaded.cameras().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stale_cleanup_cannot_delete_a_generation_committed_since_loading() {
+    let dir = std::env::temp_dir().join(identifier().unwrap());
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let mut original = Store::open(&dir).unwrap();
+    let mut pending = Registry::open(None, false, LIMITS, |_| {}).unwrap();
+    pending.add(Owner::Local, input(), None).unwrap();
+    // A writer crashed after staging. Recovery may inspect this snapshot,
+    // but its cleanup must recheck the configuration before deleting anything.
+    write_secrets(&mut original.writer().unwrap(), &pending.secrets).unwrap();
+    let stale = Store::open(&dir).unwrap();
+    let mut settings = ca_store::Document::new();
+    settings.insert(
+        "cameras".into(),
+        serde_json::to_value(&pending.records).unwrap(),
+    );
+    original.save_settings(settings).unwrap();
+    assert!(matches!(
+        Registry::open(Some(stale), false, LIMITS, |_| panic!()),
+        Err(Error::Store(ca_store::Error::Changed("config.json")))
+    ));
+    let loaded = Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, |_| {}).unwrap();
+    assert_eq!(loaded.cameras().count(), 1);
     fs::remove_dir_all(dir).unwrap();
 }
