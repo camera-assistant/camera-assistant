@@ -3,7 +3,7 @@
 //! for events. Only pipe descriptors and completion metadata cross this
 //! link (unix(7) `SCM_RIGHTS`), never the media they describe.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -165,15 +165,15 @@ async fn dispatch(s: &Supervisor, request: Request, mut tx: Sender) -> Result<()
                     Some((worker.pid, worker.sandbox.as_deref()?.clone()))
                 })
                 .collect();
-            let metrics = s.metrics_snapshot().await;
-            send(
-                &mut tx,
-                &metrics.map(|metrics| HealthSnapshot {
-                    metrics,
-                    workers,
-                    sandbox: s.info().sandbox,
-                }),
-            )
+            let Some(metrics) = s.metrics_snapshot().await else {
+                return Ok(());
+            };
+            HealthSnapshot {
+                metrics,
+                workers,
+                sandbox: s.info().sandbox,
+            }
+            .write(&mut tx)
             .await
         }
         Request::Metrics => send(&mut tx, &s.metrics_snapshot().await).await,
@@ -602,7 +602,7 @@ pub(crate) async fn frontend(
             gone: gone.clone(),
         };
         if let Ok(mut current) = health.link.lock() {
-            *current = Some(link.clone());
+            *current = Some((link.clone(), settings.limits.max_streams));
         }
         if let Some(sender) = &mut publish {
             sender.send_replace(link.clone());
@@ -669,20 +669,106 @@ pub(crate) fn window_link(s: Arc<Supervisor>) -> (Link, impl Future<Output = ()>
     })
 }
 
+/// The fixed portion of a health reply, followed by exactly the declared
+/// worker and stream records. Each record has its own bridge reply budget.
+#[derive(Serialize, Deserialize)]
+struct HealthHeader {
+    /// Supervisor counters.
+    supervisor: ca_api_types::info::SupervisorMetrics,
+    /// Supervisor protections.
+    sandbox: ca_api_types::info::SandboxInfo,
+    /// Total worker restarts.
+    worker_restarts: u64,
+    /// Current viewer sessions.
+    sessions: u32,
+    /// Number of worker records including their sandbox reports.
+    workers: usize,
+    /// Number of stream counters following the workers.
+    streams: usize,
+}
+
 /// One generation's private health data. No camera addresses or credentials.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct HealthSnapshot {
     /// Existing process and stream counters.
     pub metrics: ca_api_types::Metrics,
     /// Supervisor startup report.
     pub sandbox: ca_api_types::info::SandboxInfo,
     /// Startup reports keyed by the PID known to the supervisor.
-    pub workers: std::collections::BTreeMap<u32, ca_api_types::info::SandboxInfo>,
+    pub workers: BTreeMap<u32, ca_api_types::info::SandboxInfo>,
 }
 
 impl HealthSnapshot {
     /// Additional worker series must share the control exporter's limit.
     pub const MAX_EXPORTED_WORKERS: usize = ca_api::exporter::MAX_EXPORTED_WORKERS;
+
+    /// Avoid encoding the entire deployment into one bounded JSON reply.
+    async fn write(self, tx: &mut Sender) -> Result<(), IpcError> {
+        let metrics = self.metrics;
+        let header = HealthHeader {
+            supervisor: metrics.supervisor,
+            sandbox: self.sandbox,
+            worker_restarts: metrics.worker_restarts,
+            sessions: metrics.sessions,
+            workers: metrics.workers.len(),
+            streams: metrics.streams.len(),
+        };
+        send(tx, &header).await?;
+        for (id, mut worker) in metrics.workers {
+            // Neither health nor Prometheus uses this unbounded list of aliases.
+            worker.streams.clear();
+            let sandbox = self.workers.get(&worker.process.pid);
+            send(tx, &(id, worker, sandbox)).await?;
+        }
+        for stream in metrics.streams {
+            send(tx, &stream).await?;
+        }
+        Ok(())
+    }
+
+    /// One worker at most per configured source. Reject incomplete or
+    /// duplicate records before publishing any part of a generation.
+    async fn read(rx: &mut Receiver, max_streams: u32) -> Option<Self> {
+        let header: HealthHeader = receive(rx).await?;
+        let limit = usize::try_from(max_streams).ok()?;
+        if header.streams > limit
+            || header.workers > limit.saturating_mul(ca_api_types::limits::MAX_SOURCES)
+        {
+            return None;
+        }
+        let mut metrics = ca_api_types::Metrics {
+            supervisor: header.supervisor,
+            worker_restarts: header.worker_restarts,
+            sessions: header.sessions,
+            workers: BTreeMap::new(),
+            streams: BTreeMap::new(),
+        };
+        let mut workers = BTreeMap::new();
+        for _ in 0..header.workers {
+            let (id, worker, report): (
+                String,
+                ca_api_types::info::WorkerMetrics,
+                Option<ca_api_types::info::SandboxInfo>,
+            ) = receive(rx).await?;
+            if let Some(report) = report {
+                workers.insert(worker.process.pid, report);
+            }
+            if metrics.workers.insert(id, worker).is_some() {
+                return None;
+            }
+        }
+        for _ in 0..header.streams {
+            let (id, stats) = receive(rx).await?;
+            if metrics.streams.insert(id, stats).is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            metrics,
+            workers,
+            sandbox: header.sandbox,
+        })
+    }
 
     /// Render the same capped exposition as the control listener.
     pub fn prometheus(&self) -> Option<String> {
@@ -691,13 +777,13 @@ impl HealthSnapshot {
 }
 
 /// Helpers retain their role while waiting for restart.
-type Helpers = std::collections::BTreeMap<&'static str, Option<u32>>;
+type Helpers = BTreeMap<&'static str, Option<u32>>;
 
 /// Core's view of the current supervisor link and supervised helper PIDs.
 #[derive(Debug, Clone, Default)]
 pub struct HealthSource {
     /// Replaced on each reconnect.
-    link: Arc<std::sync::Mutex<Option<Link>>>,
+    link: Arc<std::sync::Mutex<Option<(Link, u32)>>>,
     /// Updated only on watchdog transitions.
     helpers: Arc<std::sync::Mutex<Helpers>>,
 }
@@ -705,13 +791,13 @@ pub struct HealthSource {
 impl HealthSource {
     /// Best-effort telemetry must never cancel a busy control link.
     pub async fn snapshot(&self) -> Option<HealthSnapshot> {
-        let link = self.link.lock().ok()?.clone()?;
+        let (link, max_streams) = self.link.lock().ok()?.clone()?;
         if link.gone.is_cancelled() {
             return None;
         }
         let (channel, fd) = Channel::pair().ok()?;
         link.requests.try_send((Request::Health, Some(fd))).ok()?;
-        receive(&mut channel.split().1).await?
+        HealthSnapshot::read(&mut channel.split().1, max_streams).await
     }
 
     /// Record a helper transition in the core process.
@@ -794,6 +880,92 @@ mod tests {
         let (sent, result) = round_trip(&value).await;
         sent.unwrap();
         assert_eq!(result, Some(value));
+    }
+
+    #[tokio::test]
+    async fn health_larger_than_one_reply_keeps_all_workers_and_caps_the_scrape() {
+        let s = Supervisor::new(
+            settings("api.sock".into()),
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+        );
+        let mut metrics = s.metrics_snapshot().await.unwrap();
+        let sandbox = s.info().sandbox;
+        let mut report = sandbox.clone();
+        report.notes.push("x".repeat(1024));
+        let mut workers = BTreeMap::new();
+        for pid in 1..=1025 {
+            let mut process = metrics.supervisor.process.clone();
+            process.pid = pid;
+            workers.insert(pid, report.clone());
+            metrics.workers.insert(
+                format!("c{pid:04}"),
+                ca_api_types::info::WorkerMetrics {
+                    process,
+                    streams: vec![],
+                    restarts: 0,
+                    sessions: 0,
+                    send_failures: 0,
+                    relay_unbound: 0,
+                },
+            );
+            metrics.streams.insert(
+                format!("s{pid:04}"),
+                ca_api_types::stream::StreamStats::default(),
+            );
+        }
+        assert!(serde_json::to_vec(&workers).unwrap().len() > ca_api::OUTBOUND_BUDGET_BYTES);
+        let snapshot = HealthSnapshot {
+            metrics,
+            sandbox,
+            workers,
+        };
+        let (mut tx, mut rx) = pair();
+        let (sent, received) =
+            tokio::join!(snapshot.write(&mut tx), HealthSnapshot::read(&mut rx, 1025));
+        sent.unwrap();
+        let received = received.unwrap();
+        assert_eq!(received.workers.len(), 1025);
+        assert_eq!(received.workers[&1025], report);
+        assert_eq!(received.metrics.streams.len(), 1025);
+        assert_eq!(received.metrics.workers.len(), 1025);
+        let text = received.prometheus().unwrap();
+        assert_eq!(
+            text.matches("ca_worker_sessions{").count(),
+            HealthSnapshot::MAX_EXPORTED_WORKERS
+        );
+        assert_eq!(
+            text.matches("ca_stream_packets_lost_total{").count(),
+            ca_api::exporter::MAX_EXPORTED_STREAMS
+        );
+    }
+
+    #[tokio::test]
+    async fn health_rejects_incomplete_and_excessive_counts() {
+        let s = Supervisor::new(
+            settings("api.sock".into()),
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+        );
+        let mut header = HealthHeader {
+            supervisor: s.metrics_snapshot().await.unwrap().supervisor,
+            sandbox: s.info().sandbox,
+            worker_restarts: 0,
+            sessions: 0,
+            workers: 0,
+            streams: 1,
+        };
+        let (mut tx, mut rx) = pair();
+        send(&mut tx, &header).await.unwrap();
+        drop(tx);
+        assert!(HealthSnapshot::read(&mut rx, 1).await.is_none());
+        let (mut tx, mut rx) = pair();
+        send(&mut tx, &header).await.unwrap();
+        header.streams = 0;
+        header.workers = ca_api_types::limits::MAX_SOURCES + 1;
+        send(&mut tx, &header).await.unwrap();
+        assert!(HealthSnapshot::read(&mut rx, 0).await.is_none());
+        assert!(HealthSnapshot::read(&mut rx, 1).await.is_none());
     }
 
     #[tokio::test]
