@@ -1,0 +1,38 @@
+[package]
+name = "ca-public"
+description = "Public WebSocket and HTTP API for core services."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+disallowed_methods = "allow"
+
+[dependencies]
+axum = { workspace = true }
+ca-core = { workspace = true }
+ca-registry = { workspace = true }
+ca-store = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "net", "macros", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tokio-tungstenite = { workspace = true }

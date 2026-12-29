@@ -214,408 +214,22 @@ fn the_supervisor_automatically_applies_its_profile() {
 }
 
 #[test]
-fn the_control_tls_listener_starts_with_its_identity_and_identity_prints_its_pin() {
-    use std::os::unix::fs::DirBuilderExt as _;
-
-    let dir = socket_dir("control-tls");
-    let socket = dir.join("ca-server.sock");
-    let data = dir.join("data");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&data)
-        .unwrap();
-    let link = dir.join("data-link");
-    std::os::unix::fs::symlink(&data, &link).unwrap();
-    let data = link.to_str().expect("utf-8 path");
-    let output = ca_server()
-        .args(["identity", "--data-dir", data])
-        .output()
-        .expect("runs");
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "no identity before the first start"
-    );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("first start"));
-
-    let client = "ba:78:16:bf:8f:01:cf:ea:41:41:40:de:5d:ae:22:23:b0:03:61:a3:96:17:7a:9c:b4:10:ff:61:f2:00:15:ad";
-    let mut daemon = Daemon::start(
-        &[
-            "--webrtc-udp-listen",
-            "127.0.0.1:0",
-            "--webrtc-tcp-listen",
-            "off",
-            "--socket",
-            socket.to_str().expect("utf-8 path"),
-            "--control-listen",
-            "127.0.0.1:0",
-        ],
-        &[("CA_CONTROL_CLIENTS", client), ("CA_DATA_DIR", data)],
-    );
-    let created = json(&daemon.wait_for("control identity generated"));
-    let bound = json(&daemon.wait_for("control TLS listener bound"));
-    assert_eq!(bound["server_pin"], created["server_pin"]);
-    assert_eq!(bound["clients"], 1);
-    daemon.wait_for("\"event\":\"ready\"");
-    let (code, rest) = daemon.terminate();
-    assert_eq!(code, Some(0), "clean exit\n{}", rest.join("\n"));
-
-    // Restart with the flag and environment roles reversed. The same data
-    // directory must yield the same identity on the new listener.
-    let mut restarted = Daemon::start(
-        &[
-            "--webrtc-udp-listen",
-            "127.0.0.1:0",
-            "--webrtc-tcp-listen",
-            "off",
-            "--socket",
-            socket.to_str().expect("utf-8 path"),
-            "--data-dir",
-            data,
-        ],
-        &[
-            ("CA_CONTROL_CLIENTS", client),
-            ("CA_CONTROL_LISTEN", "127.0.0.1:0"),
-        ],
-    );
-    let listener = json(&restarted.wait_for("control TLS listener bound"));
-    assert_eq!(listener["server_pin"], bound["server_pin"]);
-    let addr: std::net::SocketAddr = listener["addr"].as_str().unwrap().parse().unwrap();
-    assert!(addr.ip().is_loopback());
-    assert_ne!(addr.port(), 0);
-    restarted.wait_for("\"event\":\"ready\"");
-    let (code, rest) = restarted.stop(rustix::process::Signal::INT);
-    assert_eq!(code, Some(0), "clean exit\n{}", rest.join("\n"));
-    assert!(
-        rest.iter()
-            .any(|line| line.contains("\"message\":\"shutting down\"")
-                && json(line)["reason"] == "sigint")
-    );
-    assert!(rest.iter().any(|line| line.contains("ca-server exited")));
-
-    // The drop target, as `serve` takes it, changes nothing for a start
-    // that is not root.
-    for user in [None, Some("4242")] {
-        let mut identity = ca_server();
-        identity.arg("identity").env("CA_DATA_DIR", data);
-        if let Some(user) = user {
-            identity.env("CA_USER", user);
-        }
-        let output = identity.output().expect("runs");
-        assert!(output.status.success(), "{user:?}");
+fn the_internal_control_api_has_no_tcp_or_pairing_option() {
+    for args in [
+        vec!["serve", "--control-listen", "127.0.0.1:0"],
+        vec!["pair"],
+        vec!["identity"],
+        vec!["ctl", "clients", "list"],
+    ] {
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            bound["server_pin"].as_str().unwrap()
+            ca_server().args(args).output().unwrap().status.code(),
+            Some(2)
         );
     }
 }
 
-/// An identity an older daemon made, without the DNS name: `--certificate`
-/// prints it and says what to do, `--reissue` replaces the certificate
-/// from the same key, and the pin changes.
 #[test]
-fn identity_prints_the_certificate_rfc7468_5_and_reissues_it_naming_camera_assistant_rfc5280_4_2_1_6()
- {
-    use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-
-    let dir = socket_dir("identity-reissue");
-    let data = dir.join("data");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&data)
-        .unwrap();
-    let identity = |args: &[&str]| {
-        ca_server()
-            .arg("identity")
-            .args(args)
-            .env("CA_DATA_DIR", &data)
-            .output()
-            .expect("runs")
-    };
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    let missing = identity(&["--reissue"]);
-    assert_eq!(missing.status.code(), Some(1));
-    assert!(text(&missing.stderr).contains("reissuing the control identity"));
-
-    let legacy = ca_testing::control_tls::legacy_server_identity_pem().unwrap();
-    let file = data.join("control-identity.pem");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&file)
-        .unwrap()
-        .write_all(legacy.as_bytes())
-        .unwrap();
-    let old_pin = text(&identity(&[]).stdout).trim().to_owned();
-    let old = identity(&["--certificate"]);
-    assert!(old.status.success());
-    let old_pem = text(&old.stdout);
-    assert!(
-        old_pem.starts_with("-----BEGIN CERTIFICATE-----\n"),
-        "{old_pem}"
-    );
-    assert!(
-        old_pem.ends_with("-----END CERTIFICATE-----\n"),
-        "{old_pem}"
-    );
-    assert!(!old_pem.contains("PRIVATE"), "never the key");
-    assert!(legacy.ends_with(&old_pem), "the certificate as it is");
-    assert!(text(&old.stderr).contains("ca-server identity --reissue"));
-
-    let both = identity(&["--certificate", "--reissue"]);
-    assert_eq!(both.status.code(), Some(2), "the flags exclude each other");
-    assert_eq!(text(&identity(&[]).stdout).trim(), old_pin, "untouched");
-
-    let reissued = identity(&["--reissue"]);
-    assert!(reissued.status.success(), "{reissued:?}");
-    let new_pin = text(&reissued.stdout).trim().to_owned();
-    assert_ne!(new_pin, old_pin);
-    assert!(text(&reissued.stderr).contains("every client must pair again"));
-    assert_eq!(text(&identity(&[]).stdout).trim(), new_pin);
-    let new = identity(&["--certificate"]);
-    assert!(new.status.success());
-    assert_ne!(text(&new.stdout), old_pem);
-    assert!(
-        new.stderr.is_empty(),
-        "it names camera-assistant: {}",
-        text(&new.stderr)
-    );
-    let key = |pem: &str| pem[..pem.find("-----BEGIN CERTIFICATE").unwrap()].to_owned();
-    assert_eq!(
-        key(&std::fs::read_to_string(&file).unwrap()),
-        key(&legacy),
-        "the same key"
-    );
-}
-
-#[test]
-fn without_a_client_the_daemon_logs_a_first_code_and_pair_prints_a_new_one() {
-    use std::os::unix::fs::DirBuilderExt as _;
-
-    let dir = socket_dir("pair");
-    let socket = dir.join("ca-server.sock");
-    let socket = socket.to_str().expect("utf-8 path");
-    let data = dir.join("data");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&data)
-        .unwrap();
-    let data = data.to_str().expect("utf-8 path");
-    let mut daemon = Daemon::start(
-        &[
-            "--webrtc-udp-listen",
-            "127.0.0.1:0",
-            "--webrtc-tcp-listen",
-            "off",
-            "--socket",
-            socket,
-            "--control-listen",
-            "127.0.0.1:0",
-            "--data-dir",
-            data,
-        ],
-        &[],
-    );
-    let bound = json(&daemon.wait_for("control TLS listener bound"));
-    let pin = bound["server_pin"].as_str().unwrap().replace(':', "");
-    let first = json(&daemon.wait_for("pairing code for the first client"));
-    let first = first["code"].as_str().unwrap().to_owned();
-    assert!(first.starts_with(&format!("CA1-{pin}-")), "{first}");
-
-    let output = ca_server()
-        .args(["pair", "--socket", socket])
-        .output()
-        .expect("runs");
-    assert!(output.status.success(), "{output:?}");
-    let code = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    assert!(code.starts_with(&format!("CA1-{pin}-")), "{code}");
-    assert_ne!(code, first, "a new code replaces the first");
-    daemon.wait_for("pairing code issued");
-    let (exit, rest) = daemon.terminate();
-    assert_eq!(exit, Some(0), "clean exit\n{}", rest.join("\n"));
-    assert!(
-        rest.iter().all(|line| !line.contains(&code)),
-        "the issued code is never logged"
-    );
-}
-
-#[test]
-fn pair_without_a_control_tls_listener_fails() {
-    let dir = socket_dir("pair-off");
-    let socket = dir.join("ca-server.sock");
-    let socket = socket.to_str().expect("utf-8 path");
-    let mut daemon = Daemon::start(
-        &[
-            "--webrtc-udp-listen",
-            "127.0.0.1:0",
-            "--webrtc-tcp-listen",
-            "off",
-            "--socket",
-            socket,
-        ],
-        &[],
-    );
-    daemon.wait_for("\"event\":\"ready\"");
-    let output = ca_server()
-        .args(["pair", "--socket", socket])
-        .output()
-        .expect("runs");
-    assert_eq!(output.status.code(), Some(1));
-    let printed = String::from_utf8_lossy(&output.stdout);
-    assert!(printed.contains("invalid_request"), "{printed}");
-    let (exit, _rest) = daemon.terminate();
-    assert_eq!(exit, Some(0));
-}
-
-#[test]
-fn ctl_clients_lists_the_pins_adds_a_metrics_pin_and_removes_an_enrolled_one_for_good() {
-    use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
-
-    let dir = socket_dir("clients");
-    let socket = dir.join("ca-server.sock");
-    let socket = socket.to_str().expect("utf-8 path");
-    let data = dir.join("data");
-    let mut private = std::fs::DirBuilder::new();
-    private.mode(0o700);
-    private.create(&data).unwrap();
-    private.create(data.join("clients")).unwrap();
-    let pins = data.join("clients").join("pins");
-    let fixed = "ba:78:16:bf:8f:01:cf:ea:41:41:40:de:5d:ae:22:23:b0:03:61:a3:96:17:7a:9c:b4:10:ff:61:f2:00:15:ad";
-    let enrolled = ["11"; 32].join(":");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&pins)
-        .unwrap();
-    writeln!(file, "{enrolled}").unwrap();
-    drop(file);
-    // Owned by the uid the daemon runs as: root drops to nobody.
-    let meta = std::fs::metadata(&data).unwrap();
-    let owner = if meta.uid() == 0 {
-        (65534, 65534)
-    } else {
-        (meta.uid(), meta.gid())
-    };
-    for path in [data.join("clients"), pins.clone()] {
-        std::os::unix::fs::chown(path, Some(owner.0), Some(owner.1)).unwrap();
-    }
-    let mut daemon = Daemon::start(
-        &[
-            "--webrtc-udp-listen",
-            "127.0.0.1:0",
-            "--webrtc-tcp-listen",
-            "off",
-            "--socket",
-            socket,
-            "--control-listen",
-            "127.0.0.1:0",
-            "--data-dir",
-            data.to_str().expect("utf-8 path"),
-        ],
-        &[("CA_CONTROL_CLIENTS", fixed)],
-    );
-    daemon.wait_for("\"event\":\"ready\"");
-    let ctl = |args: &[&str]| {
-        ca_server()
-            .args(["ctl", "--socket", socket, "--compact", "clients"])
-            .args(args)
-            .output()
-            .expect("runs")
-    };
-    let printed = |output: &std::process::Output| -> serde_json::Value {
-        serde_json::from_slice(&output.stdout).expect("JSON on stdout")
-    };
-
-    let output = ctl(&["list"]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        printed(&output),
-        serde_json::json!({ "clients": [
-            { "pin": enrolled, "fixed": false, "role": "control", "connected": false },
-            { "pin": fixed, "fixed": true, "role": "control", "connected": false },
-        ] })
-    );
-    let output = ctl(&["remove", fixed]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(printed(&output)["error"]["code"], "not_permitted");
-    let output = ctl(&["remove", &"11".repeat(32)]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(printed(&output), serde_json::json!({}));
-    daemon.wait_for("control client removed");
-    let output = ctl(&["list"]);
-    assert_eq!(
-        printed(&output)["clients"],
-        serde_json::json!([{ "pin": fixed, "fixed": true, "role": "control", "connected": false }])
-    );
-    // A scraper's pin, as `openssl x509 -fingerprint -sha256` prints it:
-    // enrolled as `metrics` on the socket, no restart.
-    let scraper = ["AB"; 32].join(":");
-    let output = ctl(&["add", &scraper, "metrics"]);
-    assert!(output.status.success(), "{output:?}");
-    daemon.wait_for("control client added");
-    let output = ctl(&["add", fixed, "metrics"]);
-    assert_eq!(printed(&output)["error"]["details"]["role"], "control");
-    let output = ctl(&["add", &scraper, "admin"]);
-    assert_eq!(printed(&output)["error"]["code"], "invalid_request");
-    let output = ctl(&["list"]);
-    assert_eq!(
-        printed(&output)["clients"][0],
-        serde_json::json!({ "pin": scraper.to_lowercase(), "fixed": false, "role": "metrics", "connected": false })
-    );
-    let (exit, rest) = daemon.terminate();
-    assert_eq!(exit, Some(0), "clean exit\n{}", rest.join("\n"));
-    assert_eq!(
-        std::fs::read_to_string(&pins).unwrap(),
-        format!("{} metrics\n", scraper.to_lowercase())
-    );
-}
-
-#[test]
-fn a_pin_in_both_client_lists_stops_the_start() {
-    use std::os::unix::fs::DirBuilderExt as _;
-
-    let dir = socket_dir("both-roles");
-    let socket = dir.join("ca-server.sock");
-    let data = dir.join("data");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&data)
-        .unwrap();
-    let pin = ["ab"; 32].join(":");
-    let output = ca_server()
-        .args([
-            "serve",
-            "--webrtc-udp-listen",
-            "127.0.0.1:0",
-            "--webrtc-tcp-listen",
-            "off",
-            "--socket",
-            socket.to_str().expect("utf-8 path"),
-            "--control-listen",
-            "127.0.0.1:0",
-            "--data-dir",
-            data.to_str().expect("utf-8 path"),
-            "--control-clients",
-            &pin,
-            "--metrics-clients",
-            &pin,
-        ])
-        .output()
-        .expect("runs");
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("is configured both as a control and as a metrics client"),
-        "{output:?}"
-    );
-}
-
-#[test]
-fn settings_migrate_without_tls_and_a_newer_config_refuses_startup() {
+fn settings_migrate_without_public_api_and_a_newer_config_refuses_startup() {
     use std::os::unix::fs::MetadataExt as _;
     let dir = socket_dir("settings");
     let socket = dir.join("control.sock");
@@ -642,6 +256,7 @@ fn settings_migrate_without_tls_and_a_newer_config_refuses_startup() {
     let data = json(&std::fs::read_to_string(&config).unwrap());
     assert_eq!(data["schema_version"], 1);
     assert_eq!(data["settings"]["example"], 42);
+    assert!(data["settings"].get("server_id").is_none());
     assert_eq!(secrets.metadata().unwrap().mode() & 0o777, 0o600);
     let future = r#"{"schema_version":999,"private":"do-not-log"}"#;
     std::fs::write(&config, future).unwrap();
@@ -730,5 +345,122 @@ fn persisted_camera_reaches_the_supervisor_without_disclosing_credentials() {
     logs.push(String::from_utf8(output.stderr).unwrap());
     for line in logs {
         assert!(!line.contains("sentinel") && !line.contains("reader:"));
+    }
+}
+
+#[test]
+fn occupied_public_port_refuses_startup_before_either_service_reports_ready() {
+    let dir = socket_dir("public-busy");
+    let socket = dir.join("control.sock");
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = busy.local_addr().unwrap().to_string();
+    let start = || {
+        Daemon::start(
+            &[
+                "--socket",
+                socket.to_str().unwrap(),
+                "--api-listen",
+                &address,
+                "--webrtc-udp-listen",
+                "127.0.0.1:0",
+                "--webrtc-tcp-listen",
+                "off",
+                "--log-format",
+                "json",
+            ],
+            &[],
+        )
+    };
+
+    let cause = std::net::TcpListener::bind(&address)
+        .unwrap_err()
+        .to_string();
+    let (status, lines) = start().exit();
+    assert_eq!(status, Some(1), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| {
+            line.contains("core startup failed")
+                && line.contains("public API socket")
+                && json(line)["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(&cause))
+        }),
+        "{lines:?}"
+    );
+    for marker in [
+        "public API listening",
+        "core services ready",
+        "supervisor ready",
+        "\"event\":\"ready\"",
+    ] {
+        assert!(!lines.iter().any(|line| line.contains(marker)), "{lines:?}");
+    }
+
+    // The same launch must succeed once the conflict is gone.
+    drop(busy);
+    let mut daemon = start();
+    assert_eq!(
+        json(&daemon.first("public API listening"))["address"],
+        address
+    );
+    daemon.first("core services ready");
+    daemon.first("\"event\":\"ready\"");
+    assert_eq!(daemon.terminate().0, Some(0));
+}
+
+#[test]
+fn public_http_is_opt_in_and_does_not_expose_internal_routes() {
+    use std::io::{Read as _, Write as _};
+    let dir = socket_dir("public");
+    let socket = dir.join("ca-server.sock");
+    let mut previous = None;
+    for _ in 0..2 {
+        let mut daemon = Daemon::start(
+            &[
+                "--socket",
+                socket.to_str().unwrap(),
+                "--webrtc-udp-listen",
+                "127.0.0.1:0",
+                "--webrtc-tcp-listen",
+                "127.0.0.1:0",
+                "--log-format",
+                "json",
+                "--data-dir",
+                dir.to_str().unwrap(),
+            ],
+            &[("CA_API_LISTEN", "127.0.0.1:0")],
+        );
+        let listening = json(&daemon.wait_for("public API listening"));
+        let address = listening["address"].as_str().unwrap();
+        for (path, status) in [
+            ("/health", 200),
+            ("/v0/ws", 401),
+            ("/v0/metrics", 401),
+            ("/media/test", 401),
+            ("/", 401),
+        ] {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{response}"
+            );
+        }
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        let id = config["settings"]["server_id"].as_str().unwrap();
+        if let Some(old) = previous.replace(id.to_owned()) {
+            assert_eq!(id, old);
+        }
+        assert_eq!(daemon.terminate().0, Some(0));
     }
 }

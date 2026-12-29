@@ -5,17 +5,17 @@
 # Builds the image from Dockerfile and a static release binary with `podman build`, then:
 #
 # 1. starts it as it is, as 65532: read-only, without a capability, no_new_privs, the ports
-#    published, a tmpfs of its own on /run/camera-assistant, a volume on /data, the control TLS
+#    published, a tmpfs of its own on /run/camera-assistant, a volume on /data, the public API
 #    listener on. It must go ready; `ca-server ctl info` through
 #    `podman exec` must report every sandbox layer enforced as 65532; every daemon process must
 #    run as 65532 with no capability and a seccomp filter; a worker must start and reach its
-#    source's error; `ca-server identity` must read the identity the start made in the volume.
+#    source's error; the public health endpoint must respond.
 # 2. starts it as root (`--user 0`) with CAP_SETUID, CAP_SETGID and CAP_KILL and a root-owned socket
 #    directory: both children must drop to 65532 (CA_USER and CA_GROUP) and report the same.
 # 3. starts it as root again, with CAP_DAC_OVERRIDE besides, on the directories of 65532 (the
 #    first start's /data volume, and a volume on /run/camera-assistant, which takes the image's
 #    directory's owner and mode): the owner checks take the uid a start as root drops to, so it
-#    must come up on them, serve the identity the first start made, and run both children as 65532.
+#    must come up on them, serve health, and run both children as 65532.
 #
 # Usage: scripts/rootless-podman.sh <static ca-server binary> [x86_64|aarch64]
 set -eu
@@ -69,7 +69,7 @@ echo "resource limits: ${limits:-none (no delegated memory and pids controllers)
 start() {
   # shellcheck disable=SC2086 # $limits is a list of options
   podman run --detach --name "$NAME" --read-only --security-opt=no-new-privileges \
-    --publish 30415:30415/udp --publish 30415:30415/tcp --publish 18557:18557/tcp \
+    --publish 30415:30415/udp --publish 30415:30415/tcp --publish 127.0.0.1:18557:18557/tcp \
     --env CA_WEBRTC_ADVERTISE=192.0.2.10 \
     $limits "$@" "$IMAGE" >/dev/null
   i=0
@@ -175,7 +175,7 @@ check_processes() {
 # 1. As the image's user.
 cleanup
 start --cap-drop=all --tmpfs /run/camera-assistant:rw,mode=0700,U --volume "$VOLUME:/data" \
-  --env 'CA_CONTROL_LISTEN=[::]:18557'
+  --env 'CA_API_LISTEN=[::]:18557'
 echo "OK: ready as $ID, rootless, read-only, without capabilities"
 sandboxed
 # A worker: started, sandboxed, and failing to reach a port nothing listens on, which it
@@ -189,9 +189,7 @@ until [ "$(ctl stream get front | jq -r '.last_error.code // empty')" = source_u
 done
 echo "front: $(ctl stream get front)"
 check_processes "$ID" 0000000000000000 # nothing
-pin="$(podman exec "$NAME" /ca-server identity)"
-podman logs "$NAME" 2>&1 | grep -q "\"server_pin\":\"$pin\"" || fail "ca-server identity read $pin, not the served pin"
-echo "OK: ca-server identity reads the volume's identity, $pin"
+curl --retry 5 --retry-connrefused -fsS http://127.0.0.1:18557/health
 ctl stream delete front >/dev/null
 stop
 
@@ -215,10 +213,10 @@ stop
 # 3. As root on the directories of the uid it drops to.
 start --user 0 --cap-drop=all --cap-add=SETUID,SETGID,KILL,DAC_OVERRIDE \
   --volume "$RUN_VOLUME:/run/camera-assistant" --volume "$VOLUME:/data" \
-  --env 'CA_CONTROL_LISTEN=[::]:18557'
+  --env 'CA_API_LISTEN=[::]:18557'
 echo "OK: ready as root on the directories of $ID"
 sandboxed
-podman logs "$NAME" 2>&1 | grep -q "\"server_pin\":\"$pin\"" || fail "the start as root did not serve the identity $pin"
+curl --retry 5 --retry-connrefused -fsS http://127.0.0.1:18557/health
 check_core_socket /run/camera-assistant
 check_processes 0 00000000000000e2 # and CAP_DAC_OVERRIDE (1)
 stop

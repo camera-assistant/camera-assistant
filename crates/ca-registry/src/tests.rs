@@ -436,3 +436,34 @@ fn stale_cleanup_cannot_delete_a_generation_committed_since_loading() {
     assert_eq!(loaded.cameras().count(), 1);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn matter_ids_remain_numeric_on_disk_and_exact_on_restart() {
+    let dir = std::env::temp_dir().join(identifier().unwrap());
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let open = || Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, |_| {}).unwrap();
+    let mut registry = open();
+    let camera = registry
+        .add(
+            Owner::Local,
+            Input {
+                source: Source::Matter { node_id: u64::MAX },
+                ..input()
+            },
+            None,
+        )
+        .unwrap();
+    drop(registry);
+    let config: Value =
+        serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(
+        config["settings"]["cameras"][camera.id()]["streams"]["node_id"].as_u64(),
+        Some(u64::MAX)
+    );
+    let reloaded = open().cameras().next().unwrap();
+    assert_eq!(
+        serde_json::to_value(reloaded).unwrap()["streams"]["node_id"],
+        u64::MAX.to_string()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

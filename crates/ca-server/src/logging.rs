@@ -134,7 +134,9 @@ where
     let lines = tracing_subscriber::fmt::layer()
         .with_writer(writer)
         .with_target(false);
-    let registry = tracing_subscriber::registry().with(filter);
+    let registry = tracing_subscriber::registry()
+        .with(filter)
+        .with(ca_public::Logs);
     #[cfg(feature = "source-rtsp")]
     let registry = registry.with(tracing_subscriber::filter::filter_fn(
         ca_rtsp::retina_log::no_retina_spans,

@@ -7,16 +7,17 @@
 
 [dependents]
 # crate = the workspace crates that may depend on it directly
-ca-core = ["ca-registry", "ca-codec", "ca-tls", "ca-rtsp", "ca-http", "ca-mux", "ca-webrtc", "ca-snapshot", "ca-api", "ca-supervisor", "ca-worker", "ca-testing", "ca-server"]
+ca-core = ["ca-public", "ca-registry", "ca-codec", "ca-tls", "ca-rtsp", "ca-http", "ca-mux", "ca-webrtc", "ca-snapshot", "ca-api", "ca-supervisor", "ca-worker", "ca-testing", "ca-server"]
 ca-codec = ["ca-rtsp", "ca-http", "ca-mux", "ca-webrtc", "ca-snapshot", "ca-worker", "ca-testing", "ca-server"] # ca-worker: the picture size of `stream/get`, read from a track's SPS
 ca-ipc = ["ca-supervisor", "ca-worker", "ca-snapshot", "ca-server"] # ca-server: dev-only, the talk-back tone test's in-process worker
 ca-sandbox = ["ca-server"]
-ca-store = ["ca-server", "ca-registry"]
+ca-store = ["ca-public", "ca-server", "ca-registry"]
 ca-api-types = ["ca-tls", "ca-rtsp", "ca-http", "ca-webrtc", "ca-api", "ca-supervisor", "ca-server", "ca-testing"] # ca-tls, ca-rtsp, ca-http, ca-webrtc: the `stream/put` source fields, declared once there and parsed by the factories; ca-testing: the load generator reads `metrics/get`
 # The supervisor still hosts the control API. Remove this sole exception when
 # the core services move out in https://github.com/camera-assistant/backlog/issues/28.
 ca-api = ["ca-supervisor"]
-ca-registry = ["ca-server"]
+ca-registry = ["ca-public", "ca-server"]
+ca-public = ["ca-server"]
 ca-recorder = []
 ca-storage = []
 ca-tls = ["ca-registry", "ca-rtsp", "ca-http", "ca-supervisor"] # the sources' TLS client trust; the supervisor's TURN allocations over TLS (`turns:`)
@@ -66,9 +67,9 @@ prometheus-client = ["ca-api"] # the metrics' exposition encoders
 mediatype = ["ca-api"] # the metrics' `Accept` media ranges
 pem = ["ca-api"] # the control identity's certificate as PEM (rcgen writes its own through it)
 rcgen = ["ca-webrtc", "ca-api", "ca-testing"] # the DTLS certificate; the control API's server certificate; the test certificates
-axum = ["ca-api", "ca-testing"] # the control API; the dev viewer, a test crate never linked into the binary
-hyper = ["ca-api", "ca-http", "ca-server", "ca-testing"] # the control API's HTTP/1.1 connection, under axum; the HTTP source's client; `ca-server ctl recording create`'s GET of the recording's body; the dev viewer's GET of a live output's bytes, a test crate never linked into the binary
-hyper-util = ["ca-api", "ca-http", "ca-server", "ca-testing"]
+axum = ["ca-public", "ca-api", "ca-testing"] # the control API; the dev viewer, a test crate never linked into the binary
+hyper = ["ca-public", "ca-api", "ca-http", "ca-server", "ca-testing"] # the control API's HTTP/1.1 connection, under axum; the HTTP source's client; `ca-server ctl recording create`'s GET of the recording's body; the dev viewer's GET of a live output's bytes, a test crate never linked into the binary
+hyper-util = ["ca-public", "ca-api", "ca-http", "ca-server", "ca-testing"]
 http-auth = ["ca-http"] # the HTTP source's Basic and Digest answers (retina uses it on its own for RTSP)
 postcard = ["ca-ipc"]
 landlock = ["ca-sandbox"]

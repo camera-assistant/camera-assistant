@@ -481,6 +481,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ca-public"
+version = "0.0.0-dev"
+dependencies = [
+ "axum",
+ "ca-core",
+ "ca-registry",
+ "ca-store",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hyper",
+ "hyper-util",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ca-recorder"
 version = "0.0.0-dev"
 
@@ -493,6 +515,7 @@ dependencies = [
  "ca-tls",
  "getrandom 0.4.3",
  "percent-encoding",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -550,6 +573,7 @@ dependencies = [
  "ca-http",
  "ca-ipc",
  "ca-mux",
+ "ca-public",
  "ca-registry",
  "ca-rtsp",
  "ca-sandbox",

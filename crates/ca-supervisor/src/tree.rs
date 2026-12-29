@@ -295,13 +295,14 @@ pub fn run_core(
     helpers: crate::helpers::Commands,
     control: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), crate::Error> {
-    run_services(helpers, control, None)
+    run_services(helpers, || Ok(control), None)
 }
 
 /// Run the client API and registry on the core heartbeat runtime.
-pub fn run_services(
+/// Register listeners on this runtime before the bridge can announce readiness.
+pub fn run_services<F: Future<Output = ()> + Send + 'static>(
     helpers: crate::helpers::Commands,
-    control: impl Future<Output = ()> + Send + 'static,
+    initialize: impl FnOnce() -> io::Result<F>,
     frontend: Option<(crate::ApiServer, std::path::PathBuf, crate::Settings)>,
 ) -> Result<(), crate::Error> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -309,6 +310,7 @@ pub fn run_services(
         .build()
         .map_err(crate::Error::Runtime)?;
     runtime.block_on(async {
+        let control = initialize().map_err(crate::Error::FrontDoor)?;
         let shutdown = crate::signals()?;
         start_heartbeat();
         let stop = tokio_util::sync::CancellationToken::new();
@@ -344,6 +346,21 @@ mod tests {
 
     use super::*;
     use ca_core::clock::FakeClock;
+
+    #[test]
+    fn listener_registration_failure_refuses_core_startup() {
+        let result = run_services(
+            crate::helpers::Commands::new(),
+            || {
+                assert!(tokio::runtime::Handle::try_current().is_ok());
+                Err::<std::future::Pending<()>, _>(io::Error::other("registration failed"))
+            },
+            None,
+        );
+        assert!(
+            matches!(result, Err(crate::Error::FrontDoor(err)) if err.to_string() == "registration failed")
+        );
+    }
 
     // Trigger from inside the child runtime at readiness. Unlike SIGSTOP,
     // occupying the executor leaves any independent timer thread running.

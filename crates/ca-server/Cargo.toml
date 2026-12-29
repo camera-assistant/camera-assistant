@@ -54,6 +54,7 @@ ca-rtsp = { workspace = true, optional = true }
 ca-sandbox = { workspace = true }
 ca-store = { workspace = true }
 ca-registry = { workspace = true }
+ca-public = { workspace = true }
 ca-supervisor = { workspace = true }
 ca-webrtc = { workspace = true, optional = true }
 ca-worker = { workspace = true }
@@ -65,7 +66,7 @@ rustix = { workspace = true, features = ["event", "process"] } # pidfd exit read
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] } # `time`: the bound that fails a hung ctl unit test; the worker-manager and session tests drive a worker; the ICE-TCP viewer frames its connection; the session viewer reads its socket on a task of its own
 tokio-util = { workspace = true } # the cancellation token of the ICE-TCP acceptor the signaling test runs
 ca-ipc = { workspace = true } # the talk-back tone test serves a worker in-process and speaks the supervisor's end of its channel
-ca-testing = { workspace = true } # the fake camera and the headless viewer of the session test; the TLS listener's client of the recording test
+ca-testing = { workspace = true } # the fake camera and the headless viewer of the session test
 
 [lints]
 workspace = true

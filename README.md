@@ -31,7 +31,9 @@ The plan and the open tasks are in the [backlog](https://github.com/camera-assis
 
 The server's media layer is built on the code of [rocko](https://github.com/edenhaus/rocko). [docs/media-daemon.md](docs/media-daemon.md) describes the media daemon that its crates make up and how to try it.
 
-For the authenticated control listener, pass `--control-listen IP:PORT` and `--data-dir PATH` to `ca-server serve`, or set `CA_CONTROL_LISTEN` and `CA_DATA_DIR`. The data directory holds the listener’s identity. See the [media daemon guide](docs/media-daemon.md) for client pins and socket setup. Send SIGTERM or SIGINT to the main process for a graceful shutdown. Allow at least 15 seconds before the container runtime forces a stop. Main gives core services up to 6 seconds and the media supervisor up to 8 seconds within a shared 12-second deadline. It reserves additional time to collect forced exits and orphaned workers. See the [recovery tests and small-host measurement procedure](docs/process-recovery.md).
+The control API runs only on the private Unix socket. Enable the separate [public API](docs/public-api.md) with `--api-listen 127.0.0.1:18557` or `CA_API_LISTEN`. Until sign-in is available, it exposes only server information and `/health`.
+
+Send SIGTERM or SIGINT to the main process for a graceful shutdown. Allow at least 15 seconds before the container runtime forces a stop. Main gives core services up to 6 seconds and the media supervisor up to 8 seconds within a shared 12-second deadline. It reserves additional time to collect forced exits and orphaned workers. See the [recovery tests and small-host measurement procedure](docs/process-recovery.md).
 
 `serve` runs a synchronous main process with no listeners. It starts the sandboxed media supervisor and a separate core services runtime. Each sends a heartbeat every second. After ten seconds of silence, main kills the silent child and restarts it with backoff. A restart uses the settings read at launch. Stop and start the server to change them. Main stops core services first, then the supervisor and its workers. On root launches only main retains root for privileged restarts.
 
@@ -42,9 +44,9 @@ Point `ca-server serve` at an existing private directory with `--data-dir PATH`,
 directory writable by its owner, either the launching user or, for a root
 launch, the configured service user. Mount a writable volume at `/data` in the
 container. Without a data directory, the server keeps its existing stateless
-behavior and the TLS control listener remains unavailable.
+behavior.
 
-Core services initialize two files even when TLS is disabled. `config.json`
+Core services initialize two files when a data directory is configured. `config.json`
 holds a `schema_version` and a `settings` object. The server upgrades older
 versions in order and refuses to start on a newer version. The launch TOML
 remains separate. `secrets.json` is **unencrypted** and requires mode `0600`.

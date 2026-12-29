@@ -34,14 +34,14 @@ pub enum Error {
     Store(#[from] ca_store::Error),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Owner {
     Local,
     HomeAssistant,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Off,
@@ -49,36 +49,82 @@ pub enum Mode {
     Continuous,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stream {
     Main,
     Sub,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recording {
     pub mode: Mode,
     pub streams: Vec<Stream>,
+    #[schemars(range(max = u32::MAX / 1000))]
     pub pre_roll: u32,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "source",
     content = "streams",
     rename_all = "snake_case",
     deny_unknown_fields
 )]
-pub enum Source {
-    Rtsp { main: String, sub: Option<String> },
-    Matter { node_id: u64 },
+pub enum Source<Id = u64> {
+    Rtsp {
+        main: String,
+        sub: Option<String>,
+    },
+    Matter {
+        /// Nonzero unsigned 64-bit identifier, at most 18446744073709551615.
+        // Some validators match '$' before a final newline. Reject any
+        // non-digit separately without requiring regex lookaround support.
+        #[schemars(regex(pattern = node_id_pattern()))]
+        #[schemars(extend("not" = {"type": "string", "pattern": "[^0-9]"}))]
+        node_id: Id,
+    },
+}
+
+/// Decimal IDs shorter than u64::MAX always fit. At full width, match
+/// the maximum itself or a first smaller digit after an equal prefix.
+fn node_id_pattern() -> String {
+    let max = u64::MAX.to_string();
+    let mut choices = vec![format!("[1-9][0-9]{{0,{}}}", max.len() - 2), max.clone()];
+    for (i, byte) in max.bytes().enumerate().skip(1) {
+        if byte != b'0' {
+            let last = char::from(byte - 1);
+            let prefix = &max[..i];
+            let remaining = max.len() - i - 1;
+            choices.push(format!("{prefix}[0-{last}][0-9]{{{remaining}}}"));
+        }
+    }
+    format!("^({})$", choices.join("|"))
+}
+
+/// Only public frames encode Matter IDs as decimal text. Stored records
+/// continue to use the default numeric source representation.
+fn public_source<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Source, D::Error> {
+    match Source::<String>::deserialize(deserializer)? {
+        Source::Rtsp { main, sub } => Ok(Source::Rtsp { main, sub }),
+        Source::Matter { node_id } => {
+            let id = node_id
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id != 0 && id.to_string() == node_id)
+                .ok_or_else(|| serde::de::Error::custom("invalid Matter node ID"))?;
+            Ok(Source::Matter { node_id: id })
+        }
+    }
 }
 
 /// Input is deliberately neither printable nor serializable.
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct Input {
     pub name: String,
+    #[serde(flatten, deserialize_with = "public_source")]
+    #[schemars(with = "Source<String>")]
     pub source: Source,
     pub recording: Recording,
     pub enabled: bool,
@@ -86,13 +132,13 @@ pub struct Input {
 }
 
 /// A validated public record. Only the registry constructs one.
-#[derive(Clone, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize)]
 pub struct Camera {
     id: String,
     owner: Owner,
     name: String,
     #[serde(flatten)]
-    source: Source,
+    source: Source<String>,
     recording: Recording,
     enabled: bool,
     external_ids: BTreeMap<String, String>,
@@ -104,7 +150,7 @@ impl Camera {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credentials {
     username: String,
@@ -147,7 +193,9 @@ impl Record {
                         sub: sub.as_ref().map(redact),
                     }
                 }
-                source => source.clone(),
+                Source::Matter { node_id } => Source::Matter {
+                    node_id: node_id.to_string(),
+                },
             },
             recording: self.recording.clone(),
             enabled: self.enabled,

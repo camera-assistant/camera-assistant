@@ -1850,7 +1850,6 @@ impl Api {
             socket: PathBuf::from("/nonexistent/ca-server.sock"),
             owners: ca_supervisor::Owners::only(0),
             allow_uid: 0,
-            control_tls: None,
             udp_listen: bound.local,
             tcp_listen: None,
             advertise: Vec::new(),

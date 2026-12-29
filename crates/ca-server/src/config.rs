@@ -14,11 +14,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use ca_core::fingerprint::Fingerprint;
 use ca_sandbox::SandboxConfig;
 use ca_supervisor::{
-    AdvertisedAddress, ControlTls, DEFAULT_CONNECT_CONCURRENCY, HlsLimits, Limits, LiveLimits,
-    MAX_ADVERTISED, RecordingLimits, SHUTDOWN_BUDGET,
+    AdvertisedAddress, DEFAULT_CONNECT_CONCURRENCY, HlsLimits, Limits, LiveLimits, MAX_ADVERTISED,
+    RecordingLimits, SHUTDOWN_BUDGET,
 };
 use clap::ArgMatches;
 use clap::parser::ValueSource;
@@ -236,7 +235,9 @@ fn rust_log_filter(value: Option<&OsStr>) -> Result<Option<String>, IgnoredRustL
 /// Everything resolved, grouped by the crate that consumes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
-    /// Optional persistent state, independent of the TLS listener.
+    /// Optional public listener.
+    pub(crate) api_listen: Option<SocketAddr>,
+    /// Optional persistent state.
     pub(crate) data_dir: Option<PathBuf>,
     /// For `ca-sandbox`.
     pub(crate) sandbox: SandboxConfig,
@@ -265,11 +266,6 @@ pub(crate) enum ConfigError {
         "the control socket path is required: --socket, CA_SOCKET, or `socket` in the config file"
     )]
     MissingSocket,
-    /// A control TLS listener without a data directory for its identity.
-    #[error(
-        "the control TLS listener keeps its identity in the data directory: --data-dir, CA_DATA_DIR, or `data_dir` in the config file"
-    )]
-    MissingDataDir,
     /// The config file could not be read.
     #[error("config file {path}: {source}")]
     Read {
@@ -307,12 +303,8 @@ struct FileConfig {
     allow_uid: Option<u32>,
     /// `data_dir`.
     data_dir: Option<PathBuf>,
-    /// `[control]`.
-    #[serde(default)]
-    control: ControlFile,
-    /// `[metrics]`.
-    #[serde(default)]
-    metrics: MetricsFile,
+    /// Optional public HTTP socket.
+    api_listen: Option<SocketAddr>,
     /// `[webrtc]`.
     #[serde(default)]
     webrtc: WebrtcFile,
@@ -328,24 +320,6 @@ struct FileConfig {
     /// `[log]`.
     #[serde(default)]
     log: LogFile,
-}
-
-/// `[control]` in the file.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ControlFile {
-    /// `control.listen`.
-    listen: Option<SocketAddr>,
-    /// `control.clients`.
-    clients: Option<Vec<Fingerprint>>,
-}
-
-/// `[metrics]` in the file.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MetricsFile {
-    /// `metrics.clients`.
-    clients: Option<Vec<Fingerprint>>,
 }
 
 /// `[webrtc]` in the file.
@@ -817,61 +791,6 @@ impl Resolver<'_> {
         }
     }
 
-    /// The persistent data directory and optional control TLS listener, from `control.listen`, `control.clients`,
-    /// `metrics.clients` and `data_dir`: none without a listen address, and an error without
-    /// a data directory for its identity. No `control.clients` is no
-    /// error: the listener then admits the clients enrolled by pairing,
-    /// and until there is one, only a client that pairs.
-    fn control(
-        &mut self,
-        args: &ServeArgs,
-        data_dir: Option<PathBuf>,
-        file: ControlFile,
-        metrics: MetricsFile,
-        state_owner: (u32, u32),
-    ) -> Result<(Option<PathBuf>, Option<ControlTls>), ConfigError> {
-        let data_dir = self
-            .pick_required(
-                "data_dir",
-                "data_dir",
-                args.data_dir.clone().map(DisplayPath),
-                data_dir.map(DisplayPath),
-            )
-            .map(|path| path.0);
-        let Some(listen) = self.pick_required(
-            "control.listen",
-            "control_listen",
-            args.control_listen,
-            file.listen,
-        ) else {
-            return Ok((data_dir, None));
-        };
-        let clients = self.pick(
-            "control.clients",
-            "control_clients",
-            args.control_clients.clone().map(Pins),
-            file.clients.map(Pins),
-            Pins(Vec::new()),
-        );
-        let metrics_clients = self.pick(
-            "metrics.clients",
-            "metrics_clients",
-            args.metrics_clients.clone().map(Pins),
-            metrics.clients.map(Pins),
-            Pins(Vec::new()),
-        );
-        Ok((
-            data_dir.clone(),
-            Some(ControlTls {
-                listen,
-                clients: clients.0,
-                metrics_clients: metrics_clients.0,
-                data_dir: data_dir.ok_or(ConfigError::MissingDataDir)?,
-                state_owner,
-            }),
-        ))
-    }
-
     /// `webrtc.advertise`, each address once; more than
     /// [`MAX_ADVERTISED`] is an error.
     fn advertise(
@@ -933,28 +852,30 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Client pins, printed comma-separated for the provenance log; they are
-/// public.
-struct Pins(Vec<Fingerprint>);
-
-impl fmt::Display for Pins {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, pin) in self.0.iter().enumerate() {
-            if index > 0 {
-                f.write_str(",")?;
-            }
-            write!(f, "{pin}")?;
-        }
-        Ok(())
-    }
-}
-
 /// Wraps a path so it prints for the provenance log.
 struct DisplayPath(PathBuf);
 
 impl fmt::Display for DisplayPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0.display())
+    }
+}
+
+impl Resolver<'_> {
+    /// Resolve the mandatory private Unix socket independently of the public listener.
+    fn socket_path(
+        &mut self,
+        args: &ServeArgs,
+        file: Option<PathBuf>,
+    ) -> Result<PathBuf, ConfigError> {
+        self.pick_required(
+            "socket",
+            "socket",
+            args.socket.clone().map(DisplayPath),
+            file.map(DisplayPath),
+        )
+        .map(|p| p.0)
+        .ok_or(ConfigError::MissingSocket)
     }
 }
 
@@ -972,15 +893,7 @@ pub(crate) fn load(
         r.record_given("config", "config", path.display().to_string());
     }
 
-    let socket = r
-        .pick_required(
-            "socket",
-            "socket",
-            args.socket.clone().map(DisplayPath),
-            file.socket.map(DisplayPath),
-        )
-        .ok_or(ConfigError::MissingSocket)?
-        .0;
+    let socket = r.socket_path(args, file.socket)?;
     let starting_uid = rustix::process::getuid().as_raw();
     let uid = r.pick(
         "user",
@@ -1003,10 +916,15 @@ pub(crate) fn load(
         file.allow_uid,
         starting_uid,
     );
-    let own_gid = rustix::process::getgid().as_raw();
-    let state_owner = state_owner(starting_uid, (uid, gid), own_gid);
-    let (data_dir, control_tls) =
-        r.control(args, file.data_dir, file.control, file.metrics, state_owner)?;
+    let data_dir = r
+        .pick_required(
+            "data_dir",
+            "data_dir",
+            args.data_dir.clone().map(DisplayPath),
+            file.data_dir.map(DisplayPath),
+        )
+        .map(|path| path.0);
+    let api_listen = r.pick_required("api_listen", "api_listen", args.api_listen, file.api_listen);
     let udp_listen = r.pick(
         "webrtc.udp_listen",
         "webrtc_udp_listen",
@@ -1040,6 +958,7 @@ pub(crate) fn load(
     let log = r.log(args, file.log);
 
     let settings = Settings {
+        api_listen,
         data_dir,
         sandbox: SandboxConfig {
             #[cfg(coverage)]
@@ -1053,7 +972,6 @@ pub(crate) fn load(
             socket,
             owners: ca_supervisor::Owners::new(starting_uid, uid),
             allow_uid,
-            control_tls,
             udp_listen,
             tcp_listen: tcp_listen.address(),
             advertise,
@@ -1064,19 +982,6 @@ pub(crate) fn load(
         },
     };
     Ok((settings, r.provenance, snapshot))
-}
-
-/// Who owns what the daemon writes at runtime: the ids it drops to
-/// (`drop_to`) when started as root, else its own. Its uid is always one
-/// the directories checked before the drop may belong to
-/// ([`ca_supervisor::Owners`]), and a start that is not root makes
-/// what it writes its own, which needs no capability.
-const fn state_owner(starting_uid: u32, drop_to: (u32, u32), own_gid: u32) -> (u32, u32) {
-    if starting_uid == 0 {
-        drop_to
-    } else {
-        (starting_uid, own_gid)
-    }
 }
 
 /// LLVM writes the instrumented child's counters to this file at exit.
@@ -1589,12 +1494,8 @@ mod tests {
         assert!(err.to_string().contains("--socket"));
     }
 
-    /// SHA-256("abc") as a pin, run together and in pairs.
-    const PIN_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    const PIN_ABC_PAIRS: &str = "ba:78:16:bf:8f:01:cf:ea:41:41:40:de:5d:ae:22:23:b0:03:61:a3:96:17:7a:9c:b4:10:ff:61:f2:00:15:ad";
-
     #[test]
-    fn the_control_listener_is_off_unless_an_address_is_given() {
+    fn the_public_listener_is_opt_in() {
         let (settings, provenance) = resolve(&[
             "ca-server",
             "serve",
@@ -1604,56 +1505,22 @@ mod tests {
             "/data",
         ])
         .unwrap();
-        assert_eq!(settings.supervisor.control_tls, None);
         assert_eq!(settings.data_dir, Some(PathBuf::from("/data")));
         assert_eq!(
             source_of(&provenance, "data_dir"),
             ("/data".into(), Source::Flag)
         );
-        assert!(provenance.iter().all(|p| p.name != "control.clients"));
-    }
-
-    #[test]
-    fn the_control_listener_takes_its_address_pins_and_data_dir_from_flags() {
-        let (settings, provenance) = resolve(&[
+        assert_eq!(settings.api_listen, None);
+        let (enabled, _) = resolve(&[
             "ca-server",
             "serve",
             "--socket",
             "/run/z.sock",
-            "--control-listen",
-            "127.0.0.1:18557",
-            "--control-clients",
-            &format!("{PIN_ABC},{}", PIN_ABC_PAIRS.to_uppercase()),
-            "--data-dir",
-            "/data",
+            "--api-listen",
+            "127.0.0.1:0",
         ])
         .unwrap();
-        let control = settings.supervisor.control_tls.unwrap();
-        assert_eq!(control.listen, "127.0.0.1:18557".parse().unwrap());
-        assert_eq!(control.clients, [Fingerprint::of(b"abc"); 2]);
-        assert_eq!(control.data_dir, PathBuf::from("/data"));
-        assert_eq!(
-            source_of(&provenance, "control.clients"),
-            (format!("{PIN_ABC_PAIRS},{PIN_ABC_PAIRS}"), Source::Flag)
-        );
-        assert_eq!(
-            source_of(&provenance, "control.listen"),
-            ("127.0.0.1:18557".into(), Source::Flag)
-        );
-    }
-
-    #[test]
-    fn runtime_state_belongs_to_the_ids_the_daemon_runs_as() {
-        assert_eq!(state_owner(0, (65534, 65533), 0), (65534, 65533));
-        assert_eq!(state_owner(1000, (65534, 65533), 100), (1000, 100));
-        // The directories checked before the drop may belong to them too.
-        for starting in [0, 1000] {
-            let owners = ca_supervisor::Owners {
-                starting,
-                drop_to: 65534,
-            };
-            assert!(owners.accepts(state_owner(starting, (65534, 65533), 100).0));
-        }
+        assert_eq!(enabled.api_listen, Some("127.0.0.1:0".parse().unwrap()));
     }
 
     #[test]
@@ -1674,113 +1541,6 @@ mod tests {
                 drop_to: 4242,
             }
         );
-    }
-
-    #[test]
-    fn the_control_listener_reads_the_file_and_needs_a_data_dir() {
-        let dir = std::env::temp_dir().join(format!("ca-config-control-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ca-server.toml");
-        std::fs::write(
-            &path,
-            format!("data_dir = \"/data\"\n[control]\nlisten = \"[::]:18557\"\nclients = [\"{PIN_ABC}\"]\n"),
-        )
-        .unwrap();
-        let config = path.to_str().unwrap();
-        let (settings, provenance) = resolve(&[
-            "ca-server",
-            "serve",
-            "--socket",
-            "/run/z.sock",
-            "--config",
-            config,
-        ])
-        .unwrap();
-        let control = settings.supervisor.control_tls.unwrap();
-        assert_eq!(control.listen, "[::]:18557".parse().unwrap());
-        assert_eq!(control.clients, [Fingerprint::of(b"abc")]);
-        assert_eq!(control.metrics_clients, []);
-        assert_eq!(
-            source_of(&provenance, "control.clients"),
-            (PIN_ABC_PAIRS.into(), Source::File)
-        );
-        assert_eq!(
-            source_of(&provenance, "metrics.clients"),
-            (String::new(), Source::Default)
-        );
-
-        // `[metrics] clients` from the file, `--metrics-clients` over it.
-        std::fs::write(
-            &path,
-            format!("data_dir = \"/data\"\n[control]\nlisten = \"[::]:18557\"\n[metrics]\nclients = [\"{PIN_ABC}\"]\n"),
-        )
-        .unwrap();
-        let (settings, provenance) = resolve(&[
-            "ca-server",
-            "serve",
-            "--socket",
-            "/run/z.sock",
-            "--config",
-            config,
-        ])
-        .unwrap();
-        let control = settings.supervisor.control_tls.unwrap();
-        assert_eq!(control.metrics_clients, [Fingerprint::of(b"abc")]);
-        assert_eq!(control.clients, []);
-        assert_eq!(
-            source_of(&provenance, "metrics.clients"),
-            (PIN_ABC_PAIRS.into(), Source::File)
-        );
-        let other = Fingerprint::of(b"other");
-        let (settings, provenance) = resolve(&[
-            "ca-server",
-            "serve",
-            "--socket",
-            "/run/z.sock",
-            "--config",
-            config,
-            "--metrics-clients",
-            &format!("{PIN_ABC},{}", other.to_hex()),
-        ])
-        .unwrap();
-        assert_eq!(
-            settings.supervisor.control_tls.unwrap().metrics_clients,
-            [Fingerprint::of(b"abc"), other]
-        );
-        assert_eq!(source_of(&provenance, "metrics.clients").1, Source::Flag);
-
-        // Without pins the listener is configured, and refused when it binds.
-        let (settings, _) = resolve(&[
-            "ca-server",
-            "serve",
-            "--socket",
-            "/run/z.sock",
-            "--control-listen",
-            "[::]:18557",
-            "--data-dir",
-            "/data",
-        ])
-        .unwrap();
-        assert_eq!(settings.supervisor.control_tls.unwrap().clients, []);
-
-        let err = resolve(&[
-            "ca-server",
-            "serve",
-            "--socket",
-            "/run/z.sock",
-            "--control-listen",
-            "[::]:18557",
-        ])
-        .unwrap_err();
-        assert!(matches!(err, ConfigError::MissingDataDir), "{err}");
-        assert!(err.to_string().contains("--data-dir"), "{err}");
-        assert!(
-            Cli::command()
-                .try_get_matches_from(["ca-server", "serve", "--control-clients", "ab"])
-                .is_err(),
-            "a pin that does not parse is a usage error"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

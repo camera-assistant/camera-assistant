@@ -68,8 +68,6 @@ mod worker_text;
 pub use advertise::{AdvertiseError, AdvertisedAddress, MAX_ADVERTISED};
 pub use ca_api::Owners;
 pub use ca_api::Server as ApiServer;
-pub use ca_api::TlsConfig as ControlTls;
-pub use ca_api::identity::{IdentityError, SERVER_NAME as CONTROL_SERVER_NAME, ServerIdentity};
 pub use handler::{Environment, FrontDoor, Identity, Supervisor};
 pub use hls::HlsLimits;
 pub use host_cache::HostScan;
@@ -138,8 +136,6 @@ pub struct Settings {
     pub owners: Owners,
     /// The peer uid allowed on the control socket.
     pub allow_uid: u32,
-    /// The control API's mutual-TLS listener, if configured.
-    pub control_tls: Option<ControlTls>,
     /// The shared WebRTC UDP socket.
     pub udp_listen: SocketAddr,
     /// The ICE-TCP listener, or `None` for `off`.
@@ -185,7 +181,7 @@ impl ShutdownReason {
 /// Why a socket could not be bound.
 #[derive(Debug, thiserror::Error)]
 pub enum BindError {
-    /// The control socket or the control TLS listener.
+    /// The private control socket.
     #[error("control API: {0}")]
     Control(#[from] ca_api::BindError),
     /// The shared WebRTC UDP socket.
@@ -253,7 +249,7 @@ pub enum Error {
     /// A signal handler did not install.
     #[error("signal handler failed to install: {0}")]
     Signals(#[source] io::Error),
-    /// The demux thread or the ICE-TCP listener could not start.
+    /// The demux thread or a network listener could not start.
     #[error("network front door: {0}")]
     FrontDoor(#[source] io::Error),
 }
@@ -293,7 +289,7 @@ pub fn bind_api(settings: &Settings) -> Result<ApiServer, BindError> {
         allow_uid: settings.allow_uid,
         max_connections: settings.limits.max_connections,
         max_subscriptions: max_subscriptions(&settings.limits),
-        tls: settings.control_tls.clone(),
+        tls: None,
     })?)
 }
 
@@ -616,7 +612,6 @@ pub(crate) mod test_support {
             socket,
             owners: Owners::only(uid),
             allow_uid: uid,
-            control_tls: None,
             udp_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             tcp_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
             advertise: Vec::new(),
