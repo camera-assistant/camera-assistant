@@ -4146,20 +4146,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn camera_exit_before_ready_updates_connection_and_process_health() {
-        let s = supervisor("/usr/bin/true", Arc::new(SystemClock));
-        let mut events = subscription(call(&s, r#"{"id":1,"type":"stream/subscribe"}"#).await);
-        result(call(&s, &camera_put(true)).await);
-        for expected in ["idle", "connecting", "restarting"] {
-            assert_eq!(next(&mut events).await["state"], expected);
+        // Both an early clean exit and a nonzero exit must restart the camera.
+        for binary in ["/usr/bin/true", "/usr/bin/false"] {
+            let s = supervisor(binary, Arc::new(SystemClock));
+            let mut events = subscription(call(&s, r#"{"id":1,"type":"stream/subscribe"}"#).await);
+            result(call(&s, &camera_put(true)).await);
+            for expected in ["idle", "connecting", "restarting"] {
+                assert_eq!(next(&mut events).await["state"], expected);
+            }
+            {
+                let state = s.shared.lock();
+                let snapshot = &state.connections.values().next().unwrap().snapshot;
+                assert_eq!(snapshot.crashes, 1);
+                assert!(snapshot.last_crash.is_some());
+                assert_eq!(state.worker_restarts, 1);
+            }
+            s.shutdown().await;
         }
-        {
-            let state = s.shared.lock();
-            let snapshot = &state.connections.values().next().unwrap().snapshot;
-            assert_eq!(snapshot.crashes, 1);
-            assert!(snapshot.last_crash.is_some());
-            assert_eq!(state.worker_restarts, 1);
-        }
-        s.shutdown().await;
     }
 
     #[tokio::test]
