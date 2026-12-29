@@ -6,7 +6,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     sync::{
         Arc, Mutex,
@@ -51,12 +51,31 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn tokens(registry: &Registry) -> Result<Tokens> {
-    registry
-        .store()
+fn tokens(store: Option<&ca_store::Store>) -> Result<Tokens> {
+    store
         .and_then(|s| s.secrets().get("api_tokens"))
         .map(|value| serde_json::from_value(value.clone()).map_err(|_| Code::InternalError))
         .unwrap_or_else(|| Ok(Tokens::new()))
+}
+
+// The ID displayed by tokens_list must revoke exactly one credential.
+// Reject inconsistent backups before generating missing IDs or keys.
+pub fn restored_tokens(store: Option<&ca_store::Store>) -> Result<Vec<String>> {
+    let entries = tokens(store)?;
+    let mut digests = BTreeSet::new();
+    if entries.len() > 128
+        || entries.iter().any(|(id, entry)| {
+            id != &entry.info.id
+                || id.len() != 32
+                || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                || entry.info.name.trim().is_empty()
+                || entry.info.name.len() > 128
+                || !digests.insert(entry.digest)
+        })
+    {
+        return Err(Code::InternalError);
+    }
+    Ok(entries.into_keys().collect())
 }
 
 // Validate before creating a server ID or signing key. Only accept the
@@ -113,15 +132,31 @@ impl Auth {
             .ok_or(Code::InternalError)?
             .clone();
         settings.insert("users".into(), serde_json::json!({(username):hash}));
-        let saved = store.save_settings(settings);
-        // A failed directory sync can still leave the new document installed.
-        self.configured.store(
-            accounts(store.config()["settings"].get("users"))?,
-            Ordering::Release,
-        );
-        saved.map_err(|_| Code::InternalError)?;
+        self.install_account(store, settings, |writer, data| writer.save_settings(data))?;
         tracing::info!("first administrator created");
         Ok(())
+    }
+
+    fn install_account(
+        &self,
+        store: &mut ca_store::Store,
+        settings: ca_store::Document,
+        install: impl FnOnce(
+            &mut ca_store::Writer<'_>,
+            ca_store::Document,
+        ) -> std::result::Result<(), ca_store::Error>,
+    ) -> Result<()> {
+        let mut writer = store.writer().map_err(|_| Code::InternalError)?;
+        let saved = install(&mut writer, settings);
+        // Setup only runs with no accounts. A visible account means the
+        // rename completed even if the directory sync failed.
+        let installed = accounts(writer.config()["settings"].get("users"))?;
+        self.configured.store(installed, Ordering::Release);
+        if saved.is_err() && installed {
+            writer.sync_directory().map_err(|_| Code::InternalError)
+        } else {
+            saved.map_err(|_| Code::InternalError)
+        }
     }
 }
 
@@ -157,7 +192,7 @@ pub fn login(
         }
         Login::Token { token } => {
             let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-            for (id, entry) in tokens(&registry)? {
+            for (id, entry) in tokens(registry.store())? {
                 if bool::from(entry.digest.ct_eq(&digest)) {
                     return Ok(Principal {
                         actor: if entry.info.home_assistant {
@@ -217,6 +252,7 @@ impl Auth {
                 .store()
                 .and_then(|s| s.config()["settings"].get("users")),
         )?;
+        let active = restored_tokens(registry.store())?;
         let key = match registry.store().and_then(|s| s.secrets().get("media_key")) {
             Some(key) => {
                 Some(serde_json::from_value(key.clone()).map_err(|_| Code::InternalError)?)
@@ -240,14 +276,14 @@ impl Auth {
             configured: AtomicBool::new(configured),
             attempts: Mutex::default(),
             passwords: Arc::new(Semaphore::new(1)),
-            active: watch::channel(tokens(registry)?.into_keys().collect()).0,
+            active: watch::channel(active).0,
             nonce: hex(&random::<32>()?),
             media: key.map(MediaKey),
         })
     }
 
     pub fn manage(&self, registry: &mut Registry, command: Command) -> Result<Output> {
-        let mut entries = tokens(registry)?;
+        let mut entries = tokens(registry.store())?;
         let result = match command {
             Command::ListTokens {} => {
                 return Ok(Output::Tokens(
@@ -292,7 +328,7 @@ impl Auth {
         let saved = persist_tokens(store, secrets, |writer, data| writer.save_secrets(data));
         // Publish the installed state even if the second sync failed.
         self.active
-            .send_replace(tokens(registry)?.into_keys().collect());
+            .send_replace(tokens(registry.store())?.into_keys().collect());
         saved?;
         tracing::info!("API token set changed");
         Ok(result)
@@ -334,6 +370,16 @@ impl MediaKey {
 
     /// Issue a playback URL valid for one minute.
     pub fn link(&self, path: &str, now: u64) -> Option<String> {
+        // A player must send exactly the path we sign. Reject paths that
+        // a browser would normalize or escape before requesting the URL.
+        if !path.starts_with("/media/")
+            || url::Url::parse(&format!("https://media.invalid{path}"))
+                .ok()?
+                .path()
+                != path
+        {
+            return None;
+        }
         let expires = now.checked_add(60)?;
         let signature = self.signature(path, expires)?;
         Some(format!("{path}?expires={expires}&signature={signature}"))
@@ -433,5 +479,42 @@ fn directory_sync_retry_only_confirms_an_installed_token_change() {
         .is_ok()
     );
     assert_eq!(store.secrets(), &next);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn setup_retries_sync_only_if_the_first_account_was_installed() {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(crate::ServerInfo::load(None).unwrap().server_id);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let mut store = ca_store::Store::open(&dir).unwrap();
+    let limits = ca_registry::Limits {
+        streams: 16,
+        prerecord_ms: 10000,
+        url_chars: 2048,
+    };
+    let mut registry = Registry::open(None, false, limits, |_| {}).unwrap();
+    let auth = Auth::load(&mut registry, None).ok().unwrap();
+    let mut next = ca_store::Document::new();
+    next.insert("users".into(), serde_json::json!({"admin":DUMMY_HASH}));
+    let failure = || ca_store::Error::Io(std::io::Error::other("simulated failure"));
+    assert!(
+        auth.install_account(&mut store, next.clone(), |_, _| Err(failure()))
+            .is_err()
+    );
+    assert!(!auth.configured());
+    assert!(
+        auth.install_account(&mut store, next, |writer, data| {
+            writer.save_settings(data)?;
+            Err(failure())
+        })
+        .is_ok()
+    );
+    assert!(auth.configured());
+    let reopened = ca_store::Store::open(&dir).unwrap();
+    assert!(matches!(
+        accounts(reopened.config()["settings"].get("users")),
+        Ok(true)
+    ));
     std::fs::remove_dir_all(dir).unwrap();
 }

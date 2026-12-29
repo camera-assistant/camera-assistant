@@ -633,7 +633,21 @@ async fn rfc2104_media_links_are_limited_to_the_exact_path_and_expiry() {
         &query.replace(&(now + 60).to_string(), &(now + 59).to_string()),
         now
     ));
-    assert!(key.link("/setup", now).is_none());
+    for invalid in [
+        "/setup",
+        "/media/../setup",
+        "/media/%2e%2e/setup",
+        "/media/front door",
+        r"/media/front\door",
+        "/media/front?x",
+        "/media/front#part",
+    ] {
+        assert!(key.link(invalid, now).is_none(), "{invalid}");
+    }
+    assert!(key.link("/media/front%20door", now).is_some());
+    assert!(key.link("/media/front", u64::MAX).is_none());
+    assert!(!key.verify(path, query, now - 1));
+    assert!(!key.verify(path, &format!("{query}&expires={now}"), now));
     let addr = listen(open()).await;
     assert!(
         request(addr, &url, "", "")
@@ -946,4 +960,35 @@ async fn token_storage_error_reports_how_to_check_the_installed_state() {
         json!([])
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restored_tokens_must_be_individually_revocable_before_startup_writes() {
+    let first = "a".repeat(32);
+    let second = "b".repeat(32);
+    let record = |id: &str| json!({"info":{"id":id,"name":"test","home_assistant":false},"digest":vec![1u8;32]});
+    for invalid in [
+        json!({(first.clone()):record(&second)}),
+        json!({(first.clone()):record(&first),(second.clone()):record(&second)}),
+    ] {
+        let (dir, mut store) = account_store(Value::Null);
+        let mut secrets = ca_store::Document::new();
+        secrets.insert("api_tokens".into(), invalid);
+        store.save_secrets(secrets).unwrap();
+        let before = std::fs::read(dir.join("secrets.json")).unwrap();
+        assert!(matches!(
+            ServerInfo::load(Some(&mut store)),
+            Err(StartupError::Tokens)
+        ));
+        assert!(store.config()["settings"].get("server_id").is_none());
+        let limits = ca_registry::Limits {
+            streams: 16,
+            prerecord_ms: 10000,
+            url_chars: 2048,
+        };
+        let mut registry = Registry::open(Some(store), false, limits, |_| {}).unwrap();
+        assert!(Auth::load(&mut registry, None).is_err());
+        assert_eq!(std::fs::read(dir.join("secrets.json")).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

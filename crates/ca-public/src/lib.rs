@@ -37,6 +37,8 @@ use tokio::{
 pub enum StartupError {
     #[error("cannot generate server identifier")]
     Entropy,
+    #[error("invalid stored API tokens")]
+    Tokens,
     #[error("invalid stored administrator accounts")]
     Accounts,
     #[error("invalid stored server identifier")]
@@ -53,6 +55,7 @@ impl ServerInfo {
             .cloned()
             .unwrap_or_default();
         auth::accounts(settings.get("users")).map_err(|_| StartupError::Accounts)?;
+        auth::restored_tokens(store.as_deref()).map_err(|_| StartupError::Tokens)?;
         let server_id = if let Some(value) = settings.get("server_id") {
             value
                 .as_str()

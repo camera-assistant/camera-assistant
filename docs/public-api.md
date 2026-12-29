@@ -17,6 +17,11 @@ enabled, malformed account records or hashes outside the setup Argon2id
 profile stop startup so the operator can restore the original data. All Preview
 users are administrators. Never enter Home Assistant credentials here.
 
+If setup reports that the administrator is active but storage is unconfirmed,
+try signing in with the submitted credentials. Check again after restart.
+Restore configuration and secrets together. Core rejects inconsistent token
+IDs and duplicate token digests so each listed token can be revoked by its ID.
+
 Setup and token edits require a private data directory and files owned by
 the service user. With read-only storage, existing accounts and tokens still
 work. Without storage, clients can still read the greeting and `GET /health`.
@@ -41,7 +46,8 @@ media routes return 401 without authentication and 404 until their content
 ships. A player can also GET a signed `/media/` URL for one minute. The
 HMAC-SHA256 covers the exact encoded path followed by the eight-byte
 big-endian Unix expiry. The signing key lives in `secrets.json`. Keep signed
-URLs out of logs.
+URLs out of logs. Supply an encoded path without dot segments, raw spaces,
+a query or a fragment. The signer rejects paths that a browser would rewrite.
 
 ## WebSocket
 

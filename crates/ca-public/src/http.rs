@@ -168,10 +168,11 @@ pub async fn create(
     let Ok(permit) = s.auth.passwords.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
+    let auth = s.auth.clone();
     let result = spawn_blocking_named("auth.setup", move || {
         let _permit = permit;
         let mut registry = s.registry.lock().map_err(|_| Code::InternalError)?;
-        s.auth.setup(&mut registry, &name, &password)
+        auth.setup(&mut registry, &name, &password)
     })
     .await
     .unwrap_or(Err(Code::InternalError));
@@ -179,6 +180,11 @@ pub async fn create(
         Ok(()) => (
             StatusCode::CREATED,
             "Administrator created. Sign in to continue.",
+        )
+            .into_response(),
+        Err(Code::InternalError) if s.auth.configured() => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Administrator active, but storage is unconfirmed. Check sign-in again after restart.",
         )
             .into_response(),
         Err(code) => error(code),
