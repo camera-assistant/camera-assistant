@@ -97,38 +97,44 @@ pub async fn serve(
 }
 
 async fn accept(listener: tokio::net::TcpListener, services: Services) -> std::io::Result<()> {
-    let clients = Arc::new(Semaphore::new(64));
+    // Upgraded sockets can live indefinitely. Only HTTP requests and
+    // pending handshakes count against the short-lived HTTP budget.
+    let http = Arc::new(Semaphore::new(64));
+    let sessions = Arc::new(Semaphore::new(64));
+    let app = Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade, State(s): State<Services>| {
+                let permit = sessions.clone().try_acquire_owned();
+                async move {
+                    let permit = permit.map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+                    Ok::<_, StatusCode>(
+                        ws.max_frame_size(65536).max_message_size(65536).on_upgrade(
+                            move |socket| async move {
+                                let _permit = permit;
+                                session(socket, s).await;
+                            },
+                        ),
+                    )
+                }
+            }),
+        )
+        .route("/media/{*path}", get(protected))
+        .fallback(protected)
+        .with_state(services);
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tracing::warn!("public API accept failed, retrying");
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
         };
-        let Ok(permit) = clients.clone().try_acquire_owned() else {
+        let Ok(permit) = http.clone().try_acquire_owned() else {
             continue;
         };
-        let state = services.clone();
-        let permit = Arc::new(permit);
+        let app = app.clone();
         spawn_named("public.http", async move {
-            // Carry admission through upgrade, including idle WebSockets.
-            let app = Router::new()
-                .route("/health", get(|| async { StatusCode::OK }))
-                .route(
-                    "/ws",
-                    get(
-                        move |ws: WebSocketUpgrade, State(s): State<Services>| async move {
-                            ws.max_frame_size(65536).max_message_size(65536).on_upgrade(
-                                move |socket| async move {
-                                    let _permit = permit;
-                                    session(socket, s).await;
-                                },
-                            )
-                        },
-                    ),
-                )
-                .route("/media/{*path}", get(protected))
-                .fallback(protected)
-                .with_state(state);
+            let _http_permit = permit;
             let connection = hyper::server::conn::http1::Builder::new()
                 .keep_alive(false)
                 .max_buf_size(16384)

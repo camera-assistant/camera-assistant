@@ -53,7 +53,9 @@ Subscribers receive `camera_added`, `camera_updated` and `camera_removed`
 with `data.id`. Fetch the record again to see its new state. A client can
 have one reply in flight and a bounded backlog of registry events. If it falls
 behind or a write takes longer than five seconds, reconnect, subscribe and
-refresh the list. The listener admits up to 64 concurrent connections.
+refresh the list. The listener allows 64 WebSocket sessions and separately
+limits HTTP requests and pending handshakes to 64 connections. At the session
+limit, new upgrades receive HTTP 429 and `/health` remains available.
 
 The supervisor's `id` and `type` protocol, metrics and existing media endpoints
 remain on private Unix sockets. Core uses that protocol to reconcile registry

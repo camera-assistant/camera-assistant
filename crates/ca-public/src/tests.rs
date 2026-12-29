@@ -48,10 +48,27 @@ async fn upgraded_connections_hold_all_64_permits_until_disconnect() {
         clients.push(ws);
     }
 
+    // The app watchdog must still reach the core loop at WebSocket capacity.
+    timeout(Duration::from_secs(3), async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut probe = TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        probe.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    })
+    .await
+    .expect("health probe timed out");
+
     let refused = timeout(Duration::from_secs(3), upgrade(addr))
         .await
         .unwrap();
-    assert!(refused.is_err(), "a 65th connection was admitted");
+    assert!(
+        matches!(refused, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == StatusCode::TOO_MANY_REQUESTS)
+    );
     drop(clients.pop().unwrap());
 
     // The peer observes the disconnect asynchronously. Bound the wait for
