@@ -1,0 +1,222 @@
+//! Persistent JSON documents for core services. The store owns filesystem
+//! operations and schema upgrades, independent of networking and cameras.
+//! Each replacement is durable on its own, without a cross-file transaction.
+
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
+use serde_json::{Map, Value};
+use thiserror::Error;
+
+/// A document's top-level fields. Never log a document or parser input.
+pub type Document = Map<String, Value>;
+
+const CONFIG: &str = "config.json";
+const SECRETS: &str = "secrets.json";
+const VERSION: &str = "schema_version";
+
+/// Persistent state failures never include JSON values other than the version.
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("data directory must be private and owned by the current user")]
+    Directory,
+    #[error(
+        "{0} must be a regular file owned by the current user (0600 required for secrets.json)"
+    )]
+    Permissions(&'static str),
+    #[error("{0} must contain a valid JSON object")]
+    Invalid(&'static str),
+    #[error("config.json requires an unsigned integer schema_version")]
+    Version,
+    #[error("config.json schema_version {found} is newer than supported version {supported}")]
+    Newer { found: u64, supported: u64 },
+    #[error("{0} changed since it was loaded")]
+    Changed(&'static str),
+    #[error("persistent storage I/O failed: {0}")]
+    Io(#[from] io::Error),
+}
+
+impl From<rustix::io::Errno> for Error {
+    fn from(error: rustix::io::Errno) -> Self {
+        Self::Io(error.into())
+    }
+}
+
+/// Index n upgrades version n to n + 1. Version zero held settings at
+/// the top level. Version one separates them from future registry fields.
+const MIGRATIONS: &[fn(&mut Document)] = &[|document| {
+    document.remove(VERSION);
+    let settings = std::mem::take(document);
+    document.insert("settings".into(), Value::Object(settings));
+}];
+
+fn migrate(document: &mut Document, steps: &[fn(&mut Document)]) -> Result<bool, Error> {
+    let found = document
+        .get(VERSION)
+        .and_then(Value::as_u64)
+        .ok_or(Error::Version)?;
+    let supported = steps.len() as u64;
+    if found > supported {
+        return Err(Error::Newer { found, supported });
+    }
+    for (index, step) in steps.iter().enumerate().skip(found as usize) {
+        step(document);
+        document.insert(VERSION.into(), Value::from(index + 1));
+    }
+    Ok(found < supported)
+}
+
+/// Loaded documents deliberately have no Debug implementation.
+pub struct Store {
+    directory: File,
+    config: Document,
+    secrets: Document,
+}
+
+impl Store {
+    /// Open an existing private directory. Validate both documents before
+    /// changing either. A missing pair starts with empty settings and secrets.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let directory = File::from(open(
+            path,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY,
+            Mode::empty(),
+        )?);
+        let meta = directory.metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+            return Err(Error::Directory);
+        }
+        directory.try_lock().map_err(io::Error::from)?;
+        let existing = read(&directory, CONFIG)?;
+        let fresh = existing.is_none();
+        let mut config =
+            existing.unwrap_or_else(|| Document::from_iter([(VERSION.into(), Value::from(0))]));
+        let migrated = migrate(&mut config, MIGRATIONS)?;
+        if config
+            .get("settings")
+            .is_some_and(|settings| !settings.is_object())
+        {
+            return Err(Error::Invalid(CONFIG));
+        }
+        let secrets = match read(&directory, SECRETS)? {
+            Some(data) => data,
+            None => {
+                let empty = Document::new();
+                replace(&directory, SECRETS, &empty, || {})?;
+                empty
+            }
+        };
+        if fresh || migrated {
+            replace(&directory, CONFIG, &config, || {})?;
+            tracing::info!(
+                fresh,
+                schema_version = MIGRATIONS.len(),
+                "persistent settings initialized"
+            );
+        }
+        for name in [CONFIG, SECRETS] {
+            remove_staging(&directory, name)?;
+        }
+        directory.unlock()?;
+        Ok(Self {
+            directory,
+            config,
+            secrets,
+        })
+    }
+
+    pub fn config(&self) -> &Document {
+        &self.config
+    }
+
+    pub fn secrets(&self) -> &Document {
+        &self.secrets
+    }
+
+    /// Replace the current settings without changing the schema version.
+    pub fn save_settings(&mut self, settings: Document) -> Result<(), Error> {
+        let mut config = self.config.clone();
+        config.insert("settings".into(), Value::Object(settings));
+        self.save(CONFIG, &self.config, &config)?;
+        self.config = config;
+        Ok(())
+    }
+
+    pub fn save_secrets(&mut self, secrets: Document) -> Result<(), Error> {
+        self.save(SECRETS, &self.secrets, &secrets)?;
+        self.secrets = secrets;
+        Ok(())
+    }
+
+    fn save(&self, name: &'static str, previous: &Document, data: &Document) -> Result<(), Error> {
+        self.directory.try_lock().map_err(io::Error::from)?;
+        let result = read(&self.directory, name).and_then(|current| {
+            if current.as_ref() != Some(previous) {
+                return Err(Error::Changed(name));
+            }
+            replace(&self.directory, name, data, || {})
+        });
+        self.directory.unlock()?;
+        result
+    }
+}
+
+fn read(dir: &File, name: &'static str) -> Result<Option<Document>, Error> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || (name == SECRETS && meta.mode() & 0o7777 != 0o600)
+    {
+        return Err(Error::Permissions(name));
+    }
+    serde_json::from_reader(io::BufReader::new(file))
+        .map(Some)
+        .map_err(|_| Error::Invalid(name))
+}
+
+fn remove_staging(dir: &File, name: &str) -> Result<String, Error> {
+    let partial = format!(".{name}.tmp");
+    match unlinkat(dir, &partial, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(partial)
+}
+
+/// The caller holds the directory lock. Remove only a stale staging name,
+/// never follow it. Sync the data before rename and the directory after.
+fn replace(
+    dir: &File,
+    name: &'static str,
+    data: &Document,
+    before_rename: impl FnOnce(),
+) -> Result<(), Error> {
+    let partial = remove_staging(dir, name)?;
+    let fd = openat(
+        dir,
+        &partial,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    rustix::fs::fchmod(&fd, Mode::RUSR | Mode::WUSR)?;
+    let mut writer = BufWriter::new(File::from(fd));
+    serde_json::to_writer(&mut writer, data).map_err(io::Error::other)?;
+    writer.flush()?;
+    writer.get_ref().sync_all()?;
+    before_rename();
+    renameat(dir, &partial, dir, name)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

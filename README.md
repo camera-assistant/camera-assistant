@@ -35,6 +35,22 @@ For the authenticated control listener, pass `--control-listen IP:PORT` and `--d
 
 `serve` runs a synchronous main process with no listeners. It starts the sandboxed media supervisor and a separate core services runtime. Each sends a heartbeat every second. After ten seconds of silence, main kills the silent child and restarts it with backoff. A restart uses the settings read at launch. Stop and start the server to change them. Main stops core services first, then the supervisor and its workers. On root launches only main retains root for privileged restarts.
 
+## Persistent settings
+
+Point `ca-server serve` at an existing private directory with `--data-dir PATH`,
+`CA_DATA_DIR` or the launch TOML's `data_dir`. Use mode `0700` and make the
+directory writable by its owner, either the launching user or, for a root
+launch, the configured service user. Mount a writable volume at `/data` in the
+container. Without a data directory, the server keeps its existing stateless
+behavior and the TLS control listener remains unavailable.
+
+Core services initialize two files even when TLS is disabled. `config.json`
+holds a `schema_version` and a `settings` object. The server upgrades older
+versions in order and refuses to start on a newer version. The launch TOML
+remains separate. `secrets.json` is **unencrypted** and requires mode `0600`.
+Protect backups of the directory accordingly. Each file is flushed and
+atomically replaced independently.
+
 ## Build
 
 Open the repository in VS Code and run **Dev Containers: Reopen in Container**. The Linux container runs `mise install --locked` on creation to install the pinned tools and Git hooks. The first setup can take several minutes.

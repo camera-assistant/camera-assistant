@@ -11,6 +11,7 @@ ca-core = ["ca-codec", "ca-tls", "ca-rtsp", "ca-http", "ca-mux", "ca-webrtc", "c
 ca-codec = ["ca-rtsp", "ca-http", "ca-mux", "ca-webrtc", "ca-snapshot", "ca-worker", "ca-testing", "ca-server"] # ca-worker: the picture size of `stream/get`, read from a track's SPS
 ca-ipc = ["ca-supervisor", "ca-worker", "ca-snapshot", "ca-server"] # ca-server: dev-only, the talk-back tone test's in-process worker
 ca-sandbox = ["ca-server"]
+ca-store = ["ca-server"]
 ca-api-types = ["ca-tls", "ca-rtsp", "ca-http", "ca-webrtc", "ca-api", "ca-supervisor", "ca-server", "ca-testing"] # ca-tls, ca-rtsp, ca-http, ca-webrtc: the `stream/put` source fields, declared once there and parsed by the factories; ca-testing: the load generator reads `metrics/get`
 # The supervisor still hosts the control API. Remove this sole exception when
 # the core services move out in https://github.com/camera-assistant/backlog/issues/28.
