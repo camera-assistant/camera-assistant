@@ -89,9 +89,9 @@ impl MemoryProbe {
         Self(Rollup::new(File::from(fd)))
     }
 
-    /// A probe on the `smaps_rollup` at `path` ([`OWN`]); `None` where
+    /// A probe on the `smaps_rollup` at `path`. Returns `None` where
     /// it does not open.
-    pub(crate) fn open(path: &str) -> Option<Self> {
+    pub fn open(path: &str) -> Option<Self> {
         File::open(path).ok().map(|file| Self(Rollup::new(file)))
     }
 

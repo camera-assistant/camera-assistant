@@ -57,7 +57,7 @@ mod tests {
         (dir, daemon, media, core)
     }
 
-    fn child_pid(line: &str) -> Pid {
+    pub(super) fn child_pid(line: &str) -> Pid {
         let raw = json(line)["spans"][0]["pid"].as_i64().unwrap();
         Pid::from_raw(i32::try_from(raw).unwrap()).unwrap()
     }
@@ -471,5 +471,163 @@ mod tests {
                     && json(line)["pid"] == worker.as_raw_pid())
         );
         assert!(test_kill_process(worker).is_err());
+    }
+}
+
+#[cfg(test)]
+mod health {
+    use super::common::{Daemon, json, socket_dir};
+    use ca_core::clock::{Clock, SystemClock};
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use rustix::process::{Signal, kill_process};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+
+    type Client = WebSocketStream<TcpStream>;
+
+    async fn call(ws: &mut Client, command: &str, args: Value) -> Value {
+        let request = json!({"message_id":"1","command":command,"args":args});
+        ws.send(Message::text(request.to_string())).await.unwrap();
+        let reply = json(ws.next().await.unwrap().unwrap().to_text().unwrap());
+        assert!(reply.get("result").is_some(), "{command} failed");
+        reply["result"].clone()
+    }
+
+    async fn request(address: &str, path: &str, token: &str) -> String {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(req.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    async fn supervisor(ws: &mut Client, state: &str) -> Value {
+        loop {
+            let items = call(ws, "health/get", json!({})).await;
+            if let Some(item) = items
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["key"] == "process.supervisor" && i["state"] == state)
+            {
+                return item.clone();
+            }
+            SystemClock.sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_outage_invalidates_metrics_until_the_replacement_reports() {
+        let dir = socket_dir("health-control");
+        let data = socket_dir("health-data");
+        if rustix::process::geteuid().is_root() {
+            std::os::unix::fs::chown(&*data, Some(65532), Some(65532)).unwrap();
+        }
+        let mut daemon = Daemon::start(
+            &[
+                "--user",
+                "65532",
+                "--group",
+                "65532",
+                "--socket",
+                dir.join("control.sock").to_str().unwrap(),
+                "--data-dir",
+                data.to_str().unwrap(),
+                "--api-listen",
+                "127.0.0.1:0",
+                "--ingress-peer",
+                "127.0.0.1",
+                "--ingress-origin",
+                "https://ha.example",
+                "--webrtc-udp-listen",
+                "127.0.0.1:0",
+                "--webrtc-tcp-listen",
+                "off",
+            ],
+            &[],
+        );
+        let address = json(&daemon.first("public API listening"))["address"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let media = super::tests::child_pid(&daemon.first("ca-server starting"));
+        let check = async {
+            let mut upgrade = format!("ws://{address}/ws").into_client_request().unwrap();
+            upgrade
+                .headers_mut()
+                .insert("origin", "https://ha.example".parse().unwrap());
+            upgrade
+                .headers_mut()
+                .insert("x-remote-user-id", "test-user".parse().unwrap());
+            let (mut ws, _) = tokio_tungstenite::client_async(
+                upgrade,
+                TcpStream::connect(&address).await.unwrap(),
+            )
+            .await
+            .unwrap();
+            ws.next().await.unwrap().unwrap();
+            call(&mut ws, "auth/login", json!({})).await;
+            let issued = call(&mut ws, "auth/token_create", json!({"name":"scrape"})).await;
+            let token = issued["token"].as_str().unwrap();
+            let old = media.as_raw_pid();
+            let before = supervisor(&mut ws, "ok").await;
+            assert_eq!(before["numbers"]["pid"].as_f64(), Some(f64::from(old)));
+            // Main is non-dumpable. Core needs the inherited rollup to
+            // report its kernel memory without elevated privileges.
+            let items = call(&mut ws, "health/get", json!({})).await;
+            let main = items
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["key"] == "process.main")
+                .unwrap();
+            let numbers = &main["numbers"];
+            assert_eq!(
+                numbers["pid"].as_f64(),
+                Some(f64::from(daemon.pid().as_raw_pid()))
+            );
+            let pss = numbers["pss_bytes"].as_f64().unwrap();
+            assert!(pss > 0.0 && numbers["rss_bytes"].as_f64().unwrap() >= pss);
+            let series = r#"ca_process_pid{role="supervisor"}"#;
+            let initial = request(&address, "/v0/metrics", token).await;
+            assert!(
+                initial.starts_with("HTTP/1.1 200")
+                    && initial.contains(&format!("{series} {old}\n"))
+            );
+
+            kill_process(media, Signal::STOP).unwrap();
+            let down = supervisor(&mut ws, "error").await;
+            assert!(down.get("numbers").is_none());
+            let unavailable = request(&address, "/v0/metrics", token).await;
+            assert!(unavailable.starts_with("HTTP/1.1 503") && !unavailable.contains(series));
+            assert!(
+                request(&address, "/health", token)
+                    .await
+                    .starts_with("HTTP/1.1 200")
+            );
+
+            let recovered = supervisor(&mut ws, "ok").await;
+            let new = recovered["numbers"]["pid"].as_f64().unwrap();
+            assert_ne!(new, f64::from(old));
+            let fresh = request(&address, "/v0/metrics", token).await;
+            assert!(
+                fresh.starts_with("HTTP/1.1 200") && fresh.contains(&format!("{series} {new}\n"))
+            );
+            assert!(!fresh.contains(&format!("{series} {old}\n")));
+        };
+        tokio::select! {
+            ()=check=>{},
+            ()=SystemClock.sleep(Duration::from_secs(35))=>panic!("health did not follow supervisor recovery"),
+        }
+        assert_eq!(daemon.terminate().0, Some(0));
     }
 }

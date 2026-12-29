@@ -171,6 +171,8 @@ impl ConnectionSnapshot {
 /// The worker process running a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkerProcess {
+    /// Process sandbox at startup.
+    pub(crate) sandbox: Option<Box<ca_api_types::info::SandboxInfo>>,
     /// Its pid.
     pub(crate) pid: u32,
     /// When it was started, on the injected clock.

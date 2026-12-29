@@ -511,6 +511,29 @@ const fn recv_flags() -> RecvFlags {
     }
 }
 
+/// Bootstrap a trusted child before either end has a runtime. A single
+/// byte carries the number of descriptors over a fresh socketpair.
+pub fn bootstrap(fds: &[BorrowedFd<'_>]) -> io::Result<OwnedFd> {
+    let (sender, child) = std::os::unix::net::UnixStream::pair()?;
+    let count = u8::try_from(fds.len()).map_err(io::Error::other)?;
+    if send_once(sender.as_fd(), &[count], fds)? != 1 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    Ok(child.into())
+}
+
+/// Take the launch descriptors or fail if the kernel discarded any.
+pub fn take_bootstrap(socket: BorrowedFd<'_>) -> io::Result<Vec<OwnedFd>> {
+    let mut fds = Vec::new();
+    let mut byte = [0];
+    let received = recv_once(socket, &mut byte, &mut fds)?;
+    let [count] = byte;
+    if received.bytes != 1 || received.fds_truncated || usize::from(count) != fds.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(fds)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -520,6 +543,25 @@ mod tests {
     )]
 
     use rustix::net::{AddressFamily, SocketFlags};
+    #[test]
+    fn bootstrap_requires_all_descriptors() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let socket = bootstrap(&[file.as_fd(), file.as_fd()]).unwrap();
+        let descriptors = take_bootstrap(socket.as_fd()).unwrap();
+        assert_eq!(descriptors.len(), 2);
+        for fd in descriptors {
+            assert!(
+                rustix::io::fcntl_getfd(&fd)
+                    .unwrap()
+                    .contains(FdFlags::CLOEXEC)
+            );
+            assert_eq!(rustix::io::write(&fd, b"x"), Err(rustix::io::Errno::BADF));
+        }
+        assert!(take_bootstrap(socket.as_fd()).is_err());
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        send_once(a.as_fd(), &[1], &[]).unwrap();
+        assert!(take_bootstrap(b.as_fd()).is_err());
+    }
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::UnixStream;
@@ -590,9 +632,15 @@ mod tests {
             let (message, fds) = rx.recv_msg::<ToWorker>().await.unwrap().unwrap();
             assert_eq!(message, ToWorker::Shutdown { deadline_ms: 7 });
             let borrowed: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
-            tx.send_msg(&ToSupervisor::Ready { pid: 7 }, &borrowed)
-                .await
-                .unwrap();
+            tx.send_msg(
+                &ToSupervisor::Ready {
+                    pid: 7,
+                    sandbox: None,
+                },
+                &borrowed,
+            )
+            .await
+            .unwrap();
         });
         rustix::io::fcntl_getfd(io::stdin()).expect("standard input is still open");
     }
@@ -620,7 +668,13 @@ mod tests {
             .unwrap();
         drop(passed);
         let (message, fds) = rx.recv_msg::<ToSupervisor>().await.unwrap().unwrap();
-        assert_eq!(message, ToSupervisor::Ready { pid: 7 });
+        assert_eq!(
+            message,
+            ToSupervisor::Ready {
+                pid: 7,
+                sandbox: None
+            }
+        );
         assert_eq!(fds.len(), 1, "the descriptor came back");
         // The child exits on its own once it has answered.
         let status = child.wait().unwrap();
@@ -634,7 +688,7 @@ mod tests {
     async fn messages_cross_in_both_directions_in_order() {
         let (mut a_tx, mut a_rx, mut b_tx, mut b_rx) = pair();
         for pid in 1..=3 {
-            a_tx.send_msg(&ToSupervisor::Ready { pid }, &[])
+            a_tx.send_msg(&ToSupervisor::Ready { pid, sandbox: None }, &[])
                 .await
                 .unwrap();
         }
@@ -643,7 +697,7 @@ mod tests {
             .unwrap();
         for pid in 1..=3 {
             let (message, fds) = b_rx.recv_msg::<ToSupervisor>().await.unwrap().unwrap();
-            assert_eq!(message, ToSupervisor::Ready { pid });
+            assert_eq!(message, ToSupervisor::Ready { pid, sandbox: None });
             assert!(fds.is_empty());
         }
         let (message, _) = a_rx.recv_msg::<ToWorker>().await.unwrap().unwrap();

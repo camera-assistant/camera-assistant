@@ -83,7 +83,8 @@ the fixed error codes. Clients should branch on the code and treat details as te
 | `auth/tokens_list` | Empty object | List of IDs, names and Home Assistant flags |
 | `auth/token_revoke` | `id` | Empty object, closes sessions using the token |
 | `server/info` | Empty object | Same information as the greeting |
-| `subscribe_events` | Empty object | Empty object, then camera events |
+| `health/get` | Empty object | All current health items |
+| `subscribe_events` | Empty object | Empty object, then camera and health events |
 | `cameras/list` | Empty object | Camera records without credentials |
 | `cameras/get` | `id` | One camera |
 | `cameras/add` | `camera`, optional `credentials` | New camera with assigned ID and owner |
@@ -126,7 +127,36 @@ refresh the list. The listener allows 64 WebSocket sessions and separately
 limits HTTP requests and pending handshakes to 64 connections. At the session
 limit, new upgrades receive HTTP 429 and `/health` remains available.
 
-The supervisor's `id` and `type` protocol, metrics and existing media endpoints
+## Health and metrics
+
+`GET /health` returns 200 while the core API is responsive. It requires no
+credentials and stays available when a camera or the supervisor goes down.
+
+After login, subscribe and call `health/get`. Each item has a stable `key`,
+a `state` of `ok`, `warning` or `error`, a human-readable `message` and optional
+`numbers`. A `health_changed` event has empty `data`. Fetch the full list again
+because changes may be combined. The initial list can be empty until core
+finishes its first sample. Core waits two seconds between samples.
+
+- `server.version` gives the build version.
+- `process.main`, `process.core`, `process.supervisor`, `process.worker.<connection>`
+  and `process.helper.<role>` report PID, uptime and cumulative CPU time in
+  seconds, CPU percent (100 per logical CPU), and kernel RSS and PSS in bytes.
+  The first CPU percentage averages over the process lifetime. Later samples
+  measure the interval since the previous reading. A shared worker appears
+  once, under its first active connection ID as in supervisor metrics. Unavailable counters are
+  omitted. Main passes core a read-only handle to its own `smaps_rollup`.
+- `sandbox.<role>.<layer>` reports each supervisor and worker protection.
+  A warning explains why a layer is unavailable or only partially enforced.
+  Workers also report `rlimit` when a resource limit is skipped and
+  `setpriority` when they cannot lower their scheduling priority.
+
+Scrape `GET /v0/metrics` with `Authorization: Bearer <API token>`, including
+through Supervisor ingress. The response contains the supervisor's Prometheus
+text exposition plus `ca_process_*` metrics labelled by role. A missing or
+invalid token returns 401. A sample without supervisor data returns 503.
+
+The supervisor's `id` and `type` protocol, private metrics and existing media endpoints
 remain on private Unix sockets. Core uses that protocol to reconcile registry
 state after changes and supervisor restarts.
 

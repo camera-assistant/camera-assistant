@@ -22,7 +22,7 @@ serde = { workspace = true } # private core control envelopes
 serde_json = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true } # MESSAGE-INTEGRITY-SHA256, the SHA-256 password algorithm and USERHASH (RFC 8489 §14.6, §18.5.1.2, §14.4)
-rustix = { workspace = true, features = ["event", "process"] } # parent-death signal and the demux thread's poll(2) wait, independent of the shared socket's blocking mode
+rustix = { workspace = true, features = ["event", "process", "stdio"] } # parent-death signal and the demux thread's poll(2) wait, independent of the shared socket's blocking mode
 quinn-udp = { workspace = true } # the receive thread: recvmmsg with GRO and each datagram's destination address
 socket2 = { workspace = true }
 thiserror = { workspace = true }

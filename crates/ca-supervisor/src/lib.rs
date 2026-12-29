@@ -45,6 +45,7 @@ use tracing::Instrument as _;
 
 mod advertise;
 mod bridge;
+pub use bridge::{HealthSnapshot, HealthSource};
 mod connect;
 mod driver;
 mod gather;

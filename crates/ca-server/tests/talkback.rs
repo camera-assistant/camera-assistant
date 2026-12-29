@@ -568,6 +568,7 @@ impl InProcess {
         let (ours, theirs) = Channel::pair().unwrap();
         let channel = Channel::from_fd(theirs).unwrap();
         let settings = ca_worker::Settings {
+            sandbox: None,
             worker_threads: 1,
             limits: TrackLimits::default(),
             runner: RunnerConfig::default(),

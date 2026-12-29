@@ -486,6 +486,8 @@ pub enum ToSupervisor {
         /// Its process id, for the supervisor's own bookkeeping only; the
         /// supervisor already knows it from the spawn.
         pid: u32,
+        /// Serialized startup sandbox report, before any network input.
+        sandbox: Option<String>,
     },
     /// The source connection changed state.
     SourceState(SourceState),
@@ -1199,7 +1201,10 @@ mod tests {
     #[test]
     fn every_message_round_trips() {
         let messages = vec![
-            ToSupervisor::Ready { pid: 1 },
+            ToSupervisor::Ready {
+                pid: 1,
+                sandbox: None,
+            },
             ToSupervisor::SourceState(SourceState::Connecting { attempt: 2 }),
             ToSupervisor::SourceState(SourceState::Live),
             ToSupervisor::SourceState(SourceState::Reconnecting {

@@ -122,7 +122,11 @@ mod tests {
 
     #[test]
     fn rejects_trailing_garbage_and_truncation() {
-        let mut bytes = encode(&ToSupervisor::Ready { pid: 7 }).unwrap();
+        let mut bytes = encode(&ToSupervisor::Ready {
+            pid: 7,
+            sandbox: None,
+        })
+        .unwrap();
         bytes.push(0);
         assert!(matches!(
             decode::<ToSupervisor>(&bytes).unwrap_err(),

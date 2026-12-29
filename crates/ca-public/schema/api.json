@@ -225,6 +225,22 @@
           "type": "object",
           "properties": {
             "data": {
+              "type": "object"
+            },
+            "event": {
+              "type": "string",
+              "const": "health_changed"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "data": {
               "type": "object",
               "properties": {
                 "id": {
@@ -293,6 +309,40 @@
             "data"
           ]
         }
+      ]
+    },
+    "HealthItem": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "numbers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "state": {
+          "$ref": "#/$defs/HealthState"
+        }
+      },
+      "required": [
+        "key",
+        "state",
+        "message"
+      ]
+    },
+    "HealthState": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "warning",
+        "error"
       ]
     },
     "Input": {
@@ -499,6 +549,12 @@
           }
         },
         {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HealthItem"
+          }
+        },
+        {
           "type": "object",
           "additionalProperties": false
         }
@@ -667,6 +723,23 @@
             "command": {
               "type": "string",
               "const": "auth/token_revoke"
+            }
+          },
+          "required": [
+            "command",
+            "args"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "object",
+              "additionalProperties": false
+            },
+            "command": {
+              "type": "string",
+              "const": "health/get"
             }
           },
           "required": [

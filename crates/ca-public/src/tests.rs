@@ -27,6 +27,7 @@ fn stored(
     Services {
         identity: None,
         auth: Arc::new(auth),
+        health: Health::default(),
         ingress: false,
         ingress_origin: None,
         info: ServerInfo::load(None).unwrap(),
@@ -140,6 +141,7 @@ async fn anonymous_clients_only_get_server_info() {
         "server/info",
         "cameras/list",
         "subscribe_events",
+        "health/get",
         "logs/get",
         "auth/tokens_list",
         "auth/login",
@@ -450,6 +452,15 @@ async fn setup_password_token_restart_and_revocation() {
     }
     let bearer = format!("Authorization: Bearer {token}\r\n");
     assert!(
+        request(addr, "/v0/metrics", &bearer, "")
+            .await
+            .starts_with("HTTP/1.1 503")
+    );
+    s.health.publish(vec![], Some("example 1\n".into()));
+    let scrape = request(addr, "/v0/metrics", &bearer, "").await;
+    assert!(scrape.starts_with("HTTP/1.1 200") && scrape.ends_with("example 1\n"));
+    assert!(scrape.contains("text/plain; version=0.0.4"));
+    assert!(
         request(addr, "/", &bearer, "")
             .await
             .starts_with("HTTP/1.1 404")
@@ -537,6 +548,11 @@ async fn setup_password_token_restart_and_revocation() {
     ));
     let addr = listen(live).await;
     assert!(
+        request(addr, "/v0/metrics", &bearer, "")
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    assert!(
         request(addr, "/", &bearer, "")
             .await
             .starts_with("HTTP/1.1 401")
@@ -599,6 +615,11 @@ async fn ingress_requires_the_actual_configured_peer_and_user() {
         } else {
             ""
         };
+        assert!(
+            request(addr, "/v0/metrics", headers, "")
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
         let response = request(addr, "/", headers, "").await;
         assert!(response.starts_with(if ok { "HTTP/1.1 404" } else { "HTTP/1.1 401" }));
         assert!(
@@ -991,4 +1012,71 @@ fn restored_tokens_must_be_individually_revocable_before_startup_writes() {
         assert_eq!(std::fs::read(dir.join("secrets.json")).unwrap(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[tokio::test]
+async fn health_notifications_invalidate_the_snapshot_only_on_item_changes() {
+    let s = services(Some(Owner::Local));
+    let addr = listen(s.clone()).await;
+    let mut ws = upgrade(addr).await.unwrap();
+    read(&mut ws).await;
+    call(&mut ws, "subscribe_events", json!({})).await;
+    let items = vec![HealthItem {
+        key: "camera.front".into(),
+        state: HealthState::Warning,
+        message: "offline".into(),
+        numbers: Default::default(),
+    }];
+    s.health.publish(items.clone(), None);
+    assert_eq!(
+        read(&mut ws).await,
+        json!({"event":"health_changed","data":{}})
+    );
+    assert_eq!(
+        call(&mut ws, "health/get", json!({})).await["result"],
+        json!([{"key":"camera.front","state":"warning","message":"offline"}])
+    );
+    assert!(
+        request(addr, "/health", "", "")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    s.health.publish(items, Some("changed 1\n".into()));
+    assert!(
+        timeout(Duration::from_millis(100), ws.next())
+            .await
+            .is_err()
+    );
+    s.health.publish(vec![], None);
+    assert_eq!(read(&mut ws).await["event"], "health_changed");
+    assert_eq!(
+        call(&mut ws, "health/get", json!({})).await["result"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn queued_camera_events_get_a_turn_before_pending_health() {
+    let s = services(Some(Owner::Local));
+    let mut ws = connect(s.clone()).await;
+    read(&mut ws).await;
+    call(&mut ws, "subscribe_events", json!({})).await;
+    // Queue both without yielding, as if the prior socket write just finished.
+    let camera=serde_json::from_value(json!({"name":"front","source":"rtsp","streams":{"main":"rtsp://cam/front"},"recording":{"mode":"off","streams":["main"],"pre_roll":0},"enabled":true,"external_ids":{}})).unwrap();
+    s.health.publish(
+        vec![HealthItem {
+            key: "test".into(),
+            state: HealthState::Ok,
+            message: String::new(),
+            numbers: Default::default(),
+        }],
+        None,
+    );
+    s.registry
+        .lock()
+        .unwrap()
+        .add(Owner::Local, camera, None)
+        .unwrap();
+    assert_eq!(read(&mut ws).await["event"], "camera_added");
+    assert_eq!(read(&mut ws).await["event"], "health_changed");
 }

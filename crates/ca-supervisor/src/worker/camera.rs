@@ -189,7 +189,9 @@ async fn serve_camera(
         event = worker.next_event() => Some(event),
         () = clock.sleep(crate::driver::WORKER_SILENCE_LIMIT) => None,
     };
-    if let Some(WorkerEvent::Ready { memory, .. }) = ready
+    if let Some(WorkerEvent::Ready {
+        memory, sandbox, ..
+    }) = ready
         && worker.send_pending_sockets().await.is_ok()
         && worker.send(&ToWorker::Camera, &[]).await.is_ok()
     {
@@ -208,7 +210,7 @@ async fn serve_camera(
                     let Some(Open {camera, spec, reply}) = request else { return false };
                     let Some(camera) = camera.upgrade() else { continue };
                     if reply.is_closed() { continue; }
-                    let result = worker.stream_handle(camera, &spec, memory.clone()).await;
+                    let result = worker.stream_handle(camera, &spec, memory.clone(), sandbox.clone()).await;
                     let _sent = reply.send(result);
                 }
             }
@@ -235,6 +237,7 @@ impl Worker {
         camera: Arc<Camera>,
         spec: &SourceSpec,
         memory: Option<super::MemoryProbe>,
+        sandbox: Option<Box<ca_api_types::info::SandboxInfo>>,
     ) -> Result<Self, SpawnError> {
         let (channel, remote) = Channel::pair().map_err(SpawnError::Channel)?;
         self.send(
@@ -246,8 +249,12 @@ impl Worker {
         let (control, rx) = channel.split();
         let (tx, events) = mpsc::channel(64);
         let pid = self.pid;
-        tx.try_send(WorkerEvent::Ready { pid, memory })
-            .map_err(|_| SpawnError::Gone)?;
+        tx.try_send(WorkerEvent::Ready {
+            pid,
+            memory,
+            sandbox,
+        })
+        .map_err(|_| SpawnError::Gone)?;
         let reader = spawn_named("camera.relay", super::relay(rx, tx));
         Ok(Self {
             pid,

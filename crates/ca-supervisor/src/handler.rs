@@ -351,7 +351,7 @@ impl Supervisor {
     }
 
     /// `info`.
-    fn info(&self) -> InfoResult {
+    pub(crate) fn info(&self) -> InfoResult {
         let limits = &self.settings.limits;
         let recordings = self.shared.lock().recording_limits;
         InfoResult {
@@ -3111,6 +3111,7 @@ pub(crate) mod tests {
                 let mut state = s.shared.lock();
                 let snapshot = &mut state.connections.values_mut().next().unwrap().snapshot;
                 snapshot.worker = Some(crate::registry::WorkerProcess {
+                    sandbox: None,
                     pid: 4711,
                     started: SystemClock.now(),
                     memory: None,
@@ -3709,6 +3710,7 @@ pub(crate) mod tests {
             let mut state = s.shared.lock();
             let snapshot = &mut state.connections.get_mut("c1").unwrap().snapshot;
             snapshot.worker = Some(crate::registry::WorkerProcess {
+                sandbox: None,
                 pid: 4711,
                 started: clock.now(),
                 memory: Some(probe),

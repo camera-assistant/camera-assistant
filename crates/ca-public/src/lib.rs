@@ -87,6 +87,7 @@ struct Services {
     registry: Arc<Mutex<Registry>>,
     auth: Arc<Auth>,
     identity: Option<Principal>,
+    health: Health,
     ingress: bool,
     ingress_origin: Option<IngressOrigin>,
 }
@@ -117,6 +118,7 @@ pub fn prepare(
     listener: std::net::TcpListener,
     info: ServerInfo,
     mut registry: Registry,
+    health: Health,
     ingress_peer: Option<std::net::IpAddr>,
     ingress_origin: Option<IngressOrigin>,
 ) -> std::io::Result<impl Future<Output = ()>> {
@@ -133,6 +135,7 @@ pub fn prepare(
             registry: Arc::new(Mutex::new(registry)),
             identity: None,
             auth,
+            health,
             ingress: false,
             ingress_origin,
         },
@@ -151,6 +154,7 @@ async fn accept(listener: tokio::net::TcpListener, services: Services) {
     let http = Arc::new(Semaphore::new(64));
     let sessions = Arc::new(Semaphore::new(64));
     let app = Router::new()
+        .route("/v0/metrics", get(http::metrics))
         .route("/health", get(|| async { StatusCode::OK }))
         .route(
             "/ws",
@@ -234,6 +238,7 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
     // the client keeps sending control frames.
     let deadline = tokio::time::sleep(LOGIN_TIMEOUT);
     tokio::pin!(deadline);
+    let mut changes = s.health.0.subscribe();
     let mut active = s.auth.active.subscribe();
     loop {
         if s.identity
@@ -244,7 +249,7 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
             let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
             break;
         }
-        let event = tokio::select! {
+        let (event, health_ready) = tokio::select! {
             biased;
             _ = &mut deadline, if s.identity.is_none() => {
                 let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
@@ -254,6 +259,7 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
             frame = socket.recv() => {
                 match frame {
                     Some(Ok(Message::Text(text))) => {
+                        if events.is_none() { changes.borrow_and_update(); }
                         let pending_login = s.identity.is_none();
                         let reply = tokio::select! {
                             biased;
@@ -284,8 +290,8 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
                 // subscription. Admit one queued event after each frame.
                 let Some(rx) = &mut events else { continue };
                 match rx.try_recv() {
-                    Ok(event) => event,
-                    Err(broadcast::error::TryRecvError::Empty) => continue,
+                    Ok(event) => (Some(event), false),
+                    Err(broadcast::error::TryRecvError::Empty) => (None, false),
                     Err(_) => break,
                 }
             },
@@ -297,14 +303,25 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
             } => {
                 // A lagged subscriber must reconnect and refresh its snapshot.
                 let Ok(event) = event else { break };
-                event
+                (Some(event), false)
             }
+            _ = changes.changed(), if events.is_some() => (None, true),
         };
-        let Some(event) = s.admit_event(event) else {
-            continue;
-        };
-        if !send(&mut socket, &event).await {
+        if let Some(event) = event.and_then(|event| s.admit_event(event))
+            && !send(&mut socket, &event).await
+        {
             break;
+        }
+        // One turn each for a command, a queued camera event and the latest
+        // health change, even when each write takes longer than a sample.
+        if health_ready || changes.has_changed().unwrap_or(false) {
+            changes.borrow_and_update();
+            if s.authorized_read(|| ()).is_none() {
+                continue;
+            }
+            if !send(&mut socket, &Event::HealthChanged {}).await {
+                break;
+            }
         }
     }
 }
@@ -419,6 +436,14 @@ async fn dispatch(
     if matches!(request.command, Command::Info {}) {
         return success(Output::Info(s.info.clone()));
     }
+    if matches!(request.command, Command::Health {}) {
+        return s
+            .authorized_read(|| s.health.0.borrow().items.clone())
+            .map_or_else(
+                || failure(Code::Unauthorized),
+                |items| success(Output::Health(items)),
+            );
+    }
     if matches!(request.command, Command::Logs {}) {
         return s.authorized_read(Logs::recent).map_or_else(
             || failure(Code::Unauthorized),
@@ -505,6 +530,36 @@ fn camera(registry: &mut Registry, actor: Owner, command: Command) -> Result<Out
         _ => return Err(Error::Invalid),
     }
     Ok(Output::Done {})
+}
+
+#[derive(Default)]
+struct Snapshot {
+    items: Vec<HealthItem>,
+    metrics: Option<axum::body::Bytes>,
+}
+
+/// One bounded latest snapshot. Slow subscribers coalesce changes.
+#[derive(Clone)]
+pub struct Health(tokio::sync::watch::Sender<Snapshot>);
+
+impl Default for Health {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(Snapshot::default()).0)
+    }
+}
+
+impl Health {
+    pub fn publish(&self, mut items: Vec<HealthItem>, metrics: Option<String>) {
+        items.sort_by(|a, b| a.key.cmp(&b.key));
+        self.0.send_if_modified(|current| {
+            current.metrics = metrics.map(Into::into);
+            if current.items == items {
+                return false;
+            }
+            current.items = items;
+            true
+        });
+    }
 }
 
 #[cfg(test)]

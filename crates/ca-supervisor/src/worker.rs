@@ -109,6 +109,8 @@ pub struct WorkerConfig {
 pub enum WorkerEvent {
     /// The worker is up and listening.
     Ready {
+        /// Process sandbox at startup.
+        sandbox: Option<Box<ca_api_types::info::SandboxInfo>>,
         /// The pid it reports; the supervisor knows it from the spawn.
         pid: u32,
         /// Its `smaps_rollup`, when it handed one over
@@ -408,7 +410,8 @@ fn source_report(state: SourceState) -> Option<WorkerReport> {
 /// what the worker's earlier messages logged.
 fn map_message(message: ToSupervisor, memory: Option<OwnedFd>, trims: &mut Trims) -> WorkerEvent {
     match message {
-        ToSupervisor::Ready { pid } => WorkerEvent::Ready {
+        ToSupervisor::Ready { pid, sandbox } => WorkerEvent::Ready {
+            sandbox: sandbox.and_then(|s| serde_json::from_str(&s).ok()),
             pid,
             memory: memory.map(MemoryProbe::from_fd),
         },
@@ -1150,10 +1153,17 @@ mod tests {
     #[test]
     fn messages_map_onto_trusted_events() {
         assert_eq!(
-            mapped(ToSupervisor::Ready { pid: 4 }, None),
+            mapped(
+                ToSupervisor::Ready {
+                    pid: 4,
+                    sandbox: None
+                },
+                None
+            ),
             WorkerEvent::Ready {
                 pid: 4,
-                memory: None
+                memory: None,
+                sandbox: None
             }
         );
         assert_eq!(
@@ -1519,9 +1529,15 @@ mod tests {
         let reader = spawn_named("test.relay", relay(rx, events_tx));
         let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
         for _ in 0..2 {
-            tx.send_msg(&ToSupervisor::Ready { pid: 7 }, &[a.as_fd()])
-                .await
-                .unwrap();
+            tx.send_msg(
+                &ToSupervisor::Ready {
+                    pid: 7,
+                    sandbox: None,
+                },
+                &[a.as_fd()],
+            )
+            .await
+            .unwrap();
         }
         let has_memory = |event: WorkerEvent| match event {
             WorkerEvent::Ready { memory, .. } => memory.is_some(),
@@ -1536,7 +1552,8 @@ mod tests {
             events.recv().await.unwrap(),
             WorkerEvent::Ready {
                 pid: 7,
-                memory: None
+                memory: None,
+                sandbox: None
             },
             "a later one is closed"
         );
