@@ -564,6 +564,10 @@
               "description": "Stage this part on the current socket. Only the final part commits.",
               "type": "boolean"
             },
+            "registry_snapshot": {
+              "description": "Definitions are the complete enabled camera registry. Omitted registry\nstreams are revoked even with viewers. Only `stream_ids` claim demand.",
+              "type": "boolean"
+            },
             "stream_ids": {
               "description": "Configured streams to keep connected across control disconnects.",
               "items": {

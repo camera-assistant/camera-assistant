@@ -465,15 +465,17 @@ fn run_core(
     disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
     let data = settings.data_dir.as_deref();
     let privileged = root_owned_data(settings.supervisor.owners.starting, data);
-    if let Some(dir) = data.filter(|_| privileged) {
-        ca_store::Store::open(dir).context("persistent settings")?;
-    }
+    let mut store = data
+        .filter(|_| privileged)
+        .map(ca_store::Store::open)
+        .transpose()
+        .context("persistent settings")?;
     let mut server = ca_supervisor::bind_api(&settings.supervisor).context("sockets")?;
     let ids = ca_sandbox::drop_privileges(&settings.sandbox)?;
     disable_core_dumps()?;
     follow_parent(parent)?;
     if let Some(dir) = data.filter(|_| !privileged) {
-        ca_store::Store::open(dir).context("persistent settings")?;
+        store = Some(ca_store::Store::open(dir).context("persistent settings")?);
     }
     if settings.supervisor.owners.starting == 0 {
         prepare_core_socket(&socket, settings.supervisor.owners)?;
@@ -490,13 +492,18 @@ fn run_core(
         target_gid = settings.sandbox.gid,
         "core credentials applied"
     );
-    // No snapshot until the registry publishes its first complete view.
-    let (registry, demand) = tokio::sync::watch::channel(None);
+    let (sender, demand) = tokio::sync::watch::channel(None);
+    let registry = demand::registry(
+        store,
+        privileged,
+        settings.supervisor.limits,
+        sender.clone(),
+    )?;
     #[cfg(feature = "source-fake")]
     if let Some(path) = test_demand {
         let snapshot = serde_json::from_slice(&std::fs::read(path)?)
             .map_err(|_| anyhow::anyhow!("invalid test demand snapshot"))?;
-        registry.send_replace(Some(snapshot));
+        sender.send_replace(Some(snapshot));
     }
     ca_supervisor::tree::run_services(
         ca_supervisor::helpers::Commands::new(),

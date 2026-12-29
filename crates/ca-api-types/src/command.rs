@@ -181,6 +181,10 @@ pub struct StreamReconcile {
     /// command IDs and preload flags do not affect independent clients.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub definitions: Vec<StreamPut>,
+    /// Definitions are the complete enabled camera registry. Omitted registry
+    /// streams are revoked even with viewers. Only `stream_ids` claim demand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registry_snapshot: bool,
     /// Stage this part on the current socket. Only the final part commits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,

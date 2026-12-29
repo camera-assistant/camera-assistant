@@ -487,6 +487,18 @@ version = "0.0.0-dev"
 [[package]]
 name = "ca-registry"
 version = "0.0.0-dev"
+dependencies = [
+ "ca-core",
+ "ca-store",
+ "ca-tls",
+ "getrandom 0.4.3",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "ca-rtsp"
@@ -538,6 +550,7 @@ dependencies = [
  "ca-http",
  "ca-ipc",
  "ca-mux",
+ "ca-registry",
  "ca-rtsp",
  "ca-sandbox",
  "ca-store",

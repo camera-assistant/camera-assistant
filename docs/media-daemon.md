@@ -66,8 +66,13 @@ is designed with.
   bodies and client connections. Clients reconnect and request new outputs.
 - **Core recovery.** Core services send a `stream/reconcile` snapshot
   with the complete `stream_ids` list and a `definitions` array of
-  `stream/put` payloads without the command type. A known stream can be
-  claimed by ID alone. Core includes all definitions on reconnect so a
+  `stream/put` payloads without the command type. With `registry_snapshot: true`
+  on every part, definitions cover all enabled RTSP streams. The `stream_ids`
+  list identifies recording demand. An enabled stream with no recording
+  demand remains available to viewers. Omitting a registry definition closes
+  its sessions, recordings and live outputs and releases its worker connection.
+  Without the flag, known streams can be claimed by ID alone.
+  Core includes all definitions on reconnect so a
   fresh supervisor can rebuild its registry. The supervisor validates the
   full snapshot before changing any source, pre-record window or claim.
   Snapshots larger than 64 KiB use consecutive command IDs on one socket.
@@ -80,7 +85,7 @@ is designed with.
   stream IDs keeps its connection and ring when its connection key stays
   the same. Disconnecting keeps the last accepted demand and its rings. An empty
   list releases all core claims. Omitted core definitions release their
-  URLs and slots once independent recordings and viewers leave. Standalone
+  URLs and slots once independent recordings and viewers leave in the legacy mode. Standalone
   puts retain their definitions and preload flags. Deleting a stream
   removes its claim.
   Until the camera registry is available, production core services wait for

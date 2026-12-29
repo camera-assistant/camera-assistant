@@ -653,3 +653,82 @@ fn settings_migrate_without_tls_and_a_newer_config_refuses_startup() {
     assert_eq!(std::fs::read_to_string(config).unwrap(), future);
     assert_eq!(std::fs::read_to_string(secrets).unwrap(), "{}");
 }
+
+#[cfg(feature = "source-rtsp")]
+#[test]
+fn persisted_camera_reaches_the_supervisor_without_disclosing_credentials() {
+    use ca_registry::{Input, Limits, Mode, Owner, Recording, Registry, Source, Stream};
+    let dir = socket_dir("camera-registry");
+    let socket = dir.join("api.sock");
+    let mut registry = Registry::open(
+        Some(ca_store::Store::open(&dir).unwrap()),
+        false,
+        Limits {
+            streams: 2,
+            prerecord_ms: 0,
+            url_chars: 4096,
+        },
+        |_| {},
+    )
+    .unwrap();
+    let camera = registry
+        .add(
+            Owner::Local,
+            Input {
+                name: "Front".into(),
+                enabled: true,
+                external_ids: std::collections::BTreeMap::new(),
+                source: Source::Rtsp {
+                    main: "rtsp://reader:sentinel@127.0.0.1:1/main".into(),
+                    sub: None,
+                },
+                recording: Recording {
+                    mode: Mode::Continuous,
+                    streams: vec![Stream::Main],
+                    pre_roll: 0,
+                },
+            },
+            None,
+        )
+        .unwrap();
+    drop(registry);
+    let mut daemon = Daemon::start(
+        &[
+            "--socket",
+            socket.to_str().unwrap(),
+            "--webrtc-udp-listen",
+            "127.0.0.1:0",
+            "--webrtc-tcp-listen",
+            "off",
+        ],
+        &[("CA_DATA_DIR", dir.to_str().unwrap())],
+    );
+    let line = daemon.wait_for_any(&[
+        "core demand reconciled",
+        "replay failed",
+        "child restart scheduled",
+    ]);
+    assert!(line.contains("core demand reconciled"), "{line}");
+    let output = ca_server()
+        .args([
+            "ctl",
+            "--socket",
+            socket.to_str().unwrap(),
+            "--compact",
+            "stream",
+            "get",
+            &format!("{}.main", camera.id()),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut logs = daemon.startup_logs().to_vec();
+    let (status, rest) = daemon.terminate();
+    assert_eq!(status, Some(0));
+    logs.extend(rest);
+    logs.push(String::from_utf8(output.stdout).unwrap());
+    logs.push(String::from_utf8(output.stderr).unwrap());
+    for line in logs {
+        assert!(!line.contains("sentinel") && !line.contains("reader:"));
+    }
+}

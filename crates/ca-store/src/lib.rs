@@ -1,6 +1,7 @@
 //! Persistent JSON documents for core services. The store owns filesystem
 //! operations and schema upgrades, independent of networking and cameras.
-//! Each replacement is durable on its own, without a cross-file transaction.
+//! A writer serializes updates across documents. Each rename is individually
+//! durable, so callers must still order writes for recovery after a crash.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -140,6 +141,59 @@ impl Store {
         &self.secrets
     }
 
+    /// Confirm pending renames before retiring data an older configuration
+    /// might still need after a crash.
+    pub fn sync_directory(&self) -> Result<(), Error> {
+        self.directory.sync_all()?;
+        Ok(())
+    }
+
+    /// Hold the directory lock across related writes. Check both snapshots
+    /// under it, including when a store was opened before a competing edit.
+    pub fn writer(&mut self) -> Result<Writer<'_>, Error> {
+        // A separate open file description releases flock on drop, including
+        // early returns. Duplicating the store descriptor would share its lock.
+        let directory = File::from(openat(
+            &self.directory,
+            ".",
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::RDONLY,
+            Mode::empty(),
+        )?);
+        directory.try_lock().map_err(io::Error::from)?;
+        for (name, expected) in [(CONFIG, &self.config), (SECRETS, &self.secrets)] {
+            if read(&directory, name)?.as_ref() != Some(expected) {
+                return Err(Error::Changed(name));
+            }
+        }
+        Ok(Writer {
+            directory,
+            store: self,
+        })
+    }
+
+    pub fn save_settings(&mut self, settings: Document) -> Result<(), Error> {
+        self.writer()?.save_settings(settings)
+    }
+
+    pub fn save_secrets(&mut self, secrets: Document) -> Result<(), Error> {
+        self.writer()?.save_secrets(secrets)
+    }
+}
+
+/// Exclusive access until dropped. Reads reflect each successful rename.
+pub struct Writer<'a> {
+    directory: File,
+    store: &'a mut Store,
+}
+
+impl std::ops::Deref for Writer<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        self.store
+    }
+}
+
+impl Writer<'_> {
     /// Replace the current settings without changing the schema version.
     pub fn save_settings(&mut self, settings: Document) -> Result<(), Error> {
         let mut config = self.config.clone();
@@ -147,7 +201,7 @@ impl Store {
         save(
             &self.directory,
             CONFIG,
-            &mut self.config,
+            &mut self.store.config,
             config,
             File::sync_all,
         )
@@ -157,7 +211,7 @@ impl Store {
         save(
             &self.directory,
             SECRETS,
-            &mut self.secrets,
+            &mut self.store.secrets,
             secrets,
             File::sync_all,
         )
@@ -165,7 +219,7 @@ impl Store {
 }
 
 /// Rename makes the new document visible even if durability confirmation
-/// fails. Advance the snapshot before either sync or unlock can fail.
+/// fails. Advance the snapshot before sync can fail. The caller holds the directory lock.
 fn save(
     dir: &File,
     name: &'static str,
@@ -173,18 +227,10 @@ fn save(
     data: Document,
     sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> Result<(), Error> {
-    dir.try_lock().map_err(io::Error::from)?;
-    let result = read(dir, name).and_then(|current| {
-        if current.as_ref() != Some(snapshot) {
-            return Err(Error::Changed(name));
-        }
-        install(dir, name, &data, || {})?;
-        *snapshot = data;
-        sync(dir)?;
-        Ok(())
-    });
-    dir.unlock()?;
-    result
+    install(dir, name, &data, || {})?;
+    *snapshot = data;
+    sync(dir)?;
+    Ok(())
 }
 
 fn read(dir: &File, name: &'static str) -> Result<Option<Document>, Error> {

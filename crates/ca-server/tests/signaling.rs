@@ -2221,3 +2221,73 @@ async fn grouped_webrtc_viewers_choose_their_stream_and_leave_independently() {
     main.stop().await;
     sub.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_revocation_closes_a_viewer_but_recording_off_preserves_playback() {
+    let cam = FakeCamera::start(CameraConfig::default(), clock())
+        .await
+        .unwrap();
+    let Daemon {
+        supervisor: s,
+        demux,
+        stop_tcp,
+        ..
+    } = supervisor();
+    let mut snapshot = json!({"id":1,"type":"stream/reconcile","registry_snapshot":true,
+        "stream_ids":["main"],"definitions":[{"id":1,"stream_id":"main","camera_id":"front",
+        "sources":[ca_testing::source(&cam.url(),json!({}))]}]});
+    result(call(&s, 1, &snapshot).await);
+    ca_webrtc::install_crypto_provider();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut viewer = Viewer::new(socket.local_addr().unwrap(), clock().now()).unwrap();
+    let mut events = subscription(
+        call(
+            &s,
+            2,
+            &json!({"id":2,"type":"webrtc/offer","stream_id":"main",
+        "session_id":"view","sdp":viewer.offer()}),
+        )
+        .await,
+    );
+    drive(
+        &mut viewer,
+        &socket,
+        &mut events,
+        &mut Vec::new(),
+        relay_signaling,
+        |_, v| v.is_connected() && v.packets().len() >= 10,
+    )
+    .await;
+    let before = viewer.packets().len();
+    snapshot["stream_ids"] = json!([]);
+    result(call(&s, 1, &snapshot).await);
+    drive(
+        &mut viewer,
+        &socket,
+        &mut events,
+        &mut Vec::new(),
+        relay_signaling,
+        |_, v| v.packets().len() >= before + 15,
+    )
+    .await;
+    snapshot["definitions"] = json!([]);
+    result(call(&s, 1, &snapshot).await);
+    let mut closed = None;
+    while let Some(event) = events.recv().await {
+        closed = Some(event.payload);
+    }
+    assert_eq!(closed.unwrap()["code"], "stream_deleted");
+    assert!(matches!(
+        call(
+            &s,
+            2,
+            &json!({"id":3,"type":"stream/get","stream_id":"main"})
+        )
+        .await,
+        Outcome::Error(_)
+    ));
+    s.shutdown().await;
+    demux.stop();
+    stop_tcp.cancel();
+    cam.stop().await;
+}

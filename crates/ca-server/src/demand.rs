@@ -15,6 +15,56 @@ use crate::ctl::Client;
 /// A registry that has not loaded yet must never release retained rings.
 type Demand = watch::Receiver<Option<Vec<StreamPut>>>;
 
+/// Keep the registry independent of the supervisor wire format.
+pub(crate) fn registry(
+    store: Option<ca_store::Store>,
+    read_only: bool,
+    limits: ca_supervisor::Limits,
+    sender: watch::Sender<Option<Vec<StreamPut>>>,
+) -> Result<ca_registry::Registry, ca_registry::Error> {
+    let limits = ca_registry::Limits {
+        streams: limits.max_streams,
+        prerecord_ms: limits.recordings.max_prerecord_ms,
+        url_chars: ca_api_types::limits::MAX_URL_CHARS,
+    };
+    ca_registry::Registry::open(store, read_only, limits, move |streams| {
+        sender.send_replace(Some(streams.into_iter().map(definition).collect()));
+    })
+}
+
+/// Only the private control channel receives the authenticated URL.
+fn definition(stream: ca_registry::Demand) -> StreamPut {
+    use ca_api_types::source::{RtspSource, RtspsSource, SourceSpec};
+    let source = if stream.address.starts_with("rtsps:") {
+        SourceSpec::Rtsps(RtspsSource {
+            url: stream.address,
+            backchannel: false,
+            timeout_ms: 10_000,
+            user_agent: None,
+            tls: ca_api_types::source::TlsTrust::default(),
+        })
+    } else {
+        SourceSpec::Rtsp(RtspSource {
+            url: stream.address,
+            backchannel: false,
+            timeout_ms: 10_000,
+            user_agent: None,
+            transport: ca_api_types::source::Transport::default(),
+        })
+    };
+    StreamPut {
+        id: 1,
+        stream_id: stream.stream_id,
+        camera_id: Some(stream.worker_group),
+        sources: vec![source],
+        // Carried locally until replay splits claims from definitions.
+        preload: stream.recording,
+        audio: ca_api_types::stream::AudioMode::default(),
+        orientation: ca_api_types::stream::Orientation::default(),
+        prerecord_ms: stream.prerecord_ms,
+    }
+}
+
 /// Wait for authoritative demand before consuming a control slot. A dropped
 /// registry ends this task without publishing a spurious empty snapshot.
 pub(crate) async fn follow(socket: PathBuf, mut demand: Demand) {
@@ -72,9 +122,13 @@ async fn replay(socket: &Path, mut streams: &[StreamPut]) -> Option<Client> {
         let mut count = streams.len().min(256);
         let command = loop {
             let part = streams.get(..count)?;
-            let ids: Vec<_> = part.iter().map(|stream| &stream.stream_id).collect();
+            let ids: Vec<_> = part
+                .iter()
+                .filter(|s| s.preload)
+                .map(|stream| &stream.stream_id)
+                .collect();
             let request = json!({"id":id,"type":"stream/reconcile","stream_ids":ids,
-                "definitions":part,"more":count < streams.len()});
+                "registry_snapshot":true,"definitions":part,"more":count < streams.len()});
             if request.to_string().len() <= ca_api_types::limits::MAX_MESSAGE_BYTES {
                 break request;
             }
@@ -109,6 +163,27 @@ mod tests {
     use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
     use super::*;
+
+    #[test]
+    fn registry_definitions_preserve_group_window_and_tls_without_printing_credentials() {
+        for protocol in ["rtsp", "rtsps"] {
+            let url = format!("{protocol}://reader:sentinel@cam/hidden");
+            let put = definition(ca_registry::Demand {
+                stream_id: "front.main".into(),
+                worker_group: "front.one".into(),
+                address: url.clone(),
+                recording: true,
+                prerecord_ms: 3000,
+            });
+            assert!(!format!("{put:?}").contains("sentinel"));
+            let expected: StreamPut = serde_json::from_value(json!({
+                "id":1,"stream_id":"front.main","camera_id":"front.one","preload":true,
+                "sources":[{"protocol":protocol,"url":url}],"prerecord_ms":3000
+            }))
+            .unwrap();
+            assert_eq!(put, expected);
+        }
+    }
 
     async fn accept(listener: &UnixListener) -> WebSocketStream<UnixStream> {
         let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
@@ -147,6 +222,8 @@ mod tests {
                 let frame = request(&mut ws, id, true).await;
                 assert!(frame.to_string().len() <= ca_api_types::limits::MAX_MESSAGE_BYTES);
                 assert_eq!(frame["more"], id == 1);
+                assert_eq!(frame["registry_snapshot"], true);
+                assert_eq!(frame["stream_ids"], json!([]));
                 received.extend(
                     serde_json::from_value::<Vec<StreamPut>>(frame["definitions"].clone()).unwrap(),
                 );

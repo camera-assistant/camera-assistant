@@ -53,6 +53,7 @@ ca-mux = { workspace = true, optional = true }
 ca-rtsp = { workspace = true, optional = true }
 ca-sandbox = { workspace = true }
 ca-store = { workspace = true }
+ca-registry = { workspace = true }
 ca-supervisor = { workspace = true }
 ca-webrtc = { workspace = true, optional = true }
 ca-worker = { workspace = true }
