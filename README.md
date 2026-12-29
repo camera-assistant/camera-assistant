@@ -51,6 +51,23 @@ remains separate. `secrets.json` is **unencrypted** and requires mode `0600`.
 Protect backups of the directory accordingly. Each file is flushed and
 atomically replaced independently.
 
+## Camera registry
+
+Core loads camera records from the persistent settings and keeps each camera’s
+username and password together in the secrets file. On a root launch with a
+root-owned data directory, the registry loads existing cameras read-only. To
+allow edits, make the service account the owner of the directory and its files
+and restart the server.
+
+An enabled RTSP camera with recording set to events or continuous requests
+its main stream and, if selected, its substream. Both share one worker and one
+credential pair. An edit replaces that camera’s worker group. Reconnecting
+without edits preserves the group and its pre-roll. Recording off, disabled
+cameras and Matter records create no RTSP demand.
+
+The registry currently exposes edits and change events to core services.
+Client-facing camera commands follow in the API framework step.
+
 ## Build
 
 Open the repository in VS Code and run **Dev Containers: Reopen in Container**. The Linux container runs `mise install --locked` on creation to install the pinned tools and Git hooks. The first setup can take several minutes.

@@ -1,0 +1,258 @@
+use super::*;
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::sync::mpsc;
+
+const LIMITS: Limits = Limits {
+    streams: 2,
+    prerecord_ms: 5000,
+    url_chars: 4096,
+};
+fn input() -> Input {
+    Input {
+        name: "Front".into(),
+        enabled: true,
+        external_ids: BTreeMap::new(),
+        source: Source::Rtsp {
+            main: "rtsp://reader:sentinel%40pw@cam/main".into(),
+            sub: Some("rtsps://cam/sub".into()),
+        },
+        recording: Recording {
+            mode: Mode::Events,
+            streams: vec![Stream::Main],
+            pre_roll: 3,
+        },
+    }
+}
+
+#[test]
+fn recording_edits_restart_only_the_owned_group_and_events_never_include_credentials() {
+    let (tx, rx) = mpsc::channel();
+    let mut registry = Registry::open(None, false, LIMITS, move |d| tx.send(d).unwrap()).unwrap();
+    let mut events = registry.subscribe();
+    let camera = registry.add(Owner::HomeAssistant, input(), None).unwrap();
+    let id = camera.id();
+    let first = rx.recv().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].prerecord_ms, 3000);
+    assert!(first[0].address.contains("reader:sentinel%40pw@"));
+    let answer = serde_json::to_string(&camera).unwrap();
+    assert!(!answer.contains("sentinel") && !answer.contains("reader"));
+    assert!(matches!(
+        registry.update(Owner::Local, id, input(), None),
+        Err(Error::Owner)
+    ));
+    assert!(matches!(
+        registry.remove(Owner::Local, id),
+        Err(Error::Owner)
+    ));
+    assert!(matches!(
+        registry.clear_credentials(Owner::Local, id),
+        Err(Error::Owner)
+    ));
+    let mut recording = input().recording;
+    recording.streams.push(Stream::Sub);
+    registry.set_recording(Owner::Local, id, recording).unwrap();
+    let both = rx.recv().unwrap();
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].stream_id, first[0].stream_id);
+    assert_ne!(both[0].worker_group, first[0].worker_group);
+    assert_eq!(both[0].worker_group, both[1].worker_group);
+    assert!(both[1].address.starts_with("rtsps://reader:sentinel%40pw@"));
+    registry.remove(Owner::HomeAssistant, id).unwrap();
+    assert!(rx.recv().unwrap().is_empty());
+    for kind in ["camera_added", "camera_updated", "camera_removed"] {
+        assert_eq!(
+            serde_json::to_value(events.try_recv().unwrap()).unwrap(),
+            serde_json::json!({"type":kind,"id":id})
+        );
+    }
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn invalid_inputs_do_not_publish_or_leak_secrets() {
+    let mut registry = Registry::open(None, false, LIMITS, |_| panic!()).unwrap();
+    let mut bad = input();
+    bad.source = Source::Rtsp {
+        main: "rtsp://u:sentinel@cam/m".into(),
+        sub: Some("rtsp://u:other@cam/s".into()),
+    };
+    let err = registry.add(Owner::Local, bad, None).err().unwrap();
+    assert!(matches!(err, Error::Conflict));
+    assert!(!format!("{err:?} {err}").contains("sentinel"));
+    let mut bad = input();
+    bad.recording.pre_roll = u32::MAX;
+    assert!(registry.add(Owner::Local, bad, None).is_err());
+    for source in [
+        Source::Matter { node_id: 0 },
+        Source::Rtsp {
+            main: "http://u:sentinel@cam".into(),
+            sub: None,
+        },
+    ] {
+        assert!(
+            registry
+                .add(Owner::Local, Input { source, ..input() }, None)
+                .is_err()
+        );
+    }
+    assert_eq!(registry.cameras().count(), 0);
+}
+
+#[test]
+fn off_disabled_and_matter_have_no_rtsp_demand() {
+    let mut registry = Registry::open(None, false, LIMITS, |d| assert!(d.is_empty())).unwrap();
+    let mut camera = input();
+    camera.recording.mode = Mode::Off;
+    let first = registry.add(Owner::Local, camera, None).unwrap();
+    registry
+        .update(
+            Owner::Local,
+            first.id(),
+            Input {
+                enabled: false,
+                ..input()
+            },
+            None,
+        )
+        .unwrap();
+    registry
+        .add(
+            Owner::Local,
+            Input {
+                source: Source::Matter { node_id: 42 },
+                ..input()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(registry.cameras().count(), 2);
+}
+
+#[test]
+fn failed_configuration_install_keeps_old_credentials_and_read_only_restart_replays_them() {
+    let dir = std::env::temp_dir().join(identifier().unwrap());
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let mut registry =
+        Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, |_| {}).unwrap();
+    let camera = registry.add(Owner::Local, input(), None).unwrap();
+    assert!(
+        !fs::read_to_string(dir.join("config.json"))
+            .unwrap()
+            .contains("sentinel")
+    );
+    assert!(
+        fs::read_to_string(dir.join("secrets.json"))
+            .unwrap()
+            .contains("sentinel@pw")
+    );
+    fs::create_dir(dir.join(".config.json.tmp")).unwrap();
+    let changed = Input {
+        source: Source::Rtsp {
+            main: "rtsp://reader:changed@cam/main".into(),
+            sub: None,
+        },
+        ..input()
+    };
+    assert!(matches!(
+        registry.update(Owner::Local, camera.id(), changed, None),
+        Err(Error::Store(_))
+    ));
+    fs::remove_dir(dir.join(".config.json.tmp")).unwrap();
+    drop(registry);
+    let (tx, rx) = mpsc::channel();
+    let mut loaded = Registry::open(Some(Store::open(&dir).unwrap()), true, LIMITS, move |v| {
+        tx.send(v).unwrap()
+    })
+    .unwrap();
+    assert!(rx.recv().unwrap()[0].address.contains("sentinel%40pw"));
+    assert!(matches!(
+        loaded.remove(Owner::Local, camera.id()),
+        Err(Error::ReadOnly)
+    ));
+    let mut writable =
+        Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, |_| {}).unwrap();
+    writable
+        .clear_credentials(Owner::Local, camera.id())
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("secrets.json")).unwrap(),
+        r#"{"cameras":{}}"#
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn changing_an_endpoint_never_forwards_a_saved_password() {
+    let (tx, rx) = mpsc::channel();
+    let mut registry = Registry::open(None, false, LIMITS, move |d| tx.send(d).unwrap()).unwrap();
+    let id = registry.add(Owner::Local, input(), None).unwrap().id;
+    let _initial = rx.recv().unwrap();
+    let replacement = |host: &str| Input {
+        source: Source::Rtsp {
+            main: format!("rtsp://{host}/new"),
+            sub: None,
+        },
+        ..input()
+    };
+    assert!(matches!(
+        registry.update(Owner::Local, &id, replacement("other"), None),
+        Err(Error::NewEndpoint)
+    ));
+    assert!(rx.try_recv().is_err());
+    registry
+        .update(Owner::Local, &id, replacement("cam"), None)
+        .unwrap();
+    assert!(rx.recv().unwrap()[0].address.contains("sentinel%40pw"));
+    registry
+        .update(
+            Owner::Local,
+            &id,
+            replacement("other"),
+            Some(Credentials::new("u".into(), "new".into())),
+        )
+        .unwrap();
+    assert_eq!(rx.recv().unwrap()[0].address, "rtsp://u:new@other/new");
+}
+
+#[test]
+fn an_edit_preserves_the_other_camera_and_invalid_changes_publish_nothing() {
+    let (tx, rx) = mpsc::channel();
+    let mut registry = Registry::open(None, false, LIMITS, move |d| tx.send(d).unwrap()).unwrap();
+    let first = registry.add(Owner::Local, input(), None).unwrap();
+    let _initial = rx.recv().unwrap();
+    let second = registry
+        .add(
+            Owner::Local,
+            Input {
+                source: Source::Rtsp {
+                    main: "rtsp://second/main".into(),
+                    sub: None,
+                },
+                ..input()
+            },
+            None,
+        )
+        .unwrap();
+    let both = rx.recv().unwrap();
+    let mut recording = input().recording;
+    recording.streams.push(Stream::Sub);
+    for camera in [&first, &second] {
+        assert!(matches!(
+            registry.set_recording(Owner::Local, camera.id(), recording.clone()),
+            Err(Error::Invalid)
+        ));
+    }
+    assert!(rx.try_recv().is_err());
+    registry.remove(Owner::Local, first.id()).unwrap();
+    let remaining = rx.recv().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].worker_group,
+        both.iter()
+            .find(|s| s.stream_id.starts_with(second.id()))
+            .unwrap()
+            .worker_group
+    );
+}

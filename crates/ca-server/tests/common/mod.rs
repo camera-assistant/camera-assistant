@@ -234,6 +234,11 @@ impl Daemon {
         rustix::process::Pid::from_child(&self.child)
     }
 
+    /// Lines already consumed by readiness waits.
+    pub(crate) fn startup_logs(&self) -> &[String] {
+        &self.seen
+    }
+
     /// Startup events from the two runtimes can arrive in either order.
     pub(crate) fn first(&mut self, needle: &str) -> String {
         self.seen
