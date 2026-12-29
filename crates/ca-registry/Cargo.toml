@@ -19,6 +19,7 @@ disallowed_methods = "allow"
 
 [dependencies]
 ca-store = { workspace = true }
+ca-tls = { workspace = true }
 getrandom = { workspace = true }
 percent-encoding = { workspace = true }
 serde = { workspace = true }

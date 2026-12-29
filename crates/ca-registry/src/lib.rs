@@ -198,6 +198,9 @@ fn parse(address: &str) -> Result<SourceUrl, Error> {
     {
         return Err(Error::Invalid);
     }
+    if url.scheme() == "rtsps" {
+        ca_tls::TlsTarget::new(url.host(), ca_tls::Trust::Roots).map_err(|_| Error::Invalid)?;
+    }
     Ok(url)
 }
 
@@ -342,14 +345,8 @@ impl Registry {
         )?;
         let mut secrets: Secrets = load(store.as_ref().and_then(|s| s.secrets().get("cameras")))?;
         let demand = snapshot(&records, &secrets, limits)?;
-        let referenced: BTreeSet<_> = records.values().map(|r| &r.revision).collect();
-        let count = secrets.len();
-        secrets.retain(|key, _| referenced.contains(key));
-        if secrets.len() != count
-            && !read_only
-            && let Some(store) = &mut store
-        {
-            write_secrets(store, &secrets)?;
+        if !read_only {
+            cleanup(&records, &mut secrets, store.as_mut(), true);
         }
         if read_only {
             tracing::warn!("camera registry is read-only because the data directory is root-owned");
@@ -505,7 +502,7 @@ impl Registry {
             return Err(Error::ReadOnly);
         }
         let mut records = self.records.clone();
-        let old = records.remove(id);
+        records.remove(id);
         let mut secrets = self.secrets.clone();
         if let Some(record) = record {
             if let Some(pair) = credentials {
@@ -535,14 +532,12 @@ impl Registry {
                 durability = Some(err);
             }
         }
-        if let Some(old) = old
-            && secrets.remove(&old.revision).is_some()
-            && durability.is_none()
-            && let Some(store) = &mut self.store
-            && write_secrets(store, &secrets).is_err()
-        {
-            tracing::warn!("obsolete camera credentials pending cleanup");
-        }
+        cleanup(
+            &records,
+            &mut secrets,
+            self.store.as_mut(),
+            durability.is_none(),
+        );
         self.records = records;
         self.secrets = secrets;
         (self.publish)(demand);
@@ -550,6 +545,33 @@ impl Registry {
         tracing::info!(camera_id = id, "camera registry changed");
         durability.map_or(Ok(()), |err| Err(err.into()))
     }
+}
+
+/// Only a durable configuration authorizes retiring older generations.
+/// Keep them in memory on failure so a later credential edit stages them too.
+fn cleanup(records: &Records, secrets: &mut Secrets, store: Option<&mut Store>, durable: bool) {
+    if !durable {
+        return;
+    }
+    let referenced: BTreeSet<_> = records.values().map(|r| &r.revision).collect();
+    if secrets.keys().all(|key| referenced.contains(key)) {
+        return;
+    }
+    let mut retained = secrets.clone();
+    retained.retain(|key, _| referenced.contains(key));
+    // On reopening, the previous process may have exited after rename but
+    // before directory sync. Confirm it before replacing the secrets file.
+    if let Some(store) = store
+        && store
+            .sync_directory()
+            .map_err(Error::from)
+            .and_then(|()| write_secrets(store, &retained))
+            .is_err()
+    {
+        tracing::warn!("obsolete camera credentials pending cleanup");
+        return;
+    }
+    *secrets = retained;
 }
 
 fn write_secrets(store: &mut Store, secrets: &Secrets) -> Result<(), Error> {

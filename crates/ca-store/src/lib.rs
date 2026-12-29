@@ -140,6 +140,13 @@ impl Store {
         &self.secrets
     }
 
+    /// Confirm pending renames before retiring data an older configuration
+    /// might still need after a crash.
+    pub fn sync_directory(&self) -> Result<(), Error> {
+        self.directory.sync_all()?;
+        Ok(())
+    }
+
     /// Replace the current settings without changing the schema version.
     pub fn save_settings(&mut self, settings: Document) -> Result<(), Error> {
         let mut config = self.config.clone();

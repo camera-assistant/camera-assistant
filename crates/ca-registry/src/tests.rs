@@ -256,3 +256,89 @@ fn an_edit_preserves_the_other_camera_and_invalid_changes_publish_nothing() {
             .worker_group
     );
 }
+
+#[test]
+fn invalid_tls_host_never_reaches_disk_or_demand() {
+    let dir = std::env::temp_dir().join(identifier().unwrap());
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut registry = Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, move |d| {
+        tx.send(d).unwrap()
+    })
+    .unwrap();
+    assert!(rx.recv().unwrap().is_empty());
+    let mut bad = input();
+    bad.source = Source::Rtsp {
+        main: "rtsp://reader:sentinel@cam/main".into(),
+        sub: Some("rtsps://a!b/".into()),
+    };
+    assert!(matches!(
+        registry.add(Owner::Local, bad, None),
+        Err(Error::Invalid)
+    ));
+    assert!(rx.try_recv().is_err());
+    let stored = Store::open(&dir).unwrap();
+    assert!(stored.secrets().is_empty());
+    assert!(stored.config()["settings"].get("cameras").is_none());
+    for address in ["rtsps://cam.local/", "rtsps://[::1]/"] {
+        assert!(parse(address).is_ok());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn uncertain_config_keeps_old_credentials_through_the_next_staging_write() {
+    let dir = std::env::temp_dir().join(identifier().unwrap());
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let mut registry =
+        Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, |_| {}).unwrap();
+    registry.add(Owner::Local, input(), None).unwrap();
+    // The visible configuration removed the camera, but sync failed.
+    cleanup(
+        &Records::new(),
+        &mut registry.secrets,
+        registry.store.as_mut(),
+        false,
+    );
+    registry.secrets.insert(
+        identifier().unwrap(),
+        Credentials::new("u".into(), "next".into()),
+    );
+    write_secrets(registry.store.as_mut().unwrap(), &registry.secrets).unwrap();
+    // Recovery with the previous configuration still has its password.
+    let loaded = Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, |d| {
+        assert!(d[0].address.contains("sentinel%40pw"));
+    })
+    .unwrap();
+    assert_eq!(loaded.secrets.len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cleanup_failure_preserves_active_demand_and_retries_on_the_next_edit() {
+    let dir = std::env::temp_dir().join(identifier().unwrap());
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let mut registry =
+        Registry::open(Some(Store::open(&dir).unwrap()), false, LIMITS, |_| {}).unwrap();
+    let camera = registry.add(Owner::Local, input(), None).unwrap();
+    let mut store = registry.store.take().unwrap();
+    registry.secrets.insert(
+        identifier().unwrap(),
+        Credentials::new("u".into(), "unused".into()),
+    );
+    write_secrets(&mut store, &registry.secrets).unwrap();
+    // Prevent the cleanup write after the store has opened successfully.
+    let staging = dir.join(".secrets.json.tmp");
+    fs::create_dir(&staging).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut loaded =
+        Registry::open(Some(store), false, LIMITS, move |d| tx.send(d).unwrap()).unwrap();
+    assert!(rx.recv().unwrap()[0].address.contains("sentinel%40pw"));
+    fs::remove_dir(staging).unwrap();
+    loaded
+        .set_recording(Owner::Local, camera.id(), input().recording)
+        .unwrap();
+    let stored = Store::open(&dir).unwrap();
+    assert_eq!(stored.secrets()["cameras"].as_object().unwrap().len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
