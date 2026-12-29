@@ -411,6 +411,43 @@
         "message"
       ]
     },
+    "Login": {
+      "description": "Credentials are never printable or serializable.",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "password": {
+              "type": "string"
+            },
+            "username": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "username",
+            "password"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "token": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "token"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false
+        }
+      ]
+    },
     "Mode": {
       "type": "string",
       "enum": [
@@ -421,6 +458,28 @@
     },
     "Output": {
       "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "token": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "token"
+          ]
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TokenInfo"
+          }
+        },
         {
           "$ref": "#/$defs/ServerInfo"
         },
@@ -528,6 +587,93 @@
         }
       },
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "$ref": "#/$defs/Login"
+            },
+            "command": {
+              "type": "string",
+              "const": "auth/login"
+            }
+          },
+          "required": [
+            "command",
+            "args"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "object",
+              "properties": {
+                "home_assistant": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "name"
+              ]
+            },
+            "command": {
+              "type": "string",
+              "const": "auth/token_create"
+            }
+          },
+          "required": [
+            "command",
+            "args"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "object",
+              "additionalProperties": false
+            },
+            "command": {
+              "type": "string",
+              "const": "auth/tokens_list"
+            }
+          },
+          "required": [
+            "command",
+            "args"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "id"
+              ]
+            },
+            "command": {
+              "type": "string",
+              "const": "auth/token_revoke"
+            }
+          },
+          "required": [
+            "command",
+            "args"
+          ]
+        },
         {
           "type": "object",
           "properties": {
@@ -736,6 +882,25 @@
       "enum": [
         "main",
         "sub"
+      ]
+    },
+    "TokenInfo": {
+      "type": "object",
+      "properties": {
+        "home_assistant": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "home_assistant"
       ]
     }
   }

@@ -35,6 +35,18 @@ pub struct Request {
 #[derive(JsonSchema, Deserialize)]
 #[serde(tag = "command", content = "args", deny_unknown_fields)]
 pub enum Command {
+    #[serde(rename = "auth/login")]
+    Login(Login),
+    #[serde(rename = "auth/token_create")]
+    CreateToken {
+        name: String,
+        #[serde(default)]
+        home_assistant: bool,
+    },
+    #[serde(rename = "auth/tokens_list")]
+    ListTokens {},
+    #[serde(rename = "auth/token_revoke")]
+    RevokeToken { id: String },
     #[serde(rename = "server/info")]
     Info {},
     #[serde(rename = "subscribe_events")]
@@ -109,6 +121,8 @@ pub enum Reply {
 #[derive(JsonSchema, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Output {
+    Token { id: String, token: String },
+    Tokens(Vec<TokenInfo>),
     Info(ServerInfo),
     List(Vec<Camera>),
     Camera(Camera),
@@ -133,4 +147,20 @@ impl From<ca_registry::Event> for Event {
             E::CameraRemoved(id) => Self::CameraRemoved { id },
         }
     }
+}
+
+/// Credentials are never printable or serializable.
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Login {
+    Password { username: String, password: String },
+    Token { token: String },
+    Ingress {},
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TokenInfo {
+    pub id: String,
+    pub name: String,
+    pub home_assistant: bool,
 }

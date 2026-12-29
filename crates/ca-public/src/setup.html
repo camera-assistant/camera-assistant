@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Set up Camera Assistant</title>
+<main>
+  <h1>Create your administrator account</h1>
+  <p>Use a new password for Camera Assistant. Keep your Home Assistant password separate.</p>
+  <form method="post">
+    <input type="hidden" name="nonce" value="{{nonce}}">
+    <p><label>Username <input name="username" autocomplete="username" required maxlength="128"></label></p>
+    <p><label>Password (12 to 1024 UTF-8 bytes) <input type="password" name="password" autocomplete="new-password" required></label></p>
+    <button>Create administrator</button>
+  </form>
+</main>
+</html>

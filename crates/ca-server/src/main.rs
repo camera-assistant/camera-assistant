@@ -522,9 +522,16 @@ fn run_core(
         ca_supervisor::helpers::Commands::new(),
         move || {
             let (api, retained) = match public.zip(info) {
-                Some((listener, hello)) => {
-                    (Some(ca_public::prepare(listener, hello, registry)?), None)
-                }
+                Some((listener, hello)) => (
+                    Some(ca_public::prepare(
+                        listener,
+                        hello,
+                        registry,
+                        settings.ingress_peer,
+                        settings.ingress_origin,
+                    )?),
+                    None,
+                ),
                 None => (None, Some(registry)),
             };
             Ok(async move {

@@ -6,21 +6,69 @@ It serves plain HTTP and WebSocket. Keep it on a trusted interface.
 Core retains a random server ID in `config.json` under `settings.server_id`
 when a data directory is configured. Stateless core launches generate a fresh ID.
 
-Until sign-in ships in foundation step 6, clients can only read server information
-and check `GET /health`. Health returns 200 while the core loop responds, even if
-a camera is down. The router reserves `/media/*` and the web interface on the
-same port. These paths return 401 to anonymous clients. Their content comes
-with playback and the frontend. There is no identity header or launch flag that
-enables privileged commands.
+## First start and access
+
+Open `/setup` from a browser on the server using a loopback address or through
+trusted Supervisor ingress. Choose a username and a Camera Assistant password
+of 12 to 1024 bytes. Setup closes after the first account is saved. Core stores
+the salted Argon2id hash under `settings.users` in `config.json`. A missing,
+null or empty user map leaves setup available. With the public listener
+enabled, malformed account records or hashes outside the setup Argon2id
+profile stop startup so the operator can restore the original data. All Preview
+users are administrators. Never enter Home Assistant credentials here.
+
+If setup reports that the administrator is active but storage is unconfirmed,
+try signing in with the submitted credentials. Check again after restart.
+Restore configuration and secrets together. Core rejects inconsistent token
+IDs and duplicate token digests so each listed token can be revoked by its ID.
+
+Setup and token edits require a private data directory and files owned by
+the service user. With read-only storage, existing accounts and tokens still
+work. Without storage, clients can still read the greeting and `GET /health`.
+Health returns 200 while the core loop responds, even if a camera is down.
+
+To trust Home Assistant Supervisor, set `--ingress-peer`, `CA_INGRESS_PEER`
+or TOML `ingress_peer` to its exact IP address. Only that TCP peer can assert
+a user via `X-Remote-User-Id`. Forwarded addresses never establish trust.
+Use a dedicated peer that strips client-supplied identity headers. Never
+expose loopback setup through a reverse proxy. Use TLS termination before
+sending credentials over a network.
+
+For ingress WebSocket login, also set `--ingress-origin`, `CA_INGRESS_ORIGIN`
+or TOML `ingress_origin` to the exact origin shown by the Home Assistant
+browser, such as `https://ha.example:8123`. Use the scheme and host with
+any non-default port, without a trailing slash or path. The upgrade must
+carry exactly one matching `Origin` header. Without this setting, ingress
+WebSocket login is disabled. Password and token login remain available.
+
+HTTP clients can use `Authorization: Bearer <token>`. The reserved web and
+media routes return 401 without authentication and 404 until their content
+ships. A player can also GET a signed `/media/` URL for one minute. The
+HMAC-SHA256 covers the exact encoded path followed by the eight-byte
+big-endian Unix expiry. The signing key lives in `secrets.json`. Keep signed
+URLs out of logs. Supply an encoded path without dot segments, raw spaces,
+a query or a fragment. The signer rejects paths that a browser would rewrite.
 
 ## WebSocket
 
 Connect at `/ws`. The first text frame carries `server_id`, `server_version`,
 `schema_version` and `min_supported_schema_version`. Send JSON text frames
-of at most 64 KiB, one command per frame.
+of at most 64 KiB, one command per frame. Send `auth/login` first. A failed
+login or any other first command closes the connection after the error reply.
+Complete sign-in within 15 seconds of the greeting. Ping and pong frames
+do not extend the deadline. Password checks wait for a single hashing slot
+within this deadline. Wait for a successful reply before sending further
+commands.
+
+Choose exactly one login method. Password attempts across all sockets
+share a rolling 60-second window. Core admits up to five per TCP peer,
+or 15 for the configured Supervisor peer, with a global maximum of 30.
+Both successful and failed attempts count. Excess attempts receive
+`unauthorized` before entering the hashing queue. Wait a minute before
+retrying. Token and trusted ingress login remain available.
 
 ```json
-{"message_id":"7","command":"server/info","args":{}}
+{"message_id":"1","command":"auth/login","args":{"token":"<your token>"}}
 ```
 
 Each command gets one reply with the same `message_id` and either `result` or
@@ -30,6 +78,10 @@ the fixed error codes. Clients should branch on the code and treat details as te
 
 | Command | Arguments | Result |
 | --- | --- | --- |
+| `auth/login` | `username` and `password`, `token`, or an empty object through trusted ingress | Empty object |
+| `auth/token_create` | `name`, optional `home_assistant` boolean | `id` and one-time disclosure of `token` |
+| `auth/tokens_list` | Empty object | List of IDs, names and Home Assistant flags |
+| `auth/token_revoke` | `id` | Empty object, closes sessions using the token |
 | `server/info` | Empty object | Same information as the greeting |
 | `subscribe_events` | Empty object | Empty object, then camera events |
 | `cameras/list` | Empty object | Camera records without credentials |
@@ -38,6 +90,23 @@ the fixed error codes. Clients should branch on the code and treat details as te
 | `cameras/update` | `id` and either a replacement `camera` with optional `credentials`, a `recording` policy, or `clear_credentials: "yes"` | Updated camera on replacement, otherwise an empty object |
 | `cameras/remove` | `id` | Empty object |
 | `logs/get` | Empty object | Up to 256 recent core log entries, oldest first |
+
+For the Home Assistant integration, create a token manually with
+`home_assistant: true` so its cameras have Home Assistant ownership. Copy
+the token into the integration when issued. Core stores only a SHA-256
+digest and metadata in `secrets.json`. Up to 128 tokens can remain active
+until revoked.
+
+A storage error or lost reply can leave a token change in effect. Before
+retrying, reconnect if necessary and check `auth/tokens_list`. Revoke any
+new token whose secret you did not receive. Use a distinct name for each
+creation so you can identify it. If storage reported a failure, check
+again after restart because the change may not have reached disk.
+
+Every Preview token grants administrator access, including permission to
+issue and revoke other tokens. The Home Assistant flag selects camera
+ownership only. Revoking a token closes its sessions. Tokens created through
+those sessions remain valid until individually revoked.
 
 For Matter cameras, `streams.node_id` is a decimal string from `"1"` through
 `"18446744073709551615"`. Send digits without a sign or leading zeros. Keep
@@ -63,7 +132,11 @@ state after changes and supervisor restarts.
 
 ## Compatibility and generation
 
-The schema starts at 1. Raise `schema_version` for a change that would break
+Version 1 is the unreleased Preview contract. It requires login immediately
+after the greeting. Clients built against the earlier anonymous prototype
+must update before connecting.
+
+After release, raise `schema_version` for a change that would break
 an older client, including removal or incompatible changes to commands, fields
 or events. Adding an optional field leaves it unchanged. Raise
 `min_supported_schema_version` only when dropping support for older clients.

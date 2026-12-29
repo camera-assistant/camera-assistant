@@ -414,6 +414,20 @@ impl Registry {
         })
     }
 
+    /// Core services share a single pair of snapshots so an auth edit
+    /// cannot overwrite a newer camera record or credential generation.
+    pub fn store(&self) -> Option<&Store> {
+        self.store.as_ref()
+    }
+
+    pub fn writable_store(&mut self) -> Option<&mut Store> {
+        if self.read_only {
+            None
+        } else {
+            self.store.as_mut()
+        }
+    }
+
     pub fn cameras(&self) -> impl Iterator<Item = Camera> + '_ {
         self.records.iter().map(|(id, r)| r.public(id))
     }

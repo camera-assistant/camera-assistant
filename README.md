@@ -31,7 +31,7 @@ The plan and the open tasks are in the [backlog](https://github.com/camera-assis
 
 The server's media layer is built on the code of [rocko](https://github.com/edenhaus/rocko). [docs/media-daemon.md](docs/media-daemon.md) describes the media daemon that its crates make up and how to try it.
 
-The control API runs only on the private Unix socket. Enable the separate [public API](docs/public-api.md) with `--api-listen 127.0.0.1:18557` or `CA_API_LISTEN`. Until sign-in is available, it exposes only server information and `/health`.
+The control API runs only on the private Unix socket. Enable the separate [public API](docs/public-api.md) with `--api-listen 127.0.0.1:18557` or `CA_API_LISTEN`. With a writable `--data-dir`, open `http://127.0.0.1:18557/setup` on the server to create the first administrator. The health probe and WebSocket greeting remain public.
 
 Send SIGTERM or SIGINT to the main process for a graceful shutdown. Allow at least 15 seconds before the container runtime forces a stop. Main gives core services up to 6 seconds and the media supervisor up to 8 seconds within a shared 12-second deadline. It reserves additional time to collect forced exits and orphaned workers. See the [recovery tests and small-host measurement procedure](docs/process-recovery.md).
 

@@ -18,6 +18,11 @@ unsafe_code = "forbid"
 disallowed_methods = "allow"
 
 [dependencies]
+argon2 = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+url = { workspace = true }
 axum = { workspace = true }
 ca-core = { workspace = true }
 ca-registry = { workspace = true }
@@ -35,4 +40,5 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }
