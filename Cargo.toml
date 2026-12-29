@@ -144,6 +144,8 @@ h264-reader = { version = "0.9", default-features = false }
 # OS entropy source. 0.3 as the rand 0.9 of sctp-proto and tungstenite; dimpl's rand 0.10 brings
 # 0.4 beside it.
 getrandom = { version = "0.4", default-features = false }
+# Argon2id password hashing and PHC encodings for local administrators.
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 # STUN MESSAGE-INTEGRITY (RFC 8489 §14.5) in the supervisor's demux and in str0m's crypto provider,
 # and SHA-1 of a remote's DTLS certificate fingerprint (RFC 8122 §5) there; hmac as dimpl's. HMAC
 # 0.13 takes digest 0.11, so sha1 0.11 sits beside the 0.10 of axum and tungstenite (the WebSocket

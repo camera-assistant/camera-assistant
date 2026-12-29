@@ -143,6 +143,10 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "CA_API_LISTEN", value_name = "ADDR")]
     pub(crate) api_listen: Option<SocketAddr>,
 
+    /// Trust Supervisor user headers only from this exact IP address.
+    #[arg(long, env = "CA_INGRESS_PEER", value_name = "IP")]
+    pub(crate) ingress_peer: Option<std::net::IpAddr>,
+
     /// Persistent settings and secrets.
     /// Must exist, belong to the starting uid
     /// (or, started as root, to `--user`) and give the group and others no

@@ -1,7 +1,11 @@
 //! Public JSON API in core services. Depends on the registry, never worker
 //! processes or the supervisor protocol. HTTP/1.1 and WebSocket framing
 //! (RFC 9112 and RFC 6455) are handled by hyper and axum.
+mod auth;
+mod http;
 mod logs;
+pub use auth::MediaKey;
+use auth::{Auth, Principal};
 mod protocol;
 pub use logs::Logs;
 pub use protocol::*;
@@ -74,18 +78,23 @@ impl ServerInfo {
 struct Services {
     info: ServerInfo,
     registry: Arc<Mutex<Registry>>,
-    // Only the authentication service may supply an identity. Until step 6
-    // production connections always start and stay anonymous.
-    identity: Option<Owner>,
+    auth: Arc<Auth>,
+    identity: Option<Principal>,
+    ingress: bool,
 }
 
 /// Register the bound socket on the core runtime before signaling readiness.
 pub fn prepare(
     listener: std::net::TcpListener,
     info: ServerInfo,
-    registry: Registry,
+    mut registry: Registry,
+    ingress_peer: Option<std::net::IpAddr>,
 ) -> std::io::Result<impl Future<Output = ()>> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
+    let auth = Arc::new(
+        Auth::load(&mut registry, ingress_peer)
+            .map_err(|_| std::io::Error::other("cannot initialize authentication storage"))?,
+    );
     tracing::info!(address=%listener.local_addr()?,"public API listening");
     Ok(accept(
         listener,
@@ -93,6 +102,8 @@ pub fn prepare(
             info,
             registry: Arc::new(Mutex::new(registry)),
             identity: None,
+            auth,
+            ingress: false,
         },
     ))
 }
@@ -112,27 +123,39 @@ async fn accept(listener: tokio::net::TcpListener, services: Services) {
         .route("/health", get(|| async { StatusCode::OK }))
         .route(
             "/ws",
-            get(move |ws: WebSocketUpgrade, State(s): State<Services>| {
-                let permit = sessions.clone().try_acquire_owned();
-                async move {
-                    let permit = permit.map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-                    Ok::<_, StatusCode>(
-                        ws.max_frame_size(65536).max_message_size(65536).on_upgrade(
-                            move |socket| async move {
-                                let _permit = permit;
-                                session(socket, s).await;
-                            },
-                        ),
-                    )
-                }
-            }),
+            get(
+                move |ws: WebSocketUpgrade,
+                      State(mut s): State<Services>,
+                      axum::Extension(peer): axum::Extension<std::net::IpAddr>,
+                      headers: axum::http::HeaderMap| {
+                    s.ingress = http::ingress(&s, peer, &headers);
+                    let permit = sessions.clone().try_acquire_owned();
+                    async move {
+                        let permit = permit.map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+                        Ok::<_, StatusCode>(
+                            ws.max_frame_size(65536).max_message_size(65536).on_upgrade(
+                                move |socket| async move {
+                                    let _permit = permit;
+                                    session(socket, s).await;
+                                },
+                            ),
+                        )
+                    }
+                },
+            ),
         )
-        .route("/media/{*path}", get(protected))
-        .fallback(protected)
+        .route(
+            "/setup",
+            get(http::page)
+                .post(http::create)
+                .layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route("/media/{*path}", get(http::protected))
+        .fallback(http::protected)
         .with_state(services);
     loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
+        let (stream, peer) = match listener.accept().await {
+            Ok(pair) => pair,
             Err(error) => {
                 warn_accept_error(&error);
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -142,7 +165,7 @@ async fn accept(listener: tokio::net::TcpListener, services: Services) {
         let Ok(permit) = http.clone().try_acquire_owned() else {
             continue;
         };
-        let app = app.clone();
+        let app = app.clone().layer(axum::Extension(peer.ip()));
         spawn_named("public.http", async move {
             let _http_permit = permit;
             let connection = hyper::server::conn::http1::Builder::new()
@@ -153,14 +176,6 @@ async fn accept(listener: tokio::net::TcpListener, services: Services) {
                 .with_upgrades();
             let _ = timeout(Duration::from_secs(10), connection).await;
         });
-    }
-}
-
-async fn protected(State(s): State<Services>) -> StatusCode {
-    if s.identity.is_none() {
-        StatusCode::UNAUTHORIZED
-    } else {
-        StatusCode::NOT_FOUND
     }
 }
 
@@ -178,17 +193,32 @@ async fn send(socket: &mut WebSocket, value: &impl serde::Serialize) -> bool {
 
 type Subscription = broadcast::Receiver<ca_registry::Event>;
 
-async fn session(mut socket: WebSocket, s: Services) {
+async fn session(mut socket: WebSocket, mut s: Services) {
     if !send(&mut socket, &s.info).await {
         return;
     }
     let mut events: Option<Subscription> = None;
+    let mut active = s.auth.active.subscribe();
     loop {
+        if s.identity
+            .as_ref()
+            .and_then(|p| p.token.as_ref())
+            .is_some_and(|id| !active.borrow_and_update().contains(id))
+        {
+            let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
+            break;
+        }
         tokio::select! {
+            biased;
+            _ = active.changed() => continue,
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Text(text))) => {
-                    let reply = dispatch(&s, &text, &mut events).await;
+                    let reply = dispatch(&mut s, &text, &mut events).await;
                     if !send(&mut socket, &reply).await {
+                        break;
+                    }
+                    if s.identity.is_none() {
+                        let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
                         break;
                     }
                 }
@@ -217,7 +247,7 @@ async fn session(mut socket: WebSocket, s: Services) {
     }
 }
 
-async fn dispatch(s: &Services, text: &str, events: &mut Option<Subscription>) -> Reply {
+async fn dispatch(s: &mut Services, text: &str, events: &mut Option<Subscription>) -> Reply {
     #[derive(serde::Deserialize)]
     struct Envelope {
         message_id: String,
@@ -242,22 +272,86 @@ async fn dispatch(s: &Services, text: &str, events: &mut Option<Subscription>) -
         message_id: message_id.clone(),
         result,
     };
+    let failure = |error_code| Reply::Failure {
+        message_id: message_id.clone(),
+        details: match error_code {
+            Code::ReadOnly => "A service-owned data directory and files are required",
+            Code::Unauthorized => "Authentication required",
+            Code::NotFound => "Token not found",
+            Code::InvalidRequest => "Invalid command or arguments",
+            _ => "Authentication service unavailable",
+        }
+        .into(),
+        error_code,
+    };
+    if s.identity.is_none() {
+        let Command::Login(login) = request.command else {
+            return failure(Code::Unauthorized);
+        };
+        let registry = s.registry.clone();
+        let ingress = s.ingress;
+        let permit = if matches!(login, Login::Password { .. }) {
+            let Ok(permit) = s.auth.passwords.clone().try_acquire_owned() else {
+                return failure(Code::Unauthorized);
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let result = spawn_blocking_named("auth.login", move || {
+            let _permit = permit;
+            let registry = registry.lock().map_err(|_| Code::InternalError)?;
+            auth::login(registry, login, ingress)
+        })
+        .await
+        .unwrap_or(Err(Code::InternalError));
+        return match result {
+            Ok(identity) => {
+                s.identity = Some(identity);
+                success(Output::Done {})
+            }
+            Err(code) => failure(code),
+        };
+    }
+    let Some(principal) = s.identity.as_ref() else {
+        return failure(Code::Unauthorized);
+    };
+    if matches!(request.command, Command::Login(_)) {
+        return failure(Code::InvalidRequest);
+    }
+    if matches!(
+        request.command,
+        Command::CreateToken { .. } | Command::ListTokens {} | Command::RevokeToken { .. }
+    ) {
+        let registry = s.registry.clone();
+        let auth = s.auth.clone();
+        let token = principal.token.clone();
+        let result = spawn_blocking_named("auth.manage", move || {
+            let mut registry = registry.lock().map_err(|_| Code::InternalError)?;
+            if token.is_some_and(|id| !auth.active.borrow().contains(&id)) {
+                return Err(Code::Unauthorized);
+            }
+            auth.manage(&mut registry, request.command)
+        })
+        .await
+        .unwrap_or(Err(Code::InternalError));
+        return result.map_or_else(failure, success);
+    }
+    let actor = principal.actor;
     if matches!(request.command, Command::Info {}) {
         return success(Output::Info(s.info.clone()));
     }
-    let Some(actor) = s.identity else {
-        return Reply::Failure {
-            message_id,
-            error_code: Code::Unauthorized,
-            details: "Authentication required".into(),
-        };
-    };
     if matches!(request.command, Command::Logs {}) {
         return success(Output::Logs(Logs::recent()));
     }
     let registry = s.registry.clone();
+    let token = principal.token.clone();
+    let auth = s.auth.clone();
     let response = spawn_blocking_named("public.registry", move || {
         let mut registry = registry.lock().ok()?;
+        if token.is_some_and(|id| !auth.active.borrow().contains(&id)) {
+            return Some((Err(Error::Owner), None));
+        }
         if matches!(request.command, Command::Subscribe {}) {
             return Some((Ok(Output::Done {}), Some(registry.subscribe())));
         }

@@ -7,7 +7,7 @@
 //! location before `panic = "abort"` ends the process.
 //!
 //! The crates that log through the `log` facade instead of `tracing`
-//! (dimpl, sctp-proto, mpeg2ts-reader, symphonia, tungstenite) reach the
+//! (dimpl, sctp-proto, mpeg2ts-reader, symphonia) reach the
 //! same subscriber through tracing-log, under the same filter, each call
 //! site throttled like the daemon's own repeating media-path conditions.
 //!
@@ -79,7 +79,9 @@ impl Bridge {
 
 impl log::Log for Bridge {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        self.tracer.enabled(metadata)
+        // Frame and handshake traces can include passwords, bearer
+        // tokens or signed request targets before application redaction.
+        !metadata.target().starts_with("tungstenite") && self.tracer.enabled(metadata)
     }
 
     /// Forwards `record` when the filter takes it and its call site's
@@ -315,7 +317,7 @@ mod tests {
         let bridge = Bridge::new(clock());
         let filtered = subscriber(
             LogFormat::Text,
-            EnvFilter::new("info,retina=error"),
+            EnvFilter::new("trace,retina=error"),
             std::io::sink,
             clock(),
         );
@@ -323,6 +325,7 @@ mod tests {
             assert!(!bridge.enabled(&metadata(Level::Warn, "retina::client")));
             assert!(bridge.enabled(&metadata(Level::Error, "retina::client")));
             assert!(bridge.enabled(&metadata(Level::Warn, "sctp_proto")));
+            assert!(!bridge.enabled(&metadata(Level::Trace, "tungstenite::protocol")));
         });
         let logs = capture_logs(|| {
             log_at(&bridge, Level::Debug, 312, "below the level");

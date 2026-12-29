@@ -237,6 +237,8 @@ fn rust_log_filter(value: Option<&OsStr>) -> Result<Option<String>, IgnoredRustL
 pub(crate) struct Settings {
     /// Optional public listener.
     pub(crate) api_listen: Option<SocketAddr>,
+    /// Trusted Supervisor ingress source, disabled by default.
+    pub(crate) ingress_peer: Option<std::net::IpAddr>,
     /// Optional persistent state.
     pub(crate) data_dir: Option<PathBuf>,
     /// For `ca-sandbox`.
@@ -305,6 +307,8 @@ struct FileConfig {
     data_dir: Option<PathBuf>,
     /// Optional public HTTP socket.
     api_listen: Option<SocketAddr>,
+    /// Trusted Supervisor ingress source.
+    ingress_peer: Option<std::net::IpAddr>,
     /// `[webrtc]`.
     #[serde(default)]
     webrtc: WebrtcFile,
@@ -862,6 +866,17 @@ impl fmt::Display for DisplayPath {
 }
 
 impl Resolver<'_> {
+    /// Resolve persistent storage independently of the public listener.
+    fn data_directory(&mut self, args: &ServeArgs, file: Option<PathBuf>) -> Option<PathBuf> {
+        self.pick_required(
+            "data_dir",
+            "data_dir",
+            args.data_dir.clone().map(DisplayPath),
+            file.map(DisplayPath),
+        )
+        .map(|path| path.0)
+    }
+
     /// Resolve the mandatory private Unix socket independently of the public listener.
     fn socket_path(
         &mut self,
@@ -916,14 +931,7 @@ pub(crate) fn load(
         file.allow_uid,
         starting_uid,
     );
-    let data_dir = r
-        .pick_required(
-            "data_dir",
-            "data_dir",
-            args.data_dir.clone().map(DisplayPath),
-            file.data_dir.map(DisplayPath),
-        )
-        .map(|path| path.0);
+    let data_dir = r.data_directory(args, file.data_dir);
     let api_listen = r.pick_required("api_listen", "api_listen", args.api_listen, file.api_listen);
     let udp_listen = r.pick(
         "webrtc.udp_listen",
@@ -959,6 +967,12 @@ pub(crate) fn load(
 
     let settings = Settings {
         api_listen,
+        ingress_peer: r.pick_required(
+            "ingress_peer",
+            "ingress_peer",
+            args.ingress_peer,
+            file.ingress_peer,
+        ),
         data_dir,
         sandbox: SandboxConfig {
             #[cfg(coverage)]
@@ -1511,6 +1525,7 @@ mod tests {
             ("/data".into(), Source::Flag)
         );
         assert_eq!(settings.api_listen, None);
+        assert_eq!(settings.ingress_peer, None);
         let (enabled, _) = resolve(&[
             "ca-server",
             "serve",
@@ -1518,9 +1533,12 @@ mod tests {
             "/run/z.sock",
             "--api-listen",
             "127.0.0.1:0",
+            "--ingress-peer",
+            "192.0.2.1",
         ])
         .unwrap();
         assert_eq!(enabled.api_listen, Some("127.0.0.1:0".parse().unwrap()));
+        assert_eq!(enabled.ingress_peer, Some("192.0.2.1".parse().unwrap()));
     }
 
     #[test]

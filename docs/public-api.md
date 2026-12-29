@@ -6,21 +6,43 @@ It serves plain HTTP and WebSocket. Keep it on a trusted interface.
 Core retains a random server ID in `config.json` under `settings.server_id`
 when a data directory is configured. Stateless core launches generate a fresh ID.
 
-Until sign-in ships in foundation step 6, clients can only read server information
-and check `GET /health`. Health returns 200 while the core loop responds, even if
-a camera is down. The router reserves `/media/*` and the web interface on the
-same port. These paths return 401 to anonymous clients. Their content comes
-with playback and the frontend. There is no identity header or launch flag that
-enables privileged commands.
+## First start and access
+
+Open `/setup` from a browser on the server using a loopback address or through
+trusted Supervisor ingress. Choose a username and a Camera Assistant password
+of 12 to 1024 bytes. Setup closes after the first account is saved. Core stores
+the salted Argon2id hash under `settings.users` in `config.json`. All Preview
+users are administrators. Never enter Home Assistant credentials here.
+
+Setup and token edits require a private data directory and files owned by
+the service user. With read-only storage, existing accounts and tokens still
+work. Without storage, clients can still read the greeting and `GET /health`.
+Health returns 200 while the core loop responds, even if a camera is down.
+
+To trust Home Assistant Supervisor, set `--ingress-peer`, `CA_INGRESS_PEER`
+or TOML `ingress_peer` to its exact IP address. Only that TCP peer can assert
+a user via `X-Remote-User-Id`. Forwarded addresses never establish trust.
+Use a dedicated peer that strips client-supplied identity headers. Never
+expose loopback setup through a reverse proxy. Use TLS termination before
+sending credentials over a network.
+
+HTTP clients can use `Authorization: Bearer <token>`. The reserved web and
+media routes return 401 without authentication and 404 until their content
+ships. A player can also GET a signed `/media/` URL for one minute. The
+HMAC-SHA256 covers the exact encoded path followed by the eight-byte
+big-endian Unix expiry. The signing key lives in `secrets.json`. Keep signed
+URLs out of logs.
 
 ## WebSocket
 
 Connect at `/ws`. The first text frame carries `server_id`, `server_version`,
 `schema_version` and `min_supported_schema_version`. Send JSON text frames
-of at most 64 KiB, one command per frame.
+of at most 64 KiB, one command per frame. Send `auth/login` first. A failed
+login or any other first command closes the connection after the error reply.
+Wait for a successful reply before sending further commands.
 
 ```json
-{"message_id":"7","command":"server/info","args":{}}
+{"message_id":"1","command":"auth/login","args":{"token":"<your token>"}}
 ```
 
 Each command gets one reply with the same `message_id` and either `result` or
@@ -30,6 +52,10 @@ the fixed error codes. Clients should branch on the code and treat details as te
 
 | Command | Arguments | Result |
 | --- | --- | --- |
+| `auth/login` | `username` and `password`, `token`, or an empty object through trusted ingress | Empty object |
+| `auth/token_create` | `name`, optional `home_assistant` boolean | `id` and one-time disclosure of `token` |
+| `auth/tokens_list` | Empty object | List of IDs, names and Home Assistant flags |
+| `auth/token_revoke` | `id` | Empty object, closes sessions using the token |
 | `server/info` | Empty object | Same information as the greeting |
 | `subscribe_events` | Empty object | Empty object, then camera events |
 | `cameras/list` | Empty object | Camera records without credentials |
@@ -38,6 +64,12 @@ the fixed error codes. Clients should branch on the code and treat details as te
 | `cameras/update` | `id` and either a replacement `camera` with optional `credentials`, a `recording` policy, or `clear_credentials: "yes"` | Updated camera on replacement, otherwise an empty object |
 | `cameras/remove` | `id` | Empty object |
 | `logs/get` | Empty object | Up to 256 recent core log entries, oldest first |
+
+For the Home Assistant integration, create a token manually with
+`home_assistant: true` so its cameras have Home Assistant ownership. Copy
+the token into the integration when issued. Core stores only a SHA-256
+digest and metadata in `secrets.json`. Up to 128 tokens can remain active
+until revoked.
 
 For Matter cameras, `streams.node_id` is a decimal string from `"1"` through
 `"18446744073709551615"`. Send digits without a sign or leading zeros. Keep

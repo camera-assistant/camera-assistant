@@ -7,17 +7,29 @@ use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message as F
 type Client = WebSocketStream<TcpStream>;
 
 fn services(identity: Option<Owner>) -> Services {
+    let mut s = stored(None, false, None);
+    s.identity = identity.map(|actor| Principal { actor, token: None });
+    s
+}
+
+fn stored(
+    store: Option<ca_store::Store>,
+    read_only: bool,
+    ingress: Option<std::net::IpAddr>,
+) -> Services {
     let limits = ca_registry::Limits {
         streams: 16,
         prerecord_ms: 10000,
         url_chars: 2048,
     };
+    let mut registry = Registry::open(store, read_only, limits, |_| {}).unwrap();
+    let auth = Auth::load(&mut registry, ingress).ok().unwrap();
     Services {
-        identity,
+        identity: None,
+        auth: Arc::new(auth),
+        ingress: false,
         info: ServerInfo::load(None).unwrap(),
-        registry: Arc::new(Mutex::new(
-            Registry::open(None, false, limits, |_| {}).unwrap(),
-        )),
+        registry: Arc::new(Mutex::new(registry)),
     }
 }
 
@@ -86,8 +98,8 @@ async fn upgraded_connections_hold_all_64_permits_until_disconnect() {
     assert_eq!(read(&mut replacement).await["schema_version"], 1);
     for client in &mut clients {
         assert_eq!(
-            call(client, "server/info", json!({})).await["result"]["schema_version"],
-            1
+            call(client, "server/info", json!({})).await["error_code"],
+            "unauthorized"
         );
     }
 }
@@ -123,19 +135,26 @@ async fn anonymous_clients_only_get_server_info() {
     assert_eq!(info["schema_version"], 1);
     assert_eq!(info["min_supported_schema_version"], 1);
     assert_eq!(info["server_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(
-        call(&mut ws, "server/info", json!({})).await["result"],
-        info
-    );
-    for command in ["cameras/list", "subscribe_events", "logs/get"] {
+    for command in [
+        "server/info",
+        "cameras/list",
+        "subscribe_events",
+        "logs/get",
+        "auth/tokens_list",
+        "auth/login",
+    ] {
+        let mut client = connect(services(None)).await;
+        read(&mut client).await;
         assert_eq!(
-            call(&mut ws, command, json!({})).await["error_code"],
+            call(&mut client, command, json!({})).await["error_code"],
             "unauthorized"
         );
     }
     for command in ["sentinel", "stream/put"] {
+        let mut client = connect(services(None)).await;
+        read(&mut client).await;
         assert_eq!(
-            call(&mut ws, command, json!({})).await["error_code"],
+            call(&mut client, command, json!({})).await["error_code"],
             "invalid_request"
         );
     }
@@ -147,7 +166,10 @@ async fn anonymous_clients_only_get_server_info() {
 async fn commands_reply_once_then_publish_only_to_subscribers() {
     let s = services(Some(Owner::Local));
     let mut other = connect(Services {
-        identity: Some(Owner::HomeAssistant),
+        identity: Some(Principal {
+            actor: Owner::HomeAssistant,
+            token: None,
+        }),
         ..s.clone()
     })
     .await;
@@ -300,4 +322,246 @@ async fn rfc6455_5_5_1_client_close_receives_the_close_response() {
             .expect("close handshake failed");
         assert_eq!(response, Frame::Close(close));
     }
+}
+
+async fn listen(s: Services) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    spawn_named("test.auth", accept(listener, s));
+    addr
+}
+
+async fn request(addr: std::net::SocketAddr, path: &str, headers: &str, body: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let method = if body.is_empty() { "GET" } else { "POST" };
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(Duration::from_secs(8), stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
+async fn signed_in(s: Services, credentials: Value) -> Client {
+    let mut ws = connect(s).await;
+    read(&mut ws).await;
+    assert_eq!(
+        call(&mut ws, "auth/login", credentials).await["result"],
+        json!({})
+    );
+    ws
+}
+
+#[tokio::test]
+async fn setup_password_token_restart_and_revocation() {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(ServerInfo::load(None).unwrap().server_id);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let open = |read_only| stored(Some(ca_store::Store::open(&dir).unwrap()), read_only, None);
+    let s = open(false);
+    let addr = listen(s.clone()).await;
+    let page = request(addr, "/setup", "", "").await;
+    assert!(page.starts_with("HTTP/1.1 200"));
+    let nonce = page
+        .split("name=\"nonce\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(
+        request(addr, "/setup", "", "nonce=invalid")
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    let form = format!("username=admin&password=sentinel-test-only&nonce={nonce}");
+    assert!(
+        request(addr, "/setup", "", &form)
+            .await
+            .starts_with("HTTP/1.1 201")
+    );
+    assert!(
+        request(addr, "/setup", "", &form)
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    assert!(
+        request(addr, "/setup", "", "")
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    let mut wrong = connect(s.clone()).await;
+    read(&mut wrong).await;
+    assert_eq!(
+        call(
+            &mut wrong,
+            "auth/login",
+            json!({"username":"admin","password":"wrong"})
+        )
+        .await["error_code"],
+        "unauthorized"
+    );
+    let login = json!({"username":"admin","password":"sentinel-test-only"});
+    let mut user = signed_in(s.clone(), login.clone()).await;
+    let created = call(
+        &mut user,
+        "auth/token_create",
+        json!({"name":"integration","home_assistant":true}),
+    )
+    .await;
+    let token = created["result"]["token"].as_str().unwrap();
+    let id = &created["result"]["id"];
+    let list = call(&mut user, "auth/tokens_list", json!({})).await;
+    assert_eq!(
+        list["result"],
+        json!([{"id":id,"name":"integration","home_assistant":true}])
+    );
+    let config = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    assert!(config.contains("$argon2id$"));
+    for file in ["config.json", "secrets.json"] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        assert!(!text.contains("sentinel") && !text.contains(token));
+    }
+    let bearer = format!("Authorization: Bearer {token}\r\n");
+    assert!(
+        request(addr, "/", &bearer, "")
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    let saved = open(true);
+    let mut client = signed_in(saved.clone(), json!({"token":token})).await;
+    assert_eq!(
+        call(&mut client, "auth/token_create", json!({"name":"another"})).await["error_code"],
+        "read_only"
+    );
+    let mut user = signed_in(saved, login.clone()).await;
+    assert_eq!(
+        call(&mut user, "auth/token_revoke", json!({"id":id})).await["error_code"],
+        "read_only"
+    );
+    let live = open(false);
+    let mut user = signed_in(live.clone(), login).await;
+    let mut client = signed_in(live.clone(), json!({"token":token})).await;
+    let camera = json!({"name":"front","source":"rtsp","streams":{"main":"rtsp://reader:sentinel@cam/front"},"recording":{"mode":"off","streams":["main"],"pre_roll":0},"enabled":true,"external_ids":{}});
+    assert_eq!(
+        call(&mut client, "cameras/add", json!({"camera":camera})).await["result"]["owner"],
+        "home_assistant"
+    );
+    assert_eq!(
+        call(&mut user, "auth/token_revoke", json!({"id":id})).await["result"],
+        json!({})
+    );
+    assert!(matches!(
+        timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap(),
+        Some(Ok(Frame::Close(_)))
+    ));
+    let addr = listen(live).await;
+    assert!(
+        request(addr, "/", &bearer, "")
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    let mut expired = connect(open(false)).await;
+    read(&mut expired).await;
+    assert_eq!(
+        call(&mut expired, "auth/login", json!({"token":token})).await["error_code"],
+        "unauthorized"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn ingress_requires_the_actual_configured_peer_and_user() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    for (peer, header, ok) in [
+        (None, true, false),
+        (Some("192.0.2.1"), true, false),
+        (Some("127.0.0.1"), false, false),
+        (Some("127.0.0.1"), true, true),
+    ] {
+        let addr = listen(stored(None, false, peer.map(|s| s.parse().unwrap()))).await;
+        let mut upgrade = format!("ws://{addr}/ws").into_client_request().unwrap();
+        upgrade
+            .headers_mut()
+            .insert("x-forwarded-for", "192.0.2.1".parse().unwrap());
+        if header {
+            upgrade
+                .headers_mut()
+                .insert("x-remote-user-id", "test-user".parse().unwrap());
+        }
+        let (mut ws, _) = client_async(upgrade, TcpStream::connect(addr).await.unwrap())
+            .await
+            .unwrap();
+        read(&mut ws).await;
+        let reply = call(&mut ws, "auth/login", json!({})).await;
+        assert_eq!(reply.get("result").is_some(), ok);
+        if ok {
+            assert_eq!(
+                call(&mut ws, "auth/token_create", json!({"name":"new"})).await["error_code"],
+                "read_only"
+            );
+        }
+        let headers = if header {
+            "X-Remote-User-Id: test-user\r\nX-Forwarded-For: 192.0.2.1\r\n"
+        } else {
+            ""
+        };
+        let response = request(addr, "/", headers, "").await;
+        assert!(response.starts_with(if ok { "HTTP/1.1 404" } else { "HTTP/1.1 401" }));
+        assert!(
+            request(addr, "/setup", headers, "")
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+    }
+}
+
+#[tokio::test]
+async fn rfc2104_media_links_are_limited_to_the_exact_path_and_expiry() {
+    use ca_core::clock::{Clock, SystemClock};
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(ServerInfo::load(None).unwrap().server_id);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let open = || stored(Some(ca_store::Store::open(&dir).unwrap()), false, None);
+    let s = open();
+    let key = s.auth.media.as_ref().unwrap();
+    let now = SystemClock
+        .wall_now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let url = key.link("/media/front", now).unwrap();
+    let (path, query) = url.split_once('?').unwrap();
+    assert!(key.verify(path, query, now + 59));
+    assert!(!key.verify(path, query, now + 60));
+    assert!(!key.verify("/media/back", query, now));
+    assert!(!key.verify(
+        path,
+        &query.replace(&(now + 60).to_string(), &(now + 59).to_string()),
+        now
+    ));
+    assert!(key.link("/setup", now).is_none());
+    let addr = listen(open()).await;
+    assert!(
+        request(addr, &url, "", "")
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    for invalid in [
+        path.to_string(),
+        format!("{url}0"),
+        key.link(path, now - 120).unwrap(),
+        url.replace("front", "back"),
+    ] {
+        assert!(
+            request(addr, &invalid, "", "")
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
