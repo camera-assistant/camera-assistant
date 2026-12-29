@@ -63,11 +63,21 @@ pub(crate) fn delivered(result: rustix::io::Result<()>) -> io::Result<()> {
 }
 
 /// One second after each forced exit and one for adopted workers.
-/// With both graceful stops this leaves two seconds of margin in
-/// the container's fifteen-second stop window.
 const REAP_LIMIT: Duration = Duration::from_secs(1);
 
-/// Worker shutdown (including driver grace), API shutdown and runtime
+/// Helpers stop alongside the API. Reserve scheduling time after the
+/// bridge notice and the last backpressured connection's close timer.
+const CORE_GRACE: Duration = crate::bridge::SHUTDOWN_NOTICE
+    .saturating_add(ca_api::CLOSE_TIMEOUT)
+    .saturating_add(Duration::from_millis(700));
+
+/// In the container's 15 seconds, reserve one second for scheduling and
+/// two more for a forced supervisor exit and adopted workers. Time spent
+/// reaping a forced core exit already counts against this shared deadline.
+const ORDERED_STOPS: Duration =
+    Duration::from_secs(14).saturating_sub(REAP_LIMIT.saturating_mul(2));
+
+/// Worker shutdown (including driver grace), control shutdown and runtime
 /// teardown can run in sequence. Leave time for the front door and polling.
 const SUPERVISOR_GRACE: Duration = crate::SHUTDOWN_BUDGET
     .saturating_mul(3)
@@ -131,18 +141,17 @@ fn stop(watch: Watchdog, signal: Signal, role: &str, grace: Duration) -> io::Res
     Ok(())
 }
 
-/// Only the supervisor consumes the original command-line settings and
-/// environment. The core process starts with explicit arguments alone.
+/// Children share the sealed configuration. Core inherits only the
+/// environment variables declared by the server CLI.
 #[derive(Clone, Copy)]
 enum Launch<'a> {
     /// Optional sealed TOML snapshot.
     Supervisor(Option<&'a File>),
-    /// No inherited settings.
-    Core,
+    /// Same snapshot with an independent file offset.
+    Core(Option<&'a File>, &'a [(OsString, OsString)]),
 }
 
-/// One independently restarted role. Only the supervisor inherits server
-/// settings. Core services start with an empty environment.
+/// One independently restarted role.
 struct Slot {
     /// Includes the private heartbeat reader and the retry schedule.
     watch: Watchdog,
@@ -169,21 +178,20 @@ impl Slot {
         reason = "main launches its two supervised roles"
     )]
     fn poll(&mut self, args: &[OsString], launch: Launch<'_>) -> io::Result<()> {
-        use std::io::Seek as _;
+        use std::os::fd::AsRawFd as _;
         let change = self.watch.poll(&SystemClock, &mut |writer| {
             let mut cmd = Command::new("/proc/self/exe");
             cmd.args(args)
                 .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(writer);
-            if let Launch::Supervisor(snapshot) = launch {
-                if let Some(file) = snapshot {
-                    let mut input = file.try_clone()?;
-                    input.rewind()?;
-                    cmd.stdin(input);
-                }
-            } else {
-                cmd.env_clear();
+            if let Launch::Supervisor(Some(file)) | Launch::Core(Some(file), _) = launch {
+                // Duplicating the file would share the offset across concurrent boots.
+                cmd.stdin(File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?);
+            }
+            if let Launch::Core(_, environment) = launch {
+                cmd.env_clear()
+                    .envs(environment.iter().map(|(name, value)| (name, value)));
             }
             #[cfg(coverage)]
             if let Some(path) = test_profile(launch) {
@@ -219,13 +227,18 @@ impl Slot {
 fn test_profile(launch: Launch<'_>) -> Option<OsString> {
     std::env::var_os(match launch {
         Launch::Supervisor(_) => "CA_TEST_SUPERVISOR_PROFILE",
-        Launch::Core => "CA_TEST_CORE_PROFILE",
+        Launch::Core(..) => "CA_TEST_CORE_PROFILE",
     })
 }
 
-/// Run on the original thread, before any runtime. The supervisor gets
-/// the original configuration snapshot on stdin.
-pub fn run(supervisor: &[OsString], core: &[OsString], config: Option<&File>) -> io::Result<()> {
+/// Run on the original thread, before any runtime. Both children read
+/// the original configuration snapshot from independent stdin handles.
+pub fn run(
+    supervisor: &[OsString],
+    core: &[OsString],
+    environment: &[(OsString, OsString)],
+    config: Option<&File>,
+) -> io::Result<()> {
     let requested = Arc::new(AtomicUsize::new(0));
     signal_hook::flag::register_usize(SIGTERM, requested.clone(), 1)?;
     signal_hook::flag::register_usize(SIGINT, requested.clone(), 2)?;
@@ -239,12 +252,20 @@ pub fn run(supervisor: &[OsString], core: &[OsString], config: Option<&File>) ->
             _ => break Signal::TERM,
         }
         media.poll(supervisor, Launch::Supervisor(config))?;
-        services.poll(core, Launch::Core)?;
+        services.poll(core, Launch::Core(config, environment))?;
         reap([media.pid, services.pid])?;
         std::thread::park_timeout(TICK);
     };
-    let core_result = stop(services.watch, signal, "core", Duration::from_secs(2));
-    let supervisor_result = stop(media.watch, signal, "supervisor", SUPERVISOR_GRACE);
+    let start = SystemClock.now();
+    let core_result = stop(services.watch, signal, "core", CORE_GRACE);
+    let remaining =
+        ORDERED_STOPS.saturating_sub(SystemClock.now().saturating_duration_since(start));
+    let supervisor_result = stop(
+        media.watch,
+        signal,
+        "supervisor",
+        SUPERVISOR_GRACE.min(remaining),
+    );
     core_result?;
     supervisor_result?;
     drain(&SystemClock, || waitpid(None, Some(WaitPidFlag::WNOHANG)))
@@ -274,6 +295,15 @@ pub fn run_core(
     helpers: crate::helpers::Commands,
     control: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), crate::Error> {
+    run_services(helpers, control, None)
+}
+
+/// Run the client API and registry on the core heartbeat runtime.
+pub fn run_services(
+    helpers: crate::helpers::Commands,
+    control: impl Future<Output = ()> + Send + 'static,
+    frontend: Option<(crate::ApiServer, std::path::PathBuf, crate::Settings)>,
+) -> Result<(), crate::Error> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -281,9 +311,24 @@ pub fn run_core(
     runtime.block_on(async {
         let shutdown = crate::signals()?;
         start_heartbeat();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let api = frontend.map(|(server, path, settings)| {
+            ca_core::task::spawn_named(
+                "core.frontend",
+                crate::bridge::frontend(server, path, settings, stop.clone()),
+            )
+        });
         let _control = ca_core::task::spawn_named("core.control", control);
         tracing::info!("core services ready");
-        let reason = crate::helpers::supervise(helpers, shutdown).await;
+        let reason = crate::helpers::supervise(helpers, async {
+            let reason = shutdown.await;
+            stop.cancel();
+            reason
+        })
+        .await;
+        if let Some(api) = api {
+            let _ended = api.await;
+        }
         tracing::info!(reason = reason.name(), "core services stopped");
         Ok(())
     })

@@ -452,39 +452,13 @@ async fn run<H: Handler>(
     serve(socket, state, peer, slot, id).instrument(span).await;
 }
 
-/// [`run`]'s body, for connection `id`.
-async fn serve<H: Handler>(
-    socket: WebSocket,
-    state: AppState<H>,
-    peer: PeerInfo,
-    slot: ConnectionSlot,
-    id: ConnectionId,
-) {
-    tracing::info!(%peer, "control connection opened");
-
-    let (sink, mut stream) = socket.split();
-    let outbox = Arc::new(Outbox::new(OUTBOUND_BUDGET_BYTES));
-    let mut writer = ca_core::task::spawn_named(
-        "api.writer",
-        write_loop(sink, Arc::clone(&outbox)).in_current_span(),
-    );
-    let removed = attach(state.clients.as_deref(), &peer, id);
-    let mut connection = Connection {
-        id,
-        state,
-        outbox,
-        last_id: None,
-        subscriptions: HashMap::new(),
-        peer,
-        removed,
-        pending: None,
-        waiting: FuturesUnordered::new(),
-        waiting_ids: HashMap::new(),
-        refusals: HashMap::new(),
-    };
-    connection.send(Class::Signaling, &connection.state.handler.hello());
-
-    let closed_by = loop {
+/// Drive a connected peer until a close condition wins or the supervisor
+/// link is lost and the caller drops this future.
+async fn drive<H: Handler>(
+    connection: &mut Connection<H>,
+    stream: &mut futures_util::stream::SplitStream<WebSocket>,
+) -> &'static str {
+    loop {
         tokio::select! {
             // In this order, so a removal or a shutdown wins over a command
             // already received, a pending one too. A client removing itself
@@ -530,6 +504,48 @@ async fn serve<H: Handler>(
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
             },
         }
+    }
+}
+
+/// [`run`]'s body, for connection `id`.
+async fn serve<H: Handler>(
+    socket: WebSocket,
+    state: AppState<H>,
+    peer: PeerInfo,
+    slot: ConnectionSlot,
+    id: ConnectionId,
+) {
+    tracing::info!(%peer, "control connection opened");
+
+    let (sink, mut stream) = socket.split();
+    let outbox = Arc::new(Outbox::new(OUTBOUND_BUDGET_BYTES));
+    let mut writer = ca_core::task::spawn_named(
+        "api.writer",
+        write_loop(sink, Arc::clone(&outbox)).in_current_span(),
+    );
+    let removed = attach(state.clients.as_deref(), &peer, id);
+    let mut connection = Connection {
+        id,
+        state,
+        outbox,
+        last_id: None,
+        subscriptions: HashMap::new(),
+        peer,
+        removed,
+        pending: None,
+        waiting: FuturesUnordered::new(),
+        waiting_ids: HashMap::new(),
+        refusals: HashMap::new(),
+    };
+    connection.send(Class::Signaling, &connection.state.handler.hello());
+
+    // Monitor the original link throughout the command loop, including
+    // inline awaits such as unsubscribe on a stalled reply socket.
+    let disconnected = connection.state.handler.disconnected();
+    let closed_by = tokio::select! {
+        biased;
+        () = disconnected => "supervisor gone",
+        reason = drive(&mut connection, &mut stream) => reason,
     };
 
     for (_, task) in connection.subscriptions.drain() {
@@ -626,23 +642,23 @@ fn queue<T: serde::Serialize>(outbox: &Outbox, class: Class, frame: &T) {
 /// answers the command, so a handler still awaiting never holds up the
 /// close. Not generic over the handler, so every handler's connection
 /// shares this one function.
-async fn unless_closing(
+async fn unless_closing<T>(
     id: u64,
-    handling: BoxFuture<'_, Outcome>,
+    handling: BoxFuture<'_, T>,
     removed: &CancellationToken,
     shutdown: &CancellationToken,
-) -> Outcome {
+) -> Result<T, ApiError> {
     tokio::select! {
         biased;
         () = removed.cancelled() => {
             tracing::info!(id, "command dropped before the handler answered: the connection's client was removed");
-            Outcome::Error(ApiError::new(ErrorCode::NotPermitted, "the client was removed"))
+            Err(ApiError::new(ErrorCode::NotPermitted, "the client was removed"))
         }
         () = shutdown.cancelled() => {
             tracing::info!(id, "command dropped before the handler answered: shutting down");
-            Outcome::Error(ApiError::new(ErrorCode::ShuttingDown, "shutting down"))
+            Err(ApiError::new(ErrorCode::ShuttingDown, "shutting down"))
         }
-        outcome = handling => outcome,
+        outcome = handling => Ok(outcome),
     }
 }
 
@@ -748,7 +764,9 @@ impl<H: Handler> Connection<H> {
         let shutdown = self.state.shutdown.clone();
         Box::pin(async move {
             let handling = Box::pin(handler.handle(connection, command));
-            unless_closing(id, handling, &removed, &shutdown).await
+            unless_closing(id, handling, &removed, &shutdown)
+                .await
+                .unwrap_or_else(Outcome::Error)
         })
     }
 
@@ -810,6 +828,26 @@ impl<H: Handler> Connection<H> {
         self.subscribe(id, events);
     }
 
+    /// Keep the final event before the acknowledgement, but never let a
+    /// stalled supervisor prevent a client removal or shutdown. A create
+    /// still waiting has no subscription to receive a final event.
+    async fn unsubscribe(&mut self, id: u64, subscription: u64, active: bool) {
+        let cancel = Box::pin(
+            self.state
+                .handler
+                .cancel_subscription(self.id, subscription),
+        );
+        match unless_closing(id, cancel, &self.removed, &self.state.shutdown).await {
+            Ok(last) => {
+                if active && let Some(event) = last {
+                    let _overflowed = deliver(&self.outbox, subscription, event);
+                }
+                self.send(Class::Signaling, &Success::new(id, Empty::default()));
+            }
+            Err(error) => self.refuse(Some(id), Some("unsubscribe"), error),
+        }
+    }
+
     /// One text frame: parse, check the id, dispatch, answer.
     async fn command(&mut self, text: &str) {
         let command = match ca_api_types::parse_command(text) {
@@ -857,20 +895,13 @@ impl<H: Handler> Connection<H> {
                 let subscription = unsubscribe.subscription;
                 self.waiting_ids.insert(subscription, true);
                 tracing::debug!(subscription, "unsubscribe of a command still waiting");
-                // No subscription opened, so a last event has nowhere to go.
-                let _last = self.state.handler.unsubscribed(self.id, subscription);
-                self.send(Class::Signaling, &Success::new(id, Empty::default()));
+                self.unsubscribe(id, subscription, false).await;
             }
             Command::Unsubscribe(unsubscribe) => {
                 match self.subscriptions.remove(&unsubscribe.subscription) {
                     Some(task) => {
                         task.abort();
-                        let subscription = unsubscribe.subscription;
-                        if let Some(last) = self.state.handler.unsubscribed(self.id, subscription) {
-                            // An overflow wakes the loop, which logs it.
-                            let _overflowed = deliver(&self.outbox, subscription, last);
-                        }
-                        self.send(Class::Signaling, &Success::new(id, Empty::default()));
+                        self.unsubscribe(id, unsubscribe.subscription, true).await;
                     }
                     None => self.send(
                         Class::Signaling,

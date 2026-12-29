@@ -1,4 +1,4 @@
-//! Core services replay complete registry snapshots over the supervisor's
+//! Core services replay complete registry snapshots over the local
 //! Unix control socket. Only an acknowledged replay replaces the last claims.
 
 use std::path::{Path, PathBuf};

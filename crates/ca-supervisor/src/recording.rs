@@ -5,9 +5,8 @@
 //! counters, and the mapping of a worker's recording reports onto the API's
 //! events (`ca_api_types::recording`).
 //!
-//! The worker makes the recording; the supervisor owns its signaling and its
-//! body, and never sees a byte of it: the file goes from the worker's
-//! write end to the body through the kernel. A recording is demand on its
+//! The supervisor owns signaling and transfers the reader to core on GET.
+//! The worker writes directly to that reader. A recording is demand on its
 //! connection, as a viewer is, from `recording/create` until it ends.
 //!
 //! A worker's report is untrusted, as its session reports are: it is
@@ -72,7 +71,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use ca_api::{ConnectionId, Event, EventClass, RecordingBody, RecordingBodyError};
+use ca_api::{ConnectionId, Event, EventClass, RecordingBodyError};
 use ca_api_types::recording::{
     RecordingAudio, RecordingCloseReason, RecordingEvent, RecordingGapReason, RecordingVideo,
     RecordingWarningCode,
@@ -88,6 +87,15 @@ use tokio::task::AbortHandle;
 use crate::driver::DriverCommand;
 use crate::registry::State;
 use crate::worker_text::{MAX_MESSAGE_BYTES, MAX_NAME_BYTES};
+
+/// A read end waiting to be transferred once, with the worker's final count.
+#[derive(Debug)]
+pub(crate) struct RecordingPipe {
+    /// Never registered on the supervisor runtime in a split deployment.
+    pub(crate) reader: std::io::PipeReader,
+    /// The worker's final count, absent on a crash.
+    pub(crate) written: oneshot::Receiver<u64>,
+}
 
 /// Gap events a recording passes on: its worker reports at most this many and
 /// counts the rest only in `closed.gaps`, so one that reports more breaks
@@ -313,7 +321,7 @@ pub(crate) struct RecordingEntry {
     /// unsubscribes.
     owner: Option<RecordingOwner>,
     /// The body, until its `GET` takes it.
-    body: Option<RecordingBody>,
+    body: Option<RecordingPipe>,
     /// Where the worker's `bytes` go, which the body checks what it read
     /// against; dropped without them when the worker cannot report.
     written: Option<oneshot::Sender<u64>>,
@@ -344,7 +352,7 @@ pub(crate) struct FinishedRecording {
     /// The recording's serial, which its timer names.
     serial: u64,
     /// The body.
-    body: RecordingBody,
+    body: RecordingPipe,
     /// The fetch deadline, which drops it.
     _timer: Option<RecordingTimer>,
 }
@@ -358,7 +366,7 @@ impl RecordingEntry {
         (stream_id, connection): (String, String),
         spec: RecordingSpec,
         owner: RecordingOwner,
-        (body, written): (RecordingBody, oneshot::Sender<u64>),
+        (body, written): (RecordingPipe, oneshot::Sender<u64>),
     ) -> Self {
         Self {
             serial,
@@ -949,7 +957,7 @@ impl State {
     pub(crate) fn take_recording_body(
         &mut self,
         recording_id: &str,
-    ) -> Result<RecordingBody, RecordingBodyError> {
+    ) -> Result<RecordingPipe, RecordingBodyError> {
         if let Some(entry) = self.recordings.get_mut(recording_id) {
             let body = entry
                 .body
@@ -1060,8 +1068,8 @@ mod tests {
     fn entry(audio: bool) -> (RecordingEntry, mpsc::Receiver<Event>) {
         let (events, rx) = mpsc::channel(RECORDING_QUEUE);
         let (written, report) = oneshot::channel();
-        let body = RecordingBody {
-            reader: Box::new(tokio::io::empty()),
+        let body = RecordingPipe {
+            reader: std::io::pipe().unwrap().0,
             written: report,
         };
         let spec = RecordingSpec {

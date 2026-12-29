@@ -12,6 +12,7 @@
 //! 9111 §5.2.2.5), and its `Content-Type` is the output's MIME type with its
 //! `codecs` (RFC 6381).
 //!
+//! Removing a TLS client cancels its pending lookup.
 //! Once its response begins the connection is bounded as a recording's body
 //! is ([`crate::recording`]): a client that takes none of it for
 //! [`BODY_STALL_TIMEOUT`] is dropped, so is one still sending
@@ -49,10 +50,11 @@ use ca_core::id::LiveId;
 use futures_util::StreamExt as _;
 use tokio::io::AsyncRead;
 use tokio_util::io::ReaderStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::connection::refuse;
 use crate::listener::PeerInfo;
-use crate::recording::{BodyState, BodyWatch, client_removed};
+use crate::recording::{BodyState, BodyWatch, authorized};
 use crate::{AppState, Handler};
 
 /// The most bytes read from a live output at once: a Linux pipe's default
@@ -86,7 +88,9 @@ impl fmt::Debug for LiveBody {
 }
 
 /// Why the handler has no body for a live output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize,
+)]
 pub enum LiveBodyError {
     /// No open live output has the id: answered 404 `live_not_found`.
     #[error("no open live output has this id")]
@@ -106,7 +110,7 @@ pub(crate) async fn fetch<H: Handler>(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let removed = client_removed(state.clients.as_deref(), &peer);
+    let removed = body.register(state.clients.as_ref(), &peer, &state.next_id);
     let request = Request {
         peer: &peer,
         removed,
@@ -117,7 +121,7 @@ pub(crate) async fn fetch<H: Handler>(
         body: &body,
     };
     let handler = Arc::clone(&state.handler);
-    answer(&request, &|live_id| handler.live_body(live_id))
+    answer(&request, |id| handler.fetch_live(id)).await
 }
 
 /// Any other method on a live output's path, HEAD included: 405 with
@@ -140,7 +144,7 @@ struct Request<'a> {
     peer: &'a PeerInfo,
     /// Whether the TLS listener's client that asks was removed since its
     /// handshake.
-    removed: bool,
+    removed: &'a CancellationToken,
     /// The request's HTTP version.
     version: Version,
     /// The request's header fields.
@@ -163,11 +167,27 @@ pub fn live_id_of(path: &str) -> Option<LiveId> {
         .and_then(|raw| LiveId::new(raw).ok())
 }
 
+/// RFC 9110 §15.5.4. The removed client must reconnect to authenticate.
+fn revoked(peer: &PeerInfo) -> Response {
+    tracing::warn!(%peer, "live body refused: its client was removed");
+    let mut response = refuse(
+        StatusCode::FORBIDDEN,
+        ErrorCode::NotPermitted,
+        "the client was removed",
+    );
+    // RFC 9112 §9.6: the connection serves the removed client nothing
+    // else.
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
 /// The answer to `request`, the output taken from `lookup`: not generic
 /// over the handler, so every handler's route shares it.
-fn answer(
+async fn answer<F: Future<Output = Result<LiveBody, LiveBodyError>> + Send>(
     request: &Request<'_>,
-    lookup: &dyn Fn(&LiveId) -> Result<LiveBody, LiveBodyError>,
+    lookup: impl FnOnce(LiveId) -> F,
 ) -> Response {
     let peer = request.peer;
     if request.headers.contains_key(header::ORIGIN) {
@@ -185,19 +205,8 @@ fn answer(
             "shutting down",
         );
     }
-    if request.removed {
-        tracing::warn!(%peer, "live body refused: its client was removed");
-        let mut response = refuse(
-            StatusCode::FORBIDDEN,
-            ErrorCode::NotPermitted,
-            "the client was removed",
-        );
-        // RFC 9112 §9.6: the connection serves the removed client nothing
-        // else.
-        response
-            .headers_mut()
-            .insert(header::CONNECTION, HeaderValue::from_static("close"));
-        return response;
+    if request.removed.is_cancelled() {
+        return revoked(peer);
     }
     // RFC 9112 §6.1: no chunked response to a request before HTTP/1.1.
     if request.version != Version::HTTP_11 {
@@ -212,7 +221,10 @@ fn answer(
         tracing::debug!(%peer, "live body refused: the path names no live id");
         return live_not_found();
     };
-    match lookup(&live_id) {
+    let Some(result) = authorized(request.removed, lookup(live_id.clone())).await else {
+        return revoked(peer);
+    };
+    match result {
         Err(LiveBodyError::NotFound) => {
             tracing::debug!(%peer, live.id = %live_id, "live body refused: no open live output has this id");
             live_not_found()

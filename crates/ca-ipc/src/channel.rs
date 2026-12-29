@@ -168,7 +168,9 @@ impl Channel {
             },
             Receiver {
                 socket: self.socket,
-                buf: vec![0; PREFIX_LEN.saturating_add(MAX_MESSAGE_BYTES)],
+                // Reply channels can live as long as a subscription. Only
+                // allocate payload space when a checked frame needs it.
+                buf: vec![0; PREFIX_LEN],
                 have: 0,
                 fds: Vec::new(),
                 fds_truncated: false,
@@ -217,6 +219,18 @@ impl Sender {
             }
         }
         Ok(())
+    }
+
+    /// Hand the sole media reader to core services with its control metadata
+    /// (unix(7), `SCM_RIGHTS`). Consume the reader so cancellation or send failure
+    /// cannot leave a supervisor copy keeping the worker's pipe writable.
+    /// As for [`Self::send`], abandon the channel on an interrupted write.
+    pub async fn send_reader<T: Serialize + Sync + ?Sized>(
+        &mut self,
+        metadata: &T,
+        reader: io::PipeReader,
+    ) -> Result<(), IpcError> {
+        self.send_msg(metadata, &[reader.as_fd()]).await
     }
 
     /// Encodes and sends `message`.
@@ -283,13 +297,15 @@ impl Receiver {
             if want == 0 {
                 return Ok(Some(self.take()));
             }
+            let end = self.have.saturating_add(want);
+            if self.buf.len() < end {
+                self.buf.resize(end, 0);
+            }
             let mut guard = self.socket.fd.readable().await?;
             let read = match guard.try_io(|inner| {
                 recv_once(
                     inner.get_ref().as_fd(),
-                    self.buf
-                        .get_mut(self.have..self.have.saturating_add(want))
-                        .unwrap_or_default(),
+                    self.buf.get_mut(self.have..end).unwrap_or_default(),
                     &mut self.fds,
                 )
             }) {
@@ -329,6 +345,22 @@ impl Receiver {
             }
             self.have = self.have.saturating_add(read.bytes);
         }
+    }
+
+    /// Receive one media handoff. Only core registers the pipe for reading.
+    /// Refuse a missing or surplus descriptor, a socket or a write end, closing
+    /// everything received with a malformed frame.
+    pub async fn recv_reader<T: DeserializeOwned>(
+        &mut self,
+    ) -> Result<Option<(T, tokio::net::unix::pipe::Receiver)>, IpcError> {
+        let Some((metadata, fds)) = self.recv_msg().await? else {
+            return Ok(None);
+        };
+        let [reader]: [OwnedFd; 1] = fds
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "expected one media pipe"))?;
+        let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(reader)?;
+        Ok(Some((metadata, pipe)))
     }
 
     /// Receives and decodes the next message; one whose descriptors the
@@ -635,6 +667,61 @@ mod tests {
         let ((), received) = tokio::try_join!(a_tx.send(&payload, &[]), received).unwrap();
         assert_eq!(received.payload, payload);
         assert_eq!(received.payload.len(), MAX_MESSAGE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn scm_rights_transfers_the_original_pipe_and_only_core_keeps_it_open() {
+        use std::io::Write as _;
+        let (mut tx, rx, peer, mut core) = pair();
+        let (reader, mut worker) = io::pipe().unwrap();
+        let target = |fd: RawFd| std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+        let original = target(reader.as_raw_fd());
+        tx.send_reader(&42_u64, reader).await.unwrap();
+        drop((tx, rx, peer));
+        let (id, mut pipe) = core.recv_reader::<u64>().await.unwrap().unwrap();
+        assert_eq!(id, 42);
+        assert_eq!(target(pipe.as_raw_fd()), original);
+        assert!(
+            rustix::io::fcntl_getfd(&pipe)
+                .unwrap()
+                .contains(FdFlags::CLOEXEC)
+        );
+        assert!(core.recv_reader::<u64>().await.unwrap().is_none());
+        worker.write_all(b"media").unwrap();
+        let mut bytes = [0; 5];
+        pipe.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"media");
+        drop(pipe);
+        assert_eq!(
+            worker.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_handoffs_release_the_reader_and_reject_invalid_descriptors() {
+        use std::io::Write as _;
+        let (mut tx, _rx, peer, mut core) = pair();
+        let (reader, mut writer) = io::pipe().unwrap();
+        let (socket, _other) = UnixStream::pair().unwrap();
+        for descriptors in [
+            vec![],
+            vec![writer.as_fd()],
+            vec![socket.as_fd()],
+            vec![reader.as_fd(), reader.as_fd()],
+        ] {
+            tx.send_msg(&1_u8, &descriptors).await.unwrap();
+            assert!(matches!(
+                core.recv_reader::<u8>().await,
+                Err(IpcError::Io(_))
+            ));
+        }
+        drop((peer, core));
+        assert!(tx.send_reader(&1_u8, reader).await.is_err());
+        assert_eq!(
+            writer.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[tokio::test]

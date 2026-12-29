@@ -328,12 +328,76 @@ async fn supervisor_restart_accepts_replayed_sources_and_demand() {
     assert_eq!(daemon.terminate().0, Some(0));
 }
 
-/// The core owns stream demand. A separate recorder client still owns
-/// the recording subscription until the pipe handoff in the next step.
+/// Wait for the HTTP response before interrupting either process.
+async fn open_recording(socket: &Path, recording: &Value) -> UnixStream {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let url = recording["url"].as_str().unwrap();
+    let mut body = UnixStream::connect(socket).await.unwrap();
+    body.write_all(format!("GET {url} HTTP/1.1\r\nHost: camera-assistant\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut status = [0; 12];
+    within("recording HTTP status", body.read_exact(&mut status))
+        .await
+        .unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200");
+    body
+}
+
+/// A stopped supervisor cannot proxy even a single additional fragment.
+/// The worker and core must keep streaming across several new GOPs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_fragments_bypass_a_stopped_supervisor() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use tokio::io::AsyncReadExt as _;
+    let cam = camera(None).await;
+    let (mut daemon, dir) = daemon("direct-recording", &[], &[]);
+    let start = json(&daemon.first("ca-server starting"));
+    let pid =
+        Pid::from_raw(i32::try_from(start["spans"][0]["pid"].as_i64().unwrap()).unwrap()).unwrap();
+    daemon.first("supervisor ready");
+    let socket = dir.join("ca-server.sock");
+    let mut control = Control::connect(&socket).await;
+    control.put("main", &cam.url(), true, 0).await;
+    let (id, recording) = control
+        .start_recording(json!({"stream_id":"main","duration_ms":10000}))
+        .await;
+    let mut body = open_recording(&socket, &recording).await;
+    daemon.wait_for("recording_fetched");
+    assert_eq!(control.event(id).await["type"], "started");
+    kill_process(pid, Signal::STOP).unwrap();
+    let mut received = Vec::new();
+    let mut buf = [0; 8192];
+    let progress = async {
+        while received.windows(4).filter(|w| *w == b"moof").count() < 3 {
+            let n = body.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return false;
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+        true
+    };
+    let streamed = tokio::select! {
+        result = progress => result,
+        () = SystemClock.sleep(Duration::from_secs(6)) => false,
+    };
+    kill_process(pid, Signal::CONT).unwrap();
+    assert!(
+        streamed,
+        "missing MP4 fragments while supervisor was stopped"
+    );
+    drop(body);
+    assert_eq!(daemon.terminate().0, Some(0));
+}
+
+/// Core owns both the registry client and the recording pipe. Its death
+/// cuts the body while the independent worker retains pre-roll.
 #[cfg(feature = "source-fake")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn core_crash_retains_the_camera_and_recovers_recording_from_its_ring() {
     use rustix::process::{Pid, Signal, kill_process};
+    use tokio::io::AsyncReadExt as _;
     let cam = camera(None).await;
     let (mut daemon, dir) = with_demand("core-ring", &cam);
     daemon.first("supervisor ready");
@@ -361,7 +425,7 @@ async fn core_crash_retains_the_camera_and_recovers_recording_from_its_ring() {
     let (id, first) = control
         .start_recording(json!({"stream_id":"main","duration_ms":60000}))
         .await;
-    let body = fetch_on_socket(&socket, first["url"].as_str().unwrap()).await;
+    let mut body = open_recording(&socket, &first).await;
     assert_eq!(control.event(id).await["type"], "started");
     daemon.wait_for("recording_fetched");
     kill_process(
@@ -369,12 +433,16 @@ async fn core_crash_retains_the_camera_and_recovers_recording_from_its_ring() {
         Signal::KILL,
     )
     .unwrap();
-    drop(control);
     let replacement = json(&daemon.wait_for("core services ready"))["spans"][0]["pid"]
         .as_i64()
         .unwrap();
     daemon.wait_for("core demand reconciled");
-    within("old recording closes", body).await.unwrap();
+    let mut tail = Vec::new();
+    within("old recording closes", body.read_to_end(&mut tail))
+        .await
+        .unwrap();
+    assert!(!tail.ends_with(b"\r\n0\r\n\r\n"));
+    drop(control);
     let mut control = Control::connect(&socket).await;
     let after = control
         .call(json!({"type":"stream/get","stream_id":"main"}))

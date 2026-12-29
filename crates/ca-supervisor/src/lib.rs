@@ -11,17 +11,16 @@
 //! the shared allocations over UDP, TCP and TLS over TCP (`turns:`, the
 //! handshake through `ca-tls`), whose servers' relayed datagrams the
 //! demux or the TCP allocation's task unwraps as the peers', and the TCP
-//! allocations' writing of what workers frame), the LL-HLS sessions (the
-//! windows it fills from framed live outputs and the requests it answers
-//! from them); later snapshot orchestration.
+//! allocations' writing of what workers frame). Core services run the
+//! client API, recording and live readers, and shared LL-HLS windows.
+//! The private bridge carries control and descriptors via `SCM_RIGHTS`.
 //!
 //! The network front door. Parses no camera bytes: only JSON, STUN, TURN
 //! and `ChannelData`, RFC 4571 framing and IPC, all fuzzed. Implements the
 //! `ca-api` handler trait and converts `ca-core` state into
-//! `ca-api-types` DTOs. The binary binds
-//! the control socket with [`bind`] before the sandbox, hands over the
-//! resolved [`Settings`] and the [`Environment`], and [`run`] owns the
-//! runtime until a shutdown signal.
+//! `ca-api-types` DTOs. The binary uses [`bind_ports`] in the supervisor
+//! and [`bind_api`] in core before each drops privileges. [`bind`] runs
+//! both halves together for embedded users.
 //!
 //! Standards: RFC 8489 (with Errata 6268 and 6290), RFC 8656, RFC 7983, RFC 4648 §4,
 //! RFC 4571, RFC 6544, RFC 8445 §5.1 and §7.2.5.2.1, RFC 8839 §5.1 and §5.4, RFC 8866 §5
@@ -45,6 +44,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 mod advertise;
+mod bridge;
 mod connect;
 mod driver;
 mod gather;
@@ -212,11 +212,36 @@ pub enum BindError {
 #[derive(Debug)]
 pub struct Listeners {
     /// The control socket.
-    pub api: ApiServer,
+    api: Endpoint,
     /// The shared WebRTC UDP socket.
     pub udp: BoundUdp,
     /// The ICE-TCP listener, unless `off`.
     pub tcp: Option<std::net::TcpListener>,
+}
+
+/// Embedded users can run both halves on one runtime.
+#[derive(Debug)]
+enum Endpoint {
+    /// Embedded control listener.
+    Local(Box<ApiServer>),
+    /// Service-only descriptor channel.
+    Private(std::os::unix::net::UnixListener),
+}
+
+/// Network sockets that must be opened before the privilege drop.
+#[derive(Debug)]
+pub struct Ports(BoundUdp, Option<std::net::TcpListener>);
+
+impl Ports {
+    /// Bind the internal socket as the service user.
+    pub fn attach(self, path: &std::path::Path) -> Result<Listeners, BindError> {
+        let uid = rustix::process::geteuid().as_raw();
+        Ok(Listeners {
+            api: Endpoint::Private(ca_api::bind_unix(path, Owners::only(uid))?),
+            udp: self.0,
+            tcp: self.1,
+        })
+    }
 }
 
 /// Why the supervisor could not run.
@@ -237,6 +262,16 @@ pub enum Error {
 /// socket (with the development listener) in the calling thread, before
 /// the privilege drop.
 pub fn bind(settings: &Settings) -> Result<Listeners, BindError> {
+    let Ports(udp, tcp) = bind_ports(settings)?;
+    Ok(Listeners {
+        api: Endpoint::Local(Box::new(bind_api(settings)?)),
+        udp,
+        tcp,
+    })
+}
+
+/// Bind the shared WebRTC ports before sandboxing the supervisor.
+pub fn bind_ports(settings: &Settings) -> Result<Ports, BindError> {
     let udp = net::udp::bind_udp(settings.udp_listen).map_err(|source| BindError::Udp {
         addr: settings.udp_listen,
         source,
@@ -247,15 +282,19 @@ pub fn bind(settings: &Settings) -> Result<Listeners, BindError> {
         }
         None => None,
     };
-    let api = ApiServer::bind(ca_api::Config {
+    Ok(Ports(udp, tcp))
+}
+
+/// Bind all client-facing listeners in core before dropping privileges.
+pub fn bind_api(settings: &Settings) -> Result<ApiServer, BindError> {
+    Ok(ApiServer::bind(ca_api::Config {
         socket: settings.socket.clone(),
         owners: settings.owners,
         allow_uid: settings.allow_uid,
         max_connections: settings.limits.max_connections,
         max_subscriptions: max_subscriptions(&settings.limits),
         tls: settings.control_tls.clone(),
-    })?;
-    Ok(Listeners { api, udp, tcp })
+    })?)
 }
 
 /// The control API's `max_subscriptions`, the subscriptions one control
@@ -323,10 +362,31 @@ pub async fn serve(
         }
         None => None,
     };
-    let api = spawn_named(
-        "api.server",
-        server.serve(Arc::clone(&supervisor), Arc::clone(&clock), cancel.clone()),
-    );
+    let mut shutdown = std::pin::pin!(shutdown);
+    let api = match server {
+        Endpoint::Local(server) => spawn_named(
+            "api.server",
+            server.serve(Arc::clone(&supervisor), Arc::clone(&clock), cancel.clone()),
+        ),
+        Endpoint::Private(listener) => {
+            let listener =
+                tokio::net::UnixListener::from_std(listener).map_err(Error::FrontDoor)?;
+            let (ready, wait) = tokio::sync::oneshot::channel();
+            let api = spawn_named(
+                "supervisor.control",
+                bridge::listen(listener, Arc::clone(&supervisor), cancel.clone(), ready),
+            );
+            tokio::select! {
+                _ = wait => {},
+                reason = &mut shutdown => {
+                    cancel.cancel();
+                    supervisor.shutdown().await;
+                    return Ok(reason);
+                }
+            }
+            api
+        }
+    };
     tracing::info!(
         event = "ready",
         socket = %settings.socket.display(),
@@ -355,6 +415,15 @@ pub async fn serve(
         let _stopped = tcp_loop.await;
     }
     let stats = demux.stats();
+    log_front_door(&stats, &tcp_stats);
+    let _joined = ca_core::task::spawn_blocking_named("demux.stop", move || demux.stop()).await;
+    api_stopped(api, clock.as_ref(), settings.shutdown_budget).await;
+    tracing::info!(reason = reason.name(), "supervisor stopped");
+    Ok(reason)
+}
+
+/// Report aggregate WebRTC traffic at shutdown.
+fn log_front_door(stats: &net::demux::DemuxStats, tcp_stats: &IceTcpStats) {
     tracing::info!(
         received = net::demux::DemuxStats::get(&stats.received),
         forwarded = net::demux::DemuxStats::get(&stats.forwarded),
@@ -367,10 +436,6 @@ pub async fn serve(
         ice_tcp_over_budget = IceTcpStats::get(&tcp_stats.over_budget),
         "front door stopping"
     );
-    let _joined = ca_core::task::spawn_blocking_named("demux.stop", move || demux.stop()).await;
-    api_stopped(api, clock.as_ref(), settings.shutdown_budget).await;
-    tracing::info!(reason = reason.name(), "supervisor stopped");
-    Ok(reason)
 }
 
 /// Waits up to `budget` for the control API server's task to end, and
@@ -731,6 +796,27 @@ mod tests {
         assert_eq!(max_subscriptions(&limits), 5 + 11 + 7 + 8);
         limits.max_streams = u32::MAX;
         assert_eq!(max_subscriptions(&limits), u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_core_connects_does_not_wait_for_readiness() {
+        let dir = private_dir("early-stop");
+        let settings = settings(dir.join("api.sock"));
+        let listeners = bind_ports(&settings)
+            .unwrap()
+            .attach(&dir.join("ipc.sock"))
+            .unwrap();
+        let reason = serve(
+            &settings,
+            listeners,
+            environment("/bin/false"),
+            Arc::new(SystemClock),
+            requested(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason, ShutdownReason::Requested);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

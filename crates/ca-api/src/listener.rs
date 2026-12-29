@@ -166,7 +166,7 @@ where
 /// the daemon started as, or, started as root, the uid it drops to
 /// ([`Owners`] says why that widens nothing). Nobody else can then reach
 /// the socket's path, replace the socket or put one in its place.
-pub(crate) fn bind_unix(
+pub fn bind_unix(
     path: &Path,
     owners: Owners,
 ) -> Result<std::os::unix::net::UnixListener, BindError> {

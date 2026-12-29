@@ -16,6 +16,8 @@ exclude_globs = [
 # Equivalent mutants: mutations that cannot change behavior, each with its reason.
 # Keep this list short and delete entries with the code they refer to.
 exclude_re = [
+    # Vec::resize to the current length changes neither contents nor capacity.
+    "ca-ipc/src/channel.rs:.*replace < with <= in Receiver::recv$",
     # The LLVM profile path exists only under cfg(coverage). Neither replacement is
     # compiled in a mutation build. The line coverage gate checks the actual output.
     "ca-server/src/config.rs:.*replace profile_file -> Option<PathBuf> with",

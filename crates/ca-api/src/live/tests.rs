@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 use tokio::io::ReadBuf;
 
 use super::*;
+use futures_util::FutureExt as _;
 
 /// A log writer that keeps every line.
 #[derive(Clone, Default)]
@@ -62,16 +63,22 @@ fn answer_as(
     lookup: &dyn Fn(&LiveId) -> Result<LiveBody, LiveBodyError>,
 ) -> Response {
     let peer = peer();
+    let token = CancellationToken::new();
+    if removed {
+        token.cancel();
+    }
     let request = Request {
         peer: &peer,
-        removed,
+        removed: &token,
         version,
         headers,
         path,
         shutting_down,
         body,
     };
-    answer(&request, lookup)
+    answer(&request, |id| std::future::ready(lookup(&id)))
+        .now_or_never()
+        .unwrap()
 }
 
 fn answer_to(

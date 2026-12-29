@@ -4747,8 +4747,8 @@ mod tests {
     ) -> mpsc::Receiver<ca_api::Event> {
         let (events, rx) = mpsc::channel(4);
         let (written, report) = tokio::sync::oneshot::channel();
-        let body = ca_api::RecordingBody {
-            reader: Box::new(tokio::io::empty()),
+        let body = crate::recording::RecordingPipe {
+            reader: std::io::pipe().unwrap().0,
             written: report,
         };
         let owner = crate::recording::RecordingOwner {

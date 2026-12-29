@@ -203,6 +203,14 @@ async fn rfc8216bis_6_2_5_2_an_hls_session_plays_the_camera_until_closed() {
 
     check_segment(&socket, &base, &playlist).await;
 
+    // A second session joins the running window without taking a second pipe.
+    let (_, second, _events) = within(
+        "second hls/create",
+        control.subscribe(json!({"type":"hls/create","stream_id":"front"})),
+    )
+    .await
+    .unwrap();
+    let second_base = format!("/v0/hls/{}", second["hls_id"].as_str().unwrap());
     let missing = get(&socket, &format!("{base}/seg999999.m4s")).await;
     assert_eq!(missing.status, 404);
     within(
@@ -218,6 +226,9 @@ async fn rfc8216bis_6_2_5_2_an_hls_session_plays_the_camera_until_closed() {
     );
     let gone = get(&socket, &playlist_path).await;
     assert_eq!(gone.status, 404);
+    let shared = get(&socket, &format!("{second_base}/{hinted}")).await;
+    assert_eq!(shared.status, 200);
+    assert_eq!(shared.bytes, part.bytes);
     let (code, rest) = daemon.terminate();
     assert_eq!(code, Some(0), "clean exit\n{}", rest.join("\n"));
 }
