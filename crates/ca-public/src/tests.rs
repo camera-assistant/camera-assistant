@@ -365,6 +365,11 @@ async fn setup_password_token_restart_and_revocation() {
     let addr = listen(s.clone()).await;
     let page = request(addr, "/setup", "", "").await;
     assert!(page.starts_with("HTTP/1.1 200"));
+    assert!(page.lines().any(|line| {
+        line.to_ascii_lowercase()
+            .starts_with("content-security-policy:")
+            && line.contains("frame-ancestors 'self'")
+    }));
     assert!(page.contains("12 to 1024 UTF-8 bytes"));
     assert!(!page.contains("minlength"));
     let nonce = page
@@ -449,6 +454,14 @@ async fn setup_password_token_restart_and_revocation() {
             .await
             .starts_with("HTTP/1.1 404")
     );
+    for second in [&bearer[..], "Authorization: Bearer wrong\r\n"] {
+        let duplicate = format!("{bearer}{second}");
+        assert!(
+            request(addr, "/", &duplicate, "")
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+    }
     let mixed = format!("Authorization: bEaReR   {token}\r\n");
     assert!(
         request(addr, "/", &mixed, "")
@@ -736,4 +749,15 @@ async fn rfc6455_10_2_ingress_requires_one_exact_browser_origin() {
             "unauthorized"
         );
     }
+}
+
+#[tokio::test]
+async fn even_the_dummy_password_never_authenticates_an_unknown_user() {
+    let mut ws = connect(services(None)).await;
+    read(&mut ws).await;
+    let args = json!({"username":"unknown","password":"not-an-account"});
+    assert_eq!(
+        call(&mut ws, "auth/login", args).await["error_code"],
+        "unauthorized"
+    );
 }

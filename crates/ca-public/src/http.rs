@@ -139,7 +139,7 @@ pub async fn page(
             (header::CACHE_CONTROL, "no-store"),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; form-action 'self'; base-uri 'none'",
+                "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'",
             ),
         ],
         Html(include_str!("setup.html").replace("{{nonce}}", &s.auth.nonce)),
@@ -203,8 +203,10 @@ pub async fn protected(
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(token) = headers
-        .get(header::AUTHORIZATION)
+    let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
+    if let Some(token) = credentials
+        .next()
+        .filter(|_| credentials.next().is_none())
         .and_then(|v| v.to_str().ok())
         // RFC 9110 §11.1 and RFC 6750 §2.1. Only the scheme folds case.
         .and_then(|v| v.split_once(' '))

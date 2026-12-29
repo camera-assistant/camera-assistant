@@ -83,6 +83,10 @@ pub fn setup(registry: &mut Registry, username: &str, password: &str) -> Result<
     Ok(())
 }
 
+// Keep unknown-user checks on the same Argon2id path as wrong passwords.
+// The test below pins this placeholder to the current setup parameters.
+const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$cGxhY2Vob2xkZXItc2FsdA$1GezT1Gdc/Ec9Qf1kkh53Jvl6erR9252L2KSyL2yMwU";
+
 pub fn login(
     registry: std::sync::MutexGuard<'_, Registry>,
     login: Login,
@@ -97,17 +101,17 @@ pub fn login(
                 .and_then(|s| s.config()["settings"].get("users"))
                 .and_then(|users| users.get(&username))
                 .and_then(|v| v.as_str())
-                .ok_or(Code::Unauthorized)?;
-            let stored = stored.to_owned();
+                .map(str::to_owned);
             drop(registry);
-            let hash = PasswordHash::new(&stored).map_err(|_| Code::Unauthorized)?;
+            let hash = PasswordHash::new(stored.as_deref().unwrap_or(DUMMY_HASH))
+                .map_err(|_| Code::Unauthorized)?;
             if password.len() > 1024 || hash.algorithm.as_str() != "argon2id" {
                 return Err(Code::Unauthorized);
             }
             Argon2::default()
                 .verify_password(password.as_bytes(), &hash)
                 .map_err(|_| Code::Unauthorized)?;
-            Ok(Principal::local())
+            stored.map(|_| Principal::local()).ok_or(Code::Unauthorized)
         }
         Login::Token { token } => {
             let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
@@ -255,4 +259,13 @@ impl MediaKey {
                 .signature(path, expires)
                 .is_some_and(|expected| bool::from(expected.as_bytes().ct_eq(sig.as_bytes())))
     }
+}
+
+#[test]
+fn dummy_password_uses_the_same_parameters_as_setup() {
+    let salt = SaltString::encode_b64(b"placeholder-salt").unwrap();
+    let expected = Argon2::default()
+        .hash_password(b"not-an-account", &salt)
+        .unwrap();
+    assert_eq!(expected.to_string(), DUMMY_HASH);
 }
