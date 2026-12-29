@@ -17,6 +17,7 @@ use axum::{
 };
 use ca_core::task::{spawn_blocking_named, spawn_named};
 use ca_registry::{Error, Owner, Registry};
+use futures_util::SinkExt as _;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use std::{
     sync::{Arc, Mutex},
@@ -163,16 +164,14 @@ async fn protected(State(s): State<Services>) -> StatusCode {
     }
 }
 
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn send(socket: &mut WebSocket, value: &impl serde::Serialize) -> bool {
     let Ok(text) = serde_json::to_string(value) else {
         return false;
     };
     matches!(
-        timeout(
-            Duration::from_secs(5),
-            socket.send(Message::Text(text.into()))
-        )
-        .await,
+        timeout(WRITE_TIMEOUT, socket.send(Message::Text(text.into()))).await,
         Ok(Ok(()))
     )
 }
@@ -192,6 +191,12 @@ async fn session(mut socket: WebSocket, s: Services) {
                     if !send(&mut socket, &reply).await {
                         break;
                     }
+                }
+                Some(Ok(Message::Close(_))) => {
+                    // RFC 6455 §5.5.1. Tungstenite queued the reply on read.
+                    // Flush it before dropping the socket and its permit.
+                    let _ = timeout(WRITE_TIMEOUT, socket.flush()).await;
+                    break;
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 _ => break,

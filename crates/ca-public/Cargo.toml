@@ -22,6 +22,7 @@ axum = { workspace = true }
 ca-core = { workspace = true }
 ca-registry = { workspace = true }
 ca-store = { workspace = true }
+futures-util = { workspace = true }
 getrandom = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
@@ -34,5 +35,4 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }

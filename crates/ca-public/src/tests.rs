@@ -278,3 +278,26 @@ async fn matter_node_ids_round_trip_as_decimal_strings_only() {
         assert_eq!(updated["result"]["streams"]["node_id"], node);
     }
 }
+
+#[tokio::test]
+async fn rfc6455_5_5_1_client_close_receives_the_close_response() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    for close in [
+        None,
+        Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "finished".into(),
+        }),
+    ] {
+        let mut ws = connect(services(None)).await;
+        read(&mut ws).await;
+        ws.send(Frame::Close(close.clone())).await.unwrap();
+        let response = timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("close response timed out")
+            .expect("closed without a response")
+            .expect("close handshake failed");
+        assert_eq!(response, Frame::Close(close));
+    }
+}
