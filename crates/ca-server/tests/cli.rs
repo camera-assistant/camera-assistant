@@ -372,11 +372,18 @@ fn occupied_public_port_refuses_startup_before_either_service_reports_ready() {
         )
     };
 
+    let cause = std::net::TcpListener::bind(&address)
+        .unwrap_err()
+        .to_string();
     let (status, lines) = start().exit();
     assert_eq!(status, Some(1), "{lines:?}");
     assert!(
         lines.iter().any(|line| {
-            line.contains("core startup failed") && line.contains("public API socket")
+            line.contains("core startup failed")
+                && line.contains("public API socket")
+                && json(line)["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(&cause))
         }),
         "{lines:?}"
     );

@@ -96,6 +96,12 @@ pub async fn serve(
     .await
 }
 
+// Keep OS diagnostics in the operator log. The public buffer retains
+// only the static message, never the formatted error.
+fn warn_accept_error(error: &std::io::Error) {
+    tracing::warn!(%error, "public API accept failed, retrying");
+}
+
 async fn accept(listener: tokio::net::TcpListener, services: Services) -> std::io::Result<()> {
     // Upgraded sockets can live indefinitely. Only HTTP requests and
     // pending handshakes count against the short-lived HTTP budget.
@@ -124,10 +130,13 @@ async fn accept(listener: tokio::net::TcpListener, services: Services) -> std::i
         .fallback(protected)
         .with_state(services);
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            tracing::warn!("public API accept failed, retrying");
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            continue;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                warn_accept_error(&error);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
         };
         let Ok(permit) = http.clone().try_acquire_owned() else {
             continue;

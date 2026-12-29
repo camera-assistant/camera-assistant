@@ -216,6 +216,10 @@ async fn commands_reply_once_then_publish_only_to_subscribers() {
 fn log_buffer_limits_and_redacts_dynamic_text_and_fields() {
     use tracing_subscriber::layer::SubscriberExt;
     Logs::enable();
+    let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let operator = tracing_subscriber::fmt::layer()
+        .json()
+        .with_writer(Arc::new(writer));
     tracing::subscriber::with_default(tracing_subscriber::registry().with(Logs), || {
         for _ in 0..300 {
             tracing::info!(password = "sentinel", "rtsp://reader:sentinel@cam/");
@@ -225,11 +229,20 @@ fn log_buffer_limits_and_redacts_dynamic_text_and_fields() {
             "camera registry changed"
         );
     });
+    tracing::subscriber::with_default(
+        tracing_subscriber::registry().with(Logs).with(operator),
+        || {
+            warn_accept_error(&std::io::Error::other("sentinel"));
+        },
+    );
+    let entry: Value = serde_json::from_reader(&mut reader).unwrap();
+    assert_eq!(entry["fields"]["error"], "sentinel");
     let lines = Logs::recent();
     assert_eq!(lines.len(), 256);
     assert!(!serde_json::to_string(&lines).unwrap().contains("sentinel"));
-    assert_eq!(lines.last().unwrap().message, "camera registry changed");
-    assert!(lines.last().unwrap().camera_id.is_some());
+    assert_eq!(lines[254].message, "camera registry changed");
+    assert!(lines[254].camera_id.is_some());
+    assert_eq!(lines[255].message, "public API accept failed, retrying");
 }
 
 #[tokio::test]
