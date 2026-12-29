@@ -55,8 +55,8 @@ is designed with.
   share the worker's recording limit, UDP socket and ICE router. The
   `stream_id` in `webrtc/offer` selects the viewer's tracks. A viewer stays
   on that stream until the client closes the session.
-- **Media delivery.** Core services own the existing Unix and mutual TLS
-  listeners, authenticate clients, and forward commands to the supervisor
+- **Media delivery.** Core services own the Unix control
+  socket, authenticate clients, and forward commands to the supervisor
   over a service-only Unix socket. For a recording or live GET the supervisor
   hands core the read end of the worker's pipe once, using `SCM_RIGHTS`.
   Core checks recording length against the worker's final count. LL-HLS
@@ -113,9 +113,7 @@ is designed with.
   wrappers.
   Pedantic Clippy. No panics on network input. Fuzzed parsers.
 - **Safe control plane.** Filesystem Unix socket in a private per-spawn
-  directory, peer-credential checks. Over the network only when asked,
-  and then mutual TLS with pinned certificates, paired with a one-time
-  code. No shell-outs. Explicit resource limits.
+  directory, peer-credential checks. See the separate [public API](public-api.md). No shell-outs. Explicit resource limits.
 - **Fast.** One UDP socket for all viewers, zero-copy fan-out with `Bytes`,
   no per-packet allocation on the hot path, static musl binaries tuned per
   target.
@@ -239,7 +237,7 @@ bytes are:
 { "live_id": "01JD…", "mime": "video/mp4; codecs=\"avc1.640028,mp4a.40.2\"", "url": "/v0/live/01JD…" }
 ```
 
-`GET /v0/live/{live_id}` on the same socket (or the mTLS listener) takes the
+`GET /v0/live/{live_id}` on the same socket takes the
 bytes once, in the chunked transfer coding: the init segment, then one
 `moof`+`mdat` per video frame with the audio up to it, from the stream's
 cached keyframe on. The client proxies it to the browser; the daemon refuses
@@ -295,7 +293,7 @@ The result names the session, the MIME type of its segments with their
 { "hls_id": "01JE…", "mime": "video/mp4; codecs=\"avc1.640028,mp4a.40.2\"", "playlist": "/v0/hls/01JE…/index.m3u8" }
 ```
 
-`GET /v0/hls/{hls_id}/index.m3u8` on the same socket (or the mTLS listener)
+`GET /v0/hls/{hls_id}/index.m3u8` on the same socket
 is the playlist; it names `init.mp4`, the segments `seg{msn}.m4s` and the
 parts `part{msn}.{index}.m4s` relative to itself. The client proxies them to
 the player; the daemon refuses a request that carries `Origin`.
@@ -323,8 +321,7 @@ the player; the daemon refuses a request that carries `Origin`.
   `limits.max_hls_blocked` (128) bound how many wait at once, past which a
   request is 429 `limit_reached`. A directive asking too far ahead is 400.
 - **Requests in flight.** A request counts from its arrival until its
-  response's connection ends (the client took the last byte, through TLS
-  too) or its client goes, a held one included:
+  response's connection ends (the client took the last byte) or its client goes, a held one included:
   `limits.max_hls_requests_per_session` (8: the two held, a download and
   the init segment, twice) and `limits.max_hls_requests` (256) bound how
   many are in flight at once, past which a request is 429 `limit_reached`.
@@ -388,9 +385,9 @@ Tmpfs=/run/camera-assistant:rw,mode=0700,U
 Volume=ca-data:/data
 PublishPort=30415:30415/udp
 PublishPort=30415:30415/tcp
-# The control API over mutual TLS, for a client outside the container.
-PublishPort=18557:18557/tcp
-Environment=CA_CONTROL_LISTEN=[::]:18557
+# Optional public API for server information and health.
+PublishPort=127.0.0.1:18557:18557/tcp
+Environment=CA_API_LISTEN=[::]:18557
 # The host's LAN address, which browsers are told.
 Environment=CA_WEBRTC_ADVERTISE=192.168.1.10
 HealthCmd=["/ca-server", "ctl", "--socket", "/run/camera-assistant/ca-server.sock", "info"]
@@ -407,9 +404,7 @@ WantedBy=default.target
 
 `systemctl --user daemon-reload && systemctl --user start ca-server` starts
 it, and `loginctl enable-linger` starts it at boot without a login.
-`podman logs ca-server` shows the first client's pairing code and
-`podman exec ca-server /ca-server pair` makes another. Without the TLS listener a
-client reaches the socket only from inside the container, or from a
+A control client reaches the socket only from inside the container, or from a
 container that shares `/run/camera-assistant` as a volume and runs as 65532: the
 directory is 0700 and the socket 0600, both 65532's, so another uid
 cannot open it, whatever `CA_ALLOW_UID` admits.
@@ -430,8 +425,8 @@ The same as one `podman run`:
 ```sh
 podman run -d --name ca-server --read-only --cap-drop=all --security-opt=no-new-privileges \
   --tmpfs /run/camera-assistant:rw,mode=0700,U -v ca-data:/data \
-  -p 30415:30415/udp -p 30415:30415/tcp -p 18557:18557/tcp \
-  -e 'CA_CONTROL_LISTEN=[::]:18557' -e CA_WEBRTC_ADVERTISE=192.168.1.10 \
+  -p 30415:30415/udp -p 30415:30415/tcp -p 127.0.0.1:18557:18557/tcp \
+  -e 'CA_API_LISTEN=[::]:18557' -e CA_WEBRTC_ADVERTISE=192.168.1.10 \
   --pids-limit=512 --memory=1g \
   ghcr.io/<owner>/ca-server:<version>@sha256:<digest>
 ```
@@ -448,8 +443,7 @@ Core services drop to the same ids. The image sets both to 65532. This mode
 needs CAP_SETUID and CAP_SETGID for the drop and CAP_KILL for main to signal
 its children after the drop, and its socket and data directories may
 belong to root or to 65532: reaching 65532's as root takes
-CAP_DAC_OVERRIDE, and making the enrolled clients' directory for 65532
-takes CAP_CHOWN. The start as 65532 needs none of them.
+CAP_DAC_OVERRIDE. The start as 65532 needs none of them.
 
 A data volume of the 0.0.1 image, which started as root and dropped to
 65534, belongs to root and 65534 and is no use to 65532. Give it to 65532
@@ -490,84 +484,11 @@ container's. What the rootless network does to this, observed on
 
 ## Metrics with Prometheus
 
-The daemon serves its metrics at `GET /v0/metrics`, on the control socket
-and on the mutual-TLS control listener (`CA_CONTROL_LISTEN`), never
-anywhere without authentication. The scraper's `Accept` header picks the
-format, as Prometheus negotiates it: OpenMetrics 1.0, which Prometheus asks
-for by default, or the Prometheus text format 0.0.4, the fallback for
-anything else (a wildcard included).
-They are the numbers `metrics/get` returns: the supervisor's and each
-worker's memory and tasks, the WebRTC demux's counters, and each stream's
-counters, labelled with its stream id. A Prometheus scrapes them over the
-listener as a `metrics` client: its certificate's pin may read
-`/v0/metrics` and nothing else, so a leaked scraper key exposes the
-metrics, never control of the daemon. The commands below are those of the
-container above; `--socket` and `--data-dir` name the paths elsewhere.
+The private Unix socket serves `GET /v0/metrics`. The request's `Accept`
+header selects OpenMetrics 1.0 or Prometheus text 0.0.4. The response
+contains the same counters and process figures as `ca-server ctl metrics`.
+The public listener does not serve these metrics.
 
-1. On the Prometheus host, make its key and certificate. The private key
-   never leaves that host; the daemon only gets the certificate's pin:
-
-   ```sh
-   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-     -keyout ca-client.key -out ca-client.pem -days 36500 -subj "/CN=prometheus"
-   openssl x509 -in ca-client.pem -noout -fingerprint -sha256
-   ```
-
-   The fingerprint after `=` is the pin, taken as printed, in either case,
-   with or without the colons. The daemon never checks a client certificate's
-   validity (the pin is the authority, and removing it is how a client is
-   revoked), so the lifetime only matters to Prometheus. The listener
-   accepts ECDSA P-256 and Ed25519 keys only: an RSA key is refused in the
-   handshake.
-
-2. Enroll the pin as a `metrics` client, either fixed in the configuration
-   (`CA_METRICS_CLIENTS`, `--metrics-clients` or `[metrics] clients`,
-   comma-separated like `CA_CONTROL_CLIENTS`; a restart takes it), or at
-   once, with no restart, over the control socket, which keeps it in the
-   data directory:
-
-   ```sh
-   podman exec ca-server /ca-server ctl clients add <pin> metrics
-   ```
-
-   A pin is either a `control` or a `metrics` client: one given both roles
-   stops the start, and `clients add` refuses a pin that has the other
-   role until it is removed. `clients list` shows each pin's role.
-
-3. Copy the daemon's certificate to Prometheus, which trusts it as its CA
-   file and checks the DNS name `camera-assistant` in it:
-
-   ```sh
-   podman exec ca-server /ca-server identity --certificate > ca-server.pem
-   ```
-
-   It prints the certificate alone, never the key. An identity made before
-   the daemon put that name in its certificate has none, and the command
-   says so: `podman exec ca-server /ca-server identity --reissue` makes a new
-   certificate from the same key, which changes the pin, so every client
-   pairs again (and a client that pinned the old one by hand takes the new
-   one), and the daemon serves it once restarted.
-
-4. Scrape it:
-
-   ```yaml
-   scrape_configs:
-     - job_name: ca
-       scheme: https
-       metrics_path: /v0/metrics
-       static_configs: [{ targets: ["<host>:18557"] }]
-       tls_config:
-         ca_file: /etc/prometheus/ca-server.pem
-         server_name: camera-assistant
-         cert_file: /etc/prometheus/ca-client.pem
-         key_file: /etc/prometheus/ca-client.key
-   ```
-
-5. Revoke it with `podman exec ca-server /ca-server ctl clients remove <pin>`,
-   which closes its connections at once; a fixed pin goes from the
-   configuration instead.
-
-The metrics' names start with `ca_`, a counter's end in `_total`, and
-units are in the name (`_bytes`, `_seconds`). Over TLS, a `metrics`
-client is answered 403 on every other route and 404 on a path that does
-not exist. `mise run interop` runs this setup against a real Prometheus.
+```sh
+curl --unix-socket /run/camera-assistant/ca-server.sock http://localhost/v0/metrics
+```

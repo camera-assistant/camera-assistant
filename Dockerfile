@@ -9,14 +9,13 @@
 #
 #   podman run -d --name ca-server --read-only --cap-drop=all --security-opt=no-new-privileges \
 #     --tmpfs /run/camera-assistant:rw,mode=0700,U -v ca-data:/data \
-#     -p 30415:30415/udp -p 30415:30415/tcp -p 18557:18557/tcp \
+#     -p 30415:30415/udp -p 30415:30415/tcp -p 127.0.0.1:18557:18557/tcp \
 #     -e CA_WEBRTC_ADVERTISE=<the host's LAN address> \
-#     -e CA_CONTROL_LISTEN='[::]:18557' --pids-limit=512 --memory=1g \
+#     -e CA_API_LISTEN='[::]:18557' --pids-limit=512 --memory=1g \
 #     ghcr.io/<owner>/ca-server:<version>@sha256:<digest>
-#   podman logs ca-server              # the first client's pairing code
-#   podman exec ca-server /ca-server pair  # another one-time code
+#   curl -fsS http://localhost:18557/health
 #
-# Started as root instead (`--user 0`), it needs CAP_SETUID and CAP_SETGID, binds, and drops to
+# Started as root instead (`--user 0`), it needs CAP_SETUID, CAP_SETGID and CAP_KILL, binds, and drops to
 # CA_USER and CA_GROUP, the same 65532.
 #
 # A /data volume of the 0.0.1 image (root's, its clients directory 65534's) suits neither start:

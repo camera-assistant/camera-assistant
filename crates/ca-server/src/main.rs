@@ -1,7 +1,7 @@
 //! `ca-server`: a small, fast, memory-safe media daemon.
 //!
 //! One binary for main, supervisor, core services, workers and decoders, plus the
-//! `ctl` client and the `identity` and `pair` tools, dispatched from the
+//! `ctl` client, dispatched from the
 //! command line. The binary is the only
 //! place that names concrete sources, outputs and transcoders: it registers
 //! the ones its Cargo features enable and hands the registries to
@@ -34,7 +34,6 @@ mod cli;
 mod config;
 mod ctl;
 mod demand;
-mod identity;
 mod logging;
 
 /// Parses the command line and dispatches. Exit code 0 on a clean stop, 1
@@ -108,8 +107,6 @@ fn dispatch(cli: &Cli, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Ctl(args) => ctl::run(args),
-        Command::Identity(args) => identity::run(args),
-        Command::Pair(args) => ctl::pair(args),
     }
 }
 
@@ -470,6 +467,19 @@ fn run_core(
         .map(ca_store::Store::open)
         .transpose()
         .context("persistent settings")?;
+    let public = settings
+        .api_listen
+        .map(std::net::TcpListener::bind)
+        .transpose()
+        .context("public API socket")?;
+    let mut info = None;
+    if let Some(listener) = &public {
+        listener.set_nonblocking(true)?;
+        ca_public::Logs::enable();
+        if privileged {
+            info = Some(ca_public::ServerInfo::load(store.as_mut())?);
+        }
+    }
     let mut server = ca_supervisor::bind_api(&settings.supervisor).context("sockets")?;
     let ids = ca_sandbox::drop_privileges(&settings.sandbox)?;
     disable_core_dumps()?;
@@ -492,6 +502,9 @@ fn run_core(
         target_gid = settings.sandbox.gid,
         "core credentials applied"
     );
+    if public.is_some() && !privileged {
+        info = Some(ca_public::ServerInfo::load(store.as_mut())?);
+    }
     let (sender, demand) = tokio::sync::watch::channel(None);
     let registry = demand::registry(
         store,
@@ -507,10 +520,21 @@ fn run_core(
     }
     ca_supervisor::tree::run_services(
         ca_supervisor::helpers::Commands::new(),
-        demand::follow(socket, demand),
+        async move {
+            let follow = demand::follow(socket, demand);
+            if let Some((listener, hello)) = public.zip(info) {
+                tokio::join!(follow, async move {
+                    if let Err(error) = ca_public::serve(listener, hello, registry).await {
+                        tracing::error!(%error,"public API stopped");
+                    }
+                });
+            } else {
+                follow.await;
+                drop(registry);
+            }
+        },
         Some((server, private, settings.supervisor)),
     )?;
-    drop(registry);
     Ok(())
 }
 
@@ -651,7 +675,7 @@ mod tests {
     fn core_inherits_only_environment_variables_declared_by_serve() {
         let cli = Cli::command();
         let serve = cli.find_subcommand("serve").unwrap();
-        for name in ["CA_SOCKET", "CA_USER", "CA_CONTROL_LISTEN", "RUST_LOG"] {
+        for name in ["CA_SOCKET", "CA_USER", "CA_API_LISTEN", "RUST_LOG"] {
             assert!(core_uses_variable(serve, name.as_ref()), "{name}");
         }
         for name in ["CA_UNRELATED", "CA_SOCKET_SUFFIX", "HOME", "PATH", ""] {

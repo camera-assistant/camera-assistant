@@ -38,9 +38,7 @@ uv = "0.13.8" # the browser test's Python, Selenium and pytest, and its checks (
 # and HLS; ffmpeg alone serves raw MPEG-TS over HTTP.
 # Third-party tools on purpose, so the stream is not our own reading of the specs.
 "github:bluenviron/mediamtx" = "v1.21.4"
-# The scraper of the metrics test (`mise run interop`, the ignored `prometheus_` test): a real
-# Prometheus scraping the daemon over mutual TLS, so the exposition and Go's TLS path (the server
-# certificate's DNS name, `server_name`, the client certificate) are a third party's reading.
+# promtool validates the private socket metrics during interop.
 "github:prometheus/prometheus" = "3.16.0"
 # The RTSP samples use the LGPL build with OpenH264 and Kvazaar. Keep its bin/
 # out of PATH so it does not replace the existing interop encoders.
@@ -75,7 +73,13 @@ run = [
 
 [tasks.test-musl]
 description = "The tests on the host's static musl target (Linux only); from $CA_NEXTEST_ARCHIVE when set (CI)"
-run = 'CA_NEXTEST_TARGET="$(uname -m)-unknown-linux-musl" scripts/nextest.sh --no-tests=warn'
+# CI runs this task from source. Archive-only hosts need no Rust toolchain.
+run = """
+if [ -z "${CA_NEXTEST_ARCHIVE:-}" ]; then
+  python3 scripts/public-schema.py --check || exit 1
+fi
+CA_NEXTEST_TARGET="$(uname -m)-unknown-linux-musl" scripts/nextest.sh --no-tests=warn
+"""
 
 [tasks.test-archive]
 description = "The tests of the host's musl target, built and archived for other machines (CI's Build job), then the doctests"
@@ -173,7 +177,7 @@ description = "Serve the looped RTSP recordings on localhost, or verify them wit
 run = "python3 tests/rtsp/serve.py"
 
 [tasks.interop]
-description = "The daemon against MediaMTX with ffmpeg publishing: RTSP over TCP and UDP, video only and with AAC, PCMU and Opus; HLS with MPEG-TS and fMP4 segments, low-latency and over HTTPS with a pinned certificate; and ffmpeg's raw MPEG-TS over HTTP (the ignored `mediamtx_` and `ffmpeg_` tests); event recordings of MediaMTX's stream (H.264 with AAC, Opus, PCMU and G.722, H.265, a publisher restart inside a recording) checked by ffprobe, which decodes every frame (the ignored `mediamtx_iso14496_12_recording_` tests); an LL-HLS session read by ffmpeg as plain HLS, H.264 with AAC and with Opus, and decoded by ffprobe (the ignored `mediamtx_hls_ll_` tests); and ffprobe reading the recording muxer's fixtures (the ignored `ffprobe_` tests); and a real Prometheus scraping `GET /v0/metrics` over mutual TLS with an openssl-made P-256 client certificate, in OpenMetrics and in the Prometheus text format, a certificate never enrolled refused (the ignored `prometheus_` test)"
+description = "The daemon against MediaMTX with ffmpeg publishing: RTSP over TCP and UDP, video only and with AAC, PCMU and Opus; HLS with MPEG-TS and fMP4 segments, low-latency and over HTTPS with a pinned certificate; and ffmpeg's raw MPEG-TS over HTTP (the ignored `mediamtx_` and `ffmpeg_` tests); event recordings of MediaMTX's stream (H.264 with AAC, Opus, PCMU and G.722, H.265, a publisher restart inside a recording) checked by ffprobe, which decodes every frame (the ignored `mediamtx_iso14496_12_recording_` tests); an LL-HLS session read by ffmpeg as plain HLS, H.264 with AAC and with Opus, and decoded by ffprobe (the ignored `mediamtx_hls_ll_` tests); and ffprobe reading the recording muxer's fixtures (the ignored `ffprobe_` tests); promtool parsing the Unix socket metrics (prometheus_)"
 run = "CA_NEXTEST_TARGET=\"$(uname -m)-unknown-linux-musl\" scripts/nextest.sh -E 'binary_id(ca-server::interop) | binary_id(ca-server::metrics) | binary_id(ca-mux::fixtures)' --run-ignored only --no-tests=fail mediamtx_ ffmpeg_ ffprobe_ prometheus_"
 
 [tasks.load]

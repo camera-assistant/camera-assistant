@@ -8,7 +8,7 @@
 //! reconnect inside a recording is one `gap` event where the file's timeline
 //! has it, a recording's end ends the body with its last chunk, a worker crash
 //! cuts it, a recording nobody fetches ends `not_fetched`, two recordings run on one
-//! stream, and the mTLS listener serves the route as the socket does.
+//! stream over the private Unix socket.
 //! Needs the `source-rtsp` and `output-recording` features (the defaults).
 
 #![cfg(all(feature = "source-rtsp", feature = "output-recording"))]
@@ -31,7 +31,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ca_core::clock::{Clock, SystemClock};
-use ca_core::task::spawn_named;
 use ca_testing::fake_camera::{CameraAudio, HEIGHT, WIDTH};
 use ca_testing::{CameraConfig, FakeCamera};
 use common::mp4::{assert_starts_at_a_keyframe_without_holes, holes, ms, parse};
@@ -606,29 +605,12 @@ async fn ebu_r37_a_preloaded_recording_starts_at_a_keyframe_prerecord_ms_old_wit
     pcmu.stop().await;
 }
 
-/// Two recordings run on one stream at once, one fetched over the socket and
-/// one over the mutual-TLS listener, which serves the same route; a third
-/// is refused `limit_reached` (`max_recordings_per_stream`). A recording without audio
-/// has one track, and one asking nothing before now starts at the newest
-/// keyframe.
+/// Concurrent socket fetches keep their own tracks and enforce the per-stream limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rfc9112_7_1_two_recordings_of_one_stream_come_whole_over_the_socket_and_the_mtls_listener()
-{
-    use std::os::unix::fs::DirBuilderExt as _;
-
-    use ca_core::fingerprint::Fingerprint;
-    use ca_testing::control_tls::{self, ClientCert, ClientIdentity};
-
+async fn rfc9112_7_1_two_recordings_of_one_stream_come_whole_over_the_socket() {
     let cam = camera(Some(CameraAudio::Aac)).await;
-    let client = ClientIdentity::generate().unwrap();
     let dir = socket_dir("recording-two");
-    let data = dir.join("data");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&data)
-        .unwrap();
     let socket = dir.join("ca-server.sock");
-    let pin = client.pin.to_string();
     let mut daemon = Daemon::start(
         &[
             "--webrtc-udp-listen",
@@ -639,17 +621,9 @@ async fn rfc9112_7_1_two_recordings_of_one_stream_come_whole_over_the_socket_and
             socket.to_str().expect("utf-8 path"),
             "--log-format",
             "json",
-            "--control-listen",
-            "127.0.0.1:0",
         ],
-        &[
-            ("CA_CONTROL_CLIENTS", &pin),
-            ("CA_DATA_DIR", data.to_str().expect("utf-8 path")),
-        ],
+        &[],
     );
-    let bound = json(&daemon.wait_for("control TLS listener bound"));
-    let listener: std::net::SocketAddr = bound["addr"].as_str().unwrap().parse().unwrap();
-    let server_pin = Fingerprint::parse(bound["server_pin"].as_str().unwrap()).unwrap();
     daemon.wait_for("\"event\":\"ready\"");
     let mut control = Control::connect(&socket).await;
     control.put("front", &cam.url(), true, 10_000).await;
@@ -667,14 +641,7 @@ async fn rfc9112_7_1_two_recordings_of_one_stream_come_whole_over_the_socket_and
     let (video_only, second) = control
         .start_recording(json!({ "stream_id": "front", "duration_ms": 1_000, "audio": false }))
         .await;
-    let config =
-        control_tls::client_config(server_pin, ClientCert::Own(&client), control_tls::TLS13)
-            .unwrap();
-    let tls = control_tls::connect(listener, config).await.expect("mTLS");
-    let over_tls = spawn_named(
-        "recording-fetch",
-        fetch(tls, second["url"].as_str().unwrap().to_owned()),
-    );
+    let second_fetch = fetch_on_socket(&socket, second["url"].as_str().unwrap()).await;
     let third = control
         .send(json!({ "type": "recording/create", "stream_id": "front", "duration_ms": 1_000 }))
         .await;
@@ -698,7 +665,9 @@ async fn rfc9112_7_1_two_recordings_of_one_stream_come_whole_over_the_socket_and
     assert!(mp4.audio(&fetched.bytes).is_some(), "with its audio");
 
     let events = control.until_closed(video_only).await;
-    let fetched = within("the listener's body", over_tls).await.unwrap();
+    let fetched = within("the second socket body", second_fetch)
+        .await
+        .unwrap();
     let recording_id = second["recording_id"].as_str().unwrap();
     assert_ended_whole(&fetched, recording_id, &events, "completed");
     assert_eq!(events[0]["audio"], Value::Null, "{events:?}");

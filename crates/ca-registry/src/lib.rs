@@ -34,14 +34,14 @@ pub enum Error {
     Store(#[from] ca_store::Error),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Owner {
     Local,
     HomeAssistant,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Off,
@@ -49,14 +49,14 @@ pub enum Mode {
     Continuous,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stream {
     Main,
     Sub,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recording {
     pub mode: Mode,
@@ -64,7 +64,7 @@ pub struct Recording {
     pub pre_roll: u32,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "source",
     content = "streams",
@@ -77,8 +77,10 @@ pub enum Source {
 }
 
 /// Input is deliberately neither printable nor serializable.
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct Input {
     pub name: String,
+    #[serde(flatten)]
     pub source: Source,
     pub recording: Recording,
     pub enabled: bool,
@@ -86,7 +88,7 @@ pub struct Input {
 }
 
 /// A validated public record. Only the registry constructs one.
-#[derive(Clone, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize)]
 pub struct Camera {
     id: String,
     owner: Owner,
@@ -104,7 +106,7 @@ impl Camera {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credentials {
     username: String,

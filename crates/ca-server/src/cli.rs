@@ -1,19 +1,17 @@
 //! The command line: subcommands, flags and their `CA_*` environment
 //! variables, plus `RUST_LOG`. Flags alone are enough: everything has a
-//! default except `--socket` (and `--data-dir` once `--control-listen` is
-//! set).
+//! default except `--socket`.
 
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
-use ca_core::fingerprint::Fingerprint;
 use ca_supervisor::AdvertisedAddress;
 use clap::{Args, Parser, Subcommand};
 
 use crate::config::{LogFormat, TcpListen};
-use crate::ctl::{CtlArgs, PairArgs};
+use crate::ctl::CtlArgs;
 
 /// The one binary.
 #[derive(Debug, Parser)]
@@ -41,39 +39,6 @@ pub(crate) enum Command {
     Worker(WorkerArgs),
     /// Talk to a running daemon over its control socket; prints JSON.
     Ctl(CtlArgs),
-    /// Print the pin of the control TLS listener's certificate, the SHA-256
-    /// clients check, from the data directory; or the certificate itself, or
-    /// replace it with one that names the DNS name `camera-assistant`.
-    Identity(IdentityArgs),
-    /// Print a one-time code that pairs a client with the control TLS
-    /// listener, asking the daemon over its control socket.
-    Pair(PairArgs),
-}
-
-/// `ca-server identity`.
-#[derive(Debug, Args)]
-pub(crate) struct IdentityArgs {
-    /// The daemon's data directory, as `serve` has it.
-    #[arg(long, env = "CA_DATA_DIR", value_name = "PATH")]
-    pub(crate) data_dir: PathBuf,
-
-    /// The uid `serve` drops to, as it has it: run as root, this reads a
-    /// data directory that belongs to that uid, as a start as root does.
-    #[arg(long, env = "CA_USER", value_name = "UID")]
-    pub(crate) user: Option<u32>,
-
-    /// Print the certificate as PEM instead of its pin, never the key: what
-    /// a client that verifies the daemon by name (Prometheus) trusts as its
-    /// CA file, with `camera-assistant` as the server name.
-    #[arg(long, conflicts_with = "reissue")]
-    pub(crate) certificate: bool,
-
-    /// Replace the certificate with one from the same key that names the
-    /// DNS name `camera-assistant`, as an identity made by an older daemon does not,
-    /// and print its pin. The pin changes: every client must pair again,
-    /// and the daemon serves the new certificate once restarted.
-    #[arg(long)]
-    pub(crate) reissue: bool,
 }
 
 /// `ca-server worker`: the flags the supervisor passes. No environment, no
@@ -174,36 +139,11 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "CA_ALLOW_UID", value_name = "UID")]
     pub(crate) allow_uid: Option<u32>,
 
-    /// The control API over mutual TLS on this address, next to the socket;
-    /// off unless set. Needs `--data-dir`. Starts without a client pin too:
-    /// with no client allowed or paired, it logs a pairing code at startup.
-    #[arg(long, env = "CA_CONTROL_LISTEN", value_name = "ADDR")]
-    pub(crate) control_listen: Option<SocketAddr>,
+    /// Optional public HTTP and WebSocket listener. Disabled unless set.
+    #[arg(long, env = "CA_API_LISTEN", value_name = "ADDR")]
+    pub(crate) api_listen: Option<SocketAddr>,
 
-    /// The client certificates allowed on the control TLS listener, by their
-    /// SHA-256 (64 hex digits, colons between the pairs optional),
-    /// comma-separated.
-    #[arg(
-        long,
-        env = "CA_CONTROL_CLIENTS",
-        value_name = "PIN,...",
-        value_delimiter = ','
-    )]
-    pub(crate) control_clients: Option<Vec<Fingerprint>>,
-
-    /// The client certificates allowed on the control TLS listener to read
-    /// `GET /v0/metrics` and nothing else (a Prometheus scraper), by their
-    /// SHA-256 as `--control-clients` takes them, comma-separated. A pin in
-    /// both lists stops the start.
-    #[arg(
-        long,
-        env = "CA_METRICS_CLIENTS",
-        value_name = "PIN,...",
-        value_delimiter = ','
-    )]
-    pub(crate) metrics_clients: Option<Vec<Fingerprint>>,
-
-    /// Persistent settings, secrets and optional control TLS identity.
+    /// Persistent settings and secrets.
     /// Must exist, belong to the starting uid
     /// (or, started as root, to `--user`) and give the group and others no
     /// access (mode 0700 or stricter).

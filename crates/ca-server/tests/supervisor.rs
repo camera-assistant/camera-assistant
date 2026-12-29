@@ -47,7 +47,6 @@ fn supervisor_with(connects: NonZeroUsize) -> Supervisor {
         socket: PathBuf::from("/nonexistent/ca-server.sock"),
         owners: ca_supervisor::Owners::only(0),
         allow_uid: 0,
-        control_tls: None,
         udp_listen: "[::]:18556".parse().unwrap(),
         tcp_listen: None,
         advertise: Vec::new(),

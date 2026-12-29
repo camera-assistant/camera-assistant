@@ -2,8 +2,7 @@
 //!
 //! Speaks the WebSocket API like any other client: connect, `hello`, one
 //! command, its `result`, and for a subscription the events after it.
-//! Results and events are printed as JSON on stdout, which only this and
-//! `ca-server identity` write to; a failed result prints its `error` and exits 1.
+//! Results and events go to stdout. A failed result prints its error and exits 1.
 //! `recording create` writes its lines through tokio's stdout, on the blocking
 //! pool, so a stdout that takes no bytes holds back its lines, never the
 //! recording's events or its body.
@@ -11,10 +10,7 @@
 //! connection to the same socket (`GET /v0/recording/{recording_id}`), as any client
 //! does.
 
-#![expect(
-    clippy::print_stdout,
-    reason = "`ca-server ctl` output is one of the binary's two stdout writers, with `ca-server identity` (Cargo.toml lints)"
-)]
+#![expect(clippy::print_stdout, reason = "ctl writes command results to stdout")]
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -73,12 +69,6 @@ pub(crate) enum CtlCommand {
         /// What to do.
         #[command(subcommand)]
         command: RecordingCommand,
-    },
-    /// The control TLS listener's clients.
-    Clients {
-        /// What to do.
-        #[command(subcommand)]
-        command: ClientsCommand,
     },
     /// Send one command as written and print every frame up to its result;
     /// `id` is filled in when missing.
@@ -183,40 +173,6 @@ pub(crate) enum RecordingCommand {
     },
 }
 
-/// `ca-server ctl clients ...`.
-#[derive(Debug, Subcommand)]
-pub(crate) enum ClientsCommand {
-    /// Every client certificate pin the TLS listener lets in, fixed by the
-    /// configuration or enrolled by pairing or `add`, with its role.
-    List,
-    /// Enroll a client certificate's pin with a role, for a client that
-    /// cannot pair: `metrics` may only read `GET /v0/metrics` (a Prometheus
-    /// scraper), `control` may do everything. Succeeds when the pin is
-    /// already enrolled with that role.
-    Add {
-        /// The client certificate's SHA-256, 64 hex digits, optionally with
-        /// a colon between each pair, in any case.
-        pin: String,
-        /// `control` or `metrics`.
-        role: String,
-    },
-    /// Remove an enrolled client and close its connections; succeeds when
-    /// it is not enrolled.
-    Remove {
-        /// The client certificate's SHA-256, 64 hex digits, optionally with
-        /// a colon between each pair.
-        pin: String,
-    },
-}
-
-/// `ca-server pair`.
-#[derive(Debug, Args)]
-pub(crate) struct PairArgs {
-    /// The daemon's control socket.
-    #[arg(long, env = "CA_SOCKET", value_name = "PATH")]
-    pub(crate) socket: PathBuf,
-}
-
 /// `future` on a small runtime of its own. The runtime is left without
 /// waiting for its blocking threads: a write to the recording's file that never
 /// returns (a FIFO nobody reads) would otherwise hold the process after an
@@ -229,27 +185,6 @@ fn on_runtime<T>(future: impl Future<Output = anyhow::Result<T>>) -> anyhow::Res
     let out = runtime.block_on(future);
     runtime.shutdown_background();
     out
-}
-
-/// Asks the daemon for a pairing code (`pairing/create`) and prints the
-/// code alone, to be copied into the client; a refusal prints the error
-/// and exits 1.
-pub(crate) fn pair(args: &PairArgs) -> anyhow::Result<ExitCode> {
-    on_runtime(async {
-        let mut client = Client::connect(&args.socket).await?;
-        let frame = client.call(json!({ "type": "pairing/create" })).await?;
-        let code = frame
-            .get("result")
-            .and_then(|result| result.get("code"))
-            .and_then(Value::as_str);
-        Ok(match code {
-            Some(code) => {
-                println!("{code}");
-                ExitCode::SUCCESS
-            }
-            None => report(&frame, false),
-        })
-    })
 }
 
 /// Runs the command on a small runtime of its own; the exit code is 0 for
@@ -301,13 +236,6 @@ fn command_of(command: &CtlCommand, stdin: impl Read) -> anyhow::Result<Value> {
         CtlCommand::Info => json!({ "type": "info" }),
         CtlCommand::Metrics => json!({ "type": "metrics/get" }),
         CtlCommand::Schema => json!({ "type": "schema" }),
-        CtlCommand::Clients { command } => match command {
-            ClientsCommand::List => json!({ "type": "clients/list" }),
-            ClientsCommand::Add { pin, role } => {
-                json!({ "type": "clients/add", "pin": pin, "role": role })
-            }
-            ClientsCommand::Remove { pin } => json!({ "type": "clients/remove", "pin": pin }),
-        },
         CtlCommand::Stream { command } => match command {
             StreamCommand::List => json!({ "type": "stream/list" }),
             StreamCommand::Get { stream_id } => {
@@ -971,30 +899,6 @@ mod tests {
         assert_eq!(
             command_of(&CtlCommand::Schema, b"".as_slice()).unwrap(),
             json!({ "type": "schema" })
-        );
-        let clients = |command| CtlCommand::Clients { command };
-        assert_eq!(
-            command_of(&clients(ClientsCommand::List), b"".as_slice()).unwrap(),
-            json!({ "type": "clients/list" })
-        );
-        assert_eq!(
-            command_of(
-                &clients(ClientsCommand::Remove { pin: "ab".into() }),
-                b"".as_slice()
-            )
-            .unwrap(),
-            json!({ "type": "clients/remove", "pin": "ab" })
-        );
-        assert_eq!(
-            command_of(
-                &clients(ClientsCommand::Add {
-                    pin: "ab".into(),
-                    role: "metrics".into()
-                }),
-                b"".as_slice()
-            )
-            .unwrap(),
-            json!({ "type": "clients/add", "pin": "ab", "role": "metrics" })
         );
         let stream = |command| CtlCommand::Stream { command };
         assert_eq!(
