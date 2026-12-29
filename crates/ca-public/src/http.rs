@@ -143,10 +143,10 @@ pub async fn protected(
     headers: HeaderMap,
     uri: Uri,
     method: axum::http::Method,
-) -> StatusCode {
+) -> Response {
     // Content handlers land with playback and the web interface.
     if ingress(&s, peer, &headers) {
-        return StatusCode::NOT_FOUND;
+        return StatusCode::NOT_FOUND.into_response();
     }
     if method == axum::http::Method::GET
         && let Some(key) = &s.auth.media
@@ -154,12 +154,16 @@ pub async fn protected(
         && let Ok(now) = SystemClock.wall_now().duration_since(std::time::UNIX_EPOCH)
         && key.verify(uri.path(), query, now.as_secs())
     {
-        return StatusCode::NOT_FOUND;
+        return StatusCode::NOT_FOUND.into_response();
     }
     if let Some(token) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        // RFC 9110 §11.1 and RFC 6750 §2.1. Only the scheme folds case.
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .map(|(_, token)| token.trim_start_matches(' '))
+        .filter(|token| !token.is_empty())
     {
         let token = token.to_owned();
         if spawn_blocking_named("auth.bearer", move || {
@@ -170,8 +174,13 @@ pub async fn protected(
         .await
         .unwrap_or(false)
         {
-            return StatusCode::NOT_FOUND;
+            return StatusCode::NOT_FOUND.into_response();
         }
     }
-    StatusCode::UNAUTHORIZED
+    // RFC 9110 §15.5.2
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+    )
+        .into_response()
 }

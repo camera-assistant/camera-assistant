@@ -179,6 +179,7 @@ async fn accept(listener: tokio::net::TcpListener, services: Services) {
     }
 }
 
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn send(socket: &mut WebSocket, value: &impl serde::Serialize) -> bool {
@@ -198,6 +199,10 @@ async fn session(mut socket: WebSocket, mut s: Services) {
         return;
     }
     let mut events: Option<Subscription> = None;
+    // One deadline covers the first command and password queue, even if
+    // the client keeps sending control frames.
+    let deadline = tokio::time::sleep(LOGIN_TIMEOUT);
+    tokio::pin!(deadline);
     let mut active = s.auth.active.subscribe();
     loop {
         if s.identity
@@ -210,10 +215,22 @@ async fn session(mut socket: WebSocket, mut s: Services) {
         }
         tokio::select! {
             biased;
+            _ = &mut deadline, if s.identity.is_none() => {
+                let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
+                break;
+            }
             _ = active.changed() => continue,
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Text(text))) => {
-                    let reply = dispatch(&mut s, &text, &mut events).await;
+                    let pending_login = s.identity.is_none();
+                    let reply = tokio::select! {
+                        biased;
+                        _ = &mut deadline, if pending_login => {
+                            let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
+                            break;
+                        }
+                        reply = dispatch(&mut s, &text, &mut events) => reply,
+                    };
                     if !send(&mut socket, &reply).await {
                         break;
                     }
@@ -291,8 +308,8 @@ async fn dispatch(s: &mut Services, text: &str, events: &mut Option<Subscription
         let registry = s.registry.clone();
         let ingress = s.ingress;
         let permit = if matches!(login, Login::Password { .. }) {
-            let Ok(permit) = s.auth.passwords.clone().try_acquire_owned() else {
-                return failure(Code::Unauthorized);
+            let Ok(permit) = s.auth.passwords.clone().acquire_owned().await else {
+                return failure(Code::InternalError);
             };
             Some(permit)
         } else {

@@ -364,6 +364,8 @@ async fn setup_password_token_restart_and_revocation() {
     let addr = listen(s.clone()).await;
     let page = request(addr, "/setup", "", "").await;
     assert!(page.starts_with("HTTP/1.1 200"));
+    assert!(page.contains("12 to 1024 UTF-8 bytes"));
+    assert!(!page.contains("minlength"));
     let nonce = page
         .split("name=\"nonce\" value=\"")
         .nth(1)
@@ -376,7 +378,13 @@ async fn setup_password_token_restart_and_revocation() {
             .await
             .starts_with("HTTP/1.1 403")
     );
-    let form = format!("username=admin&password=sentinel-test-only&nonce={nonce}");
+    let short = format!("username=admin&password=短短短&nonce={nonce}");
+    assert!(
+        request(addr, "/setup", "", &short)
+            .await
+            .starts_with("HTTP/1.1 400")
+    );
+    let form = format!("username=admin&password=短短短短&nonce={nonce}");
     assert!(
         request(addr, "/setup", "", &form)
             .await
@@ -403,8 +411,18 @@ async fn setup_password_token_restart_and_revocation() {
         .await["error_code"],
         "unauthorized"
     );
-    let login = json!({"username":"admin","password":"sentinel-test-only"});
-    let mut user = signed_in(s.clone(), login.clone()).await;
+    let login = json!({"username":"admin","password":"短短短短"});
+    // A concurrent password check must wait for the sole Argon2 slot.
+    let permit = s.auth.passwords.acquire().await.unwrap();
+    let pending = signed_in(s.clone(), login.clone());
+    tokio::pin!(pending);
+    assert!(
+        timeout(Duration::from_millis(100), &mut pending)
+            .await
+            .is_err()
+    );
+    drop(permit);
+    let mut user = pending.await;
     let created = call(
         &mut user,
         "auth/token_create",
@@ -422,7 +440,7 @@ async fn setup_password_token_restart_and_revocation() {
     assert!(config.contains("$argon2id$"));
     for file in ["config.json", "secrets.json"] {
         let text = std::fs::read_to_string(dir.join(file)).unwrap();
-        assert!(!text.contains("sentinel") && !text.contains(token));
+        assert!(!text.contains("短短短短") && !text.contains(token));
     }
     let bearer = format!("Authorization: Bearer {token}\r\n");
     assert!(
@@ -430,6 +448,25 @@ async fn setup_password_token_restart_and_revocation() {
             .await
             .starts_with("HTTP/1.1 404")
     );
+    let mixed = format!("Authorization: bEaReR   {token}\r\n");
+    assert!(
+        request(addr, "/", &mixed, "")
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    for headers in [
+        "",
+        "Authorization: Basic abc\r\n",
+        "Authorization: Bearer wrong\r\n",
+    ] {
+        let denied = request(addr, "/", headers, "").await;
+        assert!(denied.starts_with("HTTP/1.1 401"));
+        assert!(
+            denied
+                .to_ascii_lowercase()
+                .contains("www-authenticate: bearer\r\n")
+        );
+    }
     let saved = open(true);
     let mut client = signed_in(saved.clone(), json!({"token":token})).await;
     assert_eq!(
@@ -564,4 +601,59 @@ async fn rfc2104_media_links_are_limited_to_the_exact_path_and_expiry() {
         );
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn ping_does_not_extend_login_deadline_and_signed_in_sessions_survive() {
+    let mut idle = connect(services(None)).await;
+    read(&mut idle).await;
+    let mut admin = connect(services(Some(Owner::Local))).await;
+    read(&mut admin).await;
+    tokio::time::pause();
+    tokio::time::advance(LOGIN_TIMEOUT / 2).await;
+    tokio::time::resume();
+    idle.send(Frame::Ping(Default::default())).await.unwrap();
+    assert!(matches!(idle.next().await, Some(Ok(Frame::Pong(_)))));
+    tokio::time::pause();
+    tokio::time::advance(LOGIN_TIMEOUT / 2 + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), idle.next()).await.unwrap(),
+        Some(Ok(Frame::Close(_)))
+    ));
+    assert!(
+        call(&mut admin, "server/info", json!({}))
+            .await
+            .get("result")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn password_queue_is_bounded_by_the_same_login_deadline() {
+    let s = services(None);
+    let _busy = s.auth.passwords.acquire().await.unwrap();
+    let mut ws = connect(s.clone()).await;
+    read(&mut ws).await;
+    ws.send(Frame::text(
+        json!({
+            "message_id":"1","command":"auth/login",
+            "args":{"username":"user","password":"test-only"}
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), ws.next())
+            .await
+            .is_err()
+    );
+    tokio::time::pause();
+    tokio::time::advance(LOGIN_TIMEOUT).await;
+    tokio::time::resume();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), ws.next()).await.unwrap(),
+        Some(Ok(Frame::Close(_)))
+    ));
 }

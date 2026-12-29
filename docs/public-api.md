@@ -39,7 +39,10 @@ Connect at `/ws`. The first text frame carries `server_id`, `server_version`,
 `schema_version` and `min_supported_schema_version`. Send JSON text frames
 of at most 64 KiB, one command per frame. Send `auth/login` first. A failed
 login or any other first command closes the connection after the error reply.
-Wait for a successful reply before sending further commands.
+Complete sign-in within 15 seconds of the greeting. Ping and pong frames
+do not extend the deadline. Password checks wait for a single hashing slot
+within this deadline. Wait for a successful reply before sending further
+commands.
 
 ```json
 {"message_id":"1","command":"auth/login","args":{"token":"<your token>"}}

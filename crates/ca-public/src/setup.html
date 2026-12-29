@@ -9,7 +9,7 @@
   <form method="post">
     <input type="hidden" name="nonce" value="{{nonce}}">
     <p><label>Username <input name="username" autocomplete="username" required maxlength="128"></label></p>
-    <p><label>Password <input type="password" name="password" autocomplete="new-password" minlength="12" required></label></p>
+    <p><label>Password (12 to 1024 UTF-8 bytes) <input type="password" name="password" autocomplete="new-password" required></label></p>
     <button>Create administrator</button>
   </form>
 </main>
