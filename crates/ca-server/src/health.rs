@@ -133,19 +133,20 @@ impl Sample {
             ("landlock.fs", report.landlock.fs == LayerStatus::Enforced),
             ("landlock.net", report.landlock.net == LayerStatus::Enforced),
         ] {
-            let (state, reason) = if enforced {
-                (HealthState::Ok, "enforced")
-            } else {
-                let note = report.notes.iter().find(|n| {
-                    n.starts_with(layer)
-                        || (layer.starts_with("landlock.")
-                            && n.starts_with("landlock: not supported"))
-                });
-                (
-                    HealthState::Warning,
-                    note.and_then(|s| s.split_once(": "))
-                        .map_or("not enforced by this host", |(_, reason)| reason),
-                )
+            // Landlock reports partial protection as Enforced with a
+            // layer-specific diagnostic. Keep that diagnostic visible.
+            let diagnostic = report.notes.iter().find_map(|note| {
+                let (name, reason) = note.split_once(": ")?;
+                (name == layer
+                    || (name == "landlock"
+                        && layer.starts_with("landlock.")
+                        && reason.starts_with("not supported")))
+                .then_some(reason)
+            });
+            let (state, reason) = match diagnostic {
+                Some(reason) => (HealthState::Warning, reason),
+                None if enforced => (HealthState::Ok, "enforced"),
+                None => (HealthState::Warning, "not enforced by this host"),
             };
             self.items.push(item(
                 format!("sandbox.{role}.{layer}"),
@@ -390,6 +391,43 @@ mod tests {
         assert!(!text.contains(&format!("worker.c{limit:05}")));
         assert!(text.contains("helper.test"));
         assert_eq!(sample.items.len(), limit + 2);
+    }
+
+    #[test]
+    fn partial_landlock_warns_only_for_the_affected_layer_on_each_role() {
+        let reason = "partially enforced; the kernel lacks some of the requested access rights";
+        for role in ["supervisor", "worker.c1"] {
+            for layer in ["landlock.fs", "landlock.net"] {
+                let mut sample = Sample::default();
+                sample.sandbox(
+                    role,
+                    &SandboxInfo {
+                        uid: 1,
+                        gid: 1,
+                        no_new_privs: true,
+                        seccomp: LayerStatus::Enforced,
+                        landlock: ca_api_types::info::LandlockInfo {
+                            fs: LayerStatus::Enforced,
+                            net: LayerStatus::Enforced,
+                            abi: 4,
+                        },
+                        notes: vec![
+                            "landlock: unrelated path not granted: missing".into(),
+                            format!("{layer}: {reason}"),
+                        ],
+                    },
+                );
+                let warnings: Vec<_> = sample
+                    .items
+                    .iter()
+                    .filter(|i| i.state != HealthState::Ok)
+                    .collect();
+                assert_eq!(warnings.len(), 1);
+                assert_eq!(warnings[0].state, HealthState::Warning);
+                assert_eq!(warnings[0].key, format!("sandbox.{role}.{layer}"));
+                assert_eq!(warnings[0].message, format!("{role} {layer}: {reason}"));
+            }
+        }
     }
 
     #[test]

@@ -147,7 +147,7 @@ finishes its first sample. Core waits two seconds between samples.
   once, under its first active connection ID as in supervisor metrics. Unavailable counters are
   omitted. Main passes core a read-only handle to its own `smaps_rollup`.
 - `sandbox.<role>.<layer>` reports each supervisor and worker protection.
-  A warning explains why a layer is unavailable.
+  A warning explains why a layer is unavailable or only partially enforced.
 
 Scrape `GET /v0/metrics` with `Authorization: Bearer <API token>`, including
 through Supervisor ingress. The response contains the supervisor's Prometheus
