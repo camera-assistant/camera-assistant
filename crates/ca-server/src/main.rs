@@ -34,6 +34,7 @@ mod cli;
 mod config;
 mod ctl;
 mod demand;
+mod health;
 mod logging;
 
 /// Parses the command line and dispatches. Exit code 0 on a clean stop, 1
@@ -221,8 +222,9 @@ fn worker(args: &WorkerArgs) -> anyhow::Result<()> {
         .ok()
         .map(std::os::fd::OwnedFd::from);
     let profile = Profile::Worker { connect_ports };
-    let _report = ca_sandbox::apply(&profile, &sandbox).context("sandbox")?;
+    let report = ca_sandbox::apply(&profile, &sandbox).context("sandbox")?;
     let settings = ca_worker::Settings {
+        sandbox: Some(serde_json::to_string(&sandbox_info(&report))?),
         live: live_settings(args),
         worker_threads: args.worker_threads,
         limits: track_limits(args),
@@ -451,6 +453,7 @@ fn root_owned_data(starting_uid: u32, data: Option<&std::path::Path>) -> bool {
 
 /// Core owns the authenticated API and consumes worker pipes after dropping privileges.
 fn run_core(
+    main_memory: Option<ca_supervisor::memory::MemoryProbe>,
     settings: config::Settings,
     parent: i32,
     socket: std::path::PathBuf,
@@ -520,13 +523,15 @@ fn run_core(
     }
     ca_supervisor::tree::run_services(
         ca_supervisor::helpers::Commands::new(),
-        move || {
+        move |health| {
+            let state = ca_public::Health::default();
             let (api, retained) = match public.zip(info) {
                 Some((listener, hello)) => (
                     Some(ca_public::prepare(
                         listener,
                         hello,
                         registry,
+                        state.clone(),
                         settings.ingress_peer,
                         settings.ingress_origin,
                     )?),
@@ -539,7 +544,7 @@ fn run_core(
                 let _registry = retained;
                 let follow = demand::follow(socket, demand);
                 if let Some(api) = api {
-                    tokio::join!(follow, api);
+                    tokio::join!(follow, api, health::run(state, health, main_memory, parent));
                 } else {
                     follow.await;
                 }
@@ -556,6 +561,11 @@ fn serve(args: &ServeArgs, matches: &ArgMatches, core: bool) -> anyhow::Result<(
     // Protect main before it reads the snapshot. The supervisor also
     // reapplies PR_SET_DUMPABLE in its sandbox after dropping privileges.
     disable_core_dumps()?;
+    let main_memory = if core {
+        ca_supervisor::tree::core_input()?
+    } else {
+        None
+    };
     let (settings, provenance, text) = config::load(args, matches).context("configuration")?;
     logging::init(
         settings.log.format,
@@ -577,6 +587,7 @@ fn serve(args: &ServeArgs, matches: &ArgMatches, core: bool) -> anyhow::Result<(
     let private = ipc_socket(&settings.supervisor.socket, &socket, parent);
     if core {
         return run_core(
+            main_memory,
             settings,
             parent,
             socket,

@@ -210,6 +210,34 @@ pub async fn protected(
     {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if bearer(s, &headers).await {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    challenge()
+}
+
+// The scrape endpoint never trusts browser ingress or a signed media URL.
+pub async fn metrics(State(s): State<Services>, headers: HeaderMap) -> Response {
+    if !bearer(s.clone(), &headers).await {
+        return challenge();
+    }
+    let Some(body) = s.health.0.borrow().metrics.clone() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn bearer(s: Services, headers: &HeaderMap) -> bool {
     let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
     if let Some(token) = credentials
         .next()
@@ -230,9 +258,13 @@ pub async fn protected(
         .await
         .unwrap_or(false)
         {
-            return StatusCode::NOT_FOUND.into_response();
+            return true;
         }
     }
+    false
+}
+
+fn challenge() -> Response {
     // RFC 9110 §15.5.2
     (
         StatusCode::UNAUTHORIZED,

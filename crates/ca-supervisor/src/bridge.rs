@@ -51,6 +51,8 @@ enum Request {
     Failed(String, HlsCloseReason),
     /// Touch an HLS session and name its window.
     Touch(String),
+    /// Core health snapshot.
+    Health,
     /// HTTP metrics.
     Metrics,
     /// Close all clients before orderly shutdown.
@@ -151,6 +153,28 @@ async fn dispatch(s: &Supervisor, request: Request, mut tx: Sender) -> Result<()
                 drop(tx);
             }
             Ok(())
+        }
+        Request::Health => {
+            let workers = s
+                .shared
+                .lock()
+                .connections
+                .values()
+                .filter_map(|connection| {
+                    let worker = connection.snapshot.worker.as_ref()?;
+                    Some((worker.pid, worker.sandbox.as_deref()?.clone()))
+                })
+                .collect();
+            let metrics = s.metrics_snapshot().await;
+            send(
+                &mut tx,
+                &metrics.map(|metrics| HealthSnapshot {
+                    metrics,
+                    workers,
+                    sandbox: s.info().sandbox,
+                }),
+            )
+            .await
         }
         Request::Metrics => send(&mut tx, &s.metrics_snapshot().await).await,
         Request::Shutdown => {
@@ -280,7 +304,7 @@ fn same_user(socket: &UnixStream) -> bool {
 
 /// Ordered, bounded queue to the current supervisor. Abandon an overloaded
 /// link rather than lose cleanup messages or leak subscriptions.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Link {
     /// Request and optional reply socket.
     requests: mpsc::Sender<(Request, Option<OwnedFd>)>,
@@ -553,6 +577,7 @@ pub(crate) const SHUTDOWN_NOTICE: Duration = Duration::from_millis(300);
 /// Reconnect without replacing the API listeners or accepting queued
 /// commands from a previous generation.
 pub(crate) async fn frontend(
+    health: HealthSource,
     server: ca_api::Server,
     path: PathBuf,
     settings: Settings,
@@ -576,6 +601,9 @@ pub(crate) async fn frontend(
             requests,
             gone: gone.clone(),
         };
+        if let Ok(mut current) = health.link.lock() {
+            *current = Some(link.clone());
+        }
         if let Some(sender) = &mut publish {
             sender.send_replace(link.clone());
         } else {
@@ -639,6 +667,68 @@ pub(crate) fn window_link(s: Arc<Supervisor>) -> (Link, impl Future<Output = ()>
         dispatch(&s, request, reply).await.unwrap();
         assert!(queue.recv().await.is_none());
     })
+}
+
+/// One generation's private health data. No camera addresses or credentials.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HealthSnapshot {
+    /// Existing process and stream counters.
+    pub metrics: ca_api_types::Metrics,
+    /// Supervisor startup report.
+    pub sandbox: ca_api_types::info::SandboxInfo,
+    /// Startup reports keyed by the PID known to the supervisor.
+    pub workers: std::collections::BTreeMap<u32, ca_api_types::info::SandboxInfo>,
+}
+
+impl HealthSnapshot {
+    /// Render the same capped exposition as the control listener.
+    pub fn prometheus(&self) -> Option<String> {
+        ca_api::exporter::prometheus(&self.metrics).ok()
+    }
+}
+
+/// Helpers retain their role while waiting for restart.
+type Helpers = std::collections::BTreeMap<&'static str, Option<u32>>;
+
+/// Core's view of the current supervisor link and supervised helper PIDs.
+#[derive(Debug, Clone, Default)]
+pub struct HealthSource {
+    /// Replaced on each reconnect.
+    link: Arc<std::sync::Mutex<Option<Link>>>,
+    /// Updated only on watchdog transitions.
+    helpers: Arc<std::sync::Mutex<Helpers>>,
+}
+
+impl HealthSource {
+    /// Best-effort telemetry must never cancel a busy control link.
+    pub async fn snapshot(&self) -> Option<HealthSnapshot> {
+        let link = self.link.lock().ok()?.clone()?;
+        if link.gone.is_cancelled() {
+            return None;
+        }
+        let (channel, fd) = Channel::pair().ok()?;
+        link.requests.try_send((Request::Health, Some(fd))).ok()?;
+        receive(&mut channel.split().1).await?
+    }
+
+    /// Record a helper transition in the core process.
+    pub(crate) fn helper(&self, role: &'static str, change: &crate::watchdog::Change) {
+        if let Ok(mut helpers) = self.helpers.lock() {
+            let pid = match change {
+                crate::watchdog::Change::Started { pid, .. } => Some(*pid),
+                crate::watchdog::Change::Waiting { .. } => None,
+            };
+            helpers.insert(role, pid);
+        }
+    }
+
+    /// Copy the current helper set without holding a lock over procfs I/O.
+    pub fn helpers(&self) -> Helpers {
+        self.helpers
+            .lock()
+            .map(|helpers| helpers.clone())
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -719,8 +809,10 @@ mod tests {
         let shutdown = CancellationToken::new();
         let (ready, acknowledged) = oneshot::channel();
         let server = listen(listener, supervisor, stop.clone(), ready);
+        let health = HealthSource::default();
+        assert!(health.snapshot().await.is_none());
         let client = async {
-            frontend(api, path, config, shutdown.clone()).await;
+            frontend(health.clone(), api, path, config, shutdown.clone()).await;
             assert!(shutdown.is_cancelled());
             stop.cancel();
         };
@@ -729,6 +821,15 @@ mod tests {
                 result = acknowledged => result.unwrap(),
                 () = SystemClock.sleep(Duration::from_secs(5)) => panic!("missing core acknowledgement"),
             }
+            let snapshot = health.snapshot().await.unwrap();
+            assert_eq!(snapshot.metrics.supervisor.process.pid, std::process::id());
+            assert!(snapshot.workers.is_empty());
+            assert!(
+                snapshot
+                    .prometheus()
+                    .unwrap()
+                    .contains("ca_supervisor_uptime_seconds ")
+            );
             shutdown.cancel();
         };
         let (result, (), ()) = tokio::join!(server, client, control);

@@ -856,6 +856,11 @@ impl Collector for Exposition {
     }
 }
 
+/// Render the public scrape using the same caps and encoding as the control listener.
+pub fn prometheus(metrics: &Metrics) -> Result<String, fmt::Error> {
+    render(metrics, Format::PrometheusText).map(|(text, _)| text)
+}
+
 /// What one exposition left out at its caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct LeftOut {

@@ -5,6 +5,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -185,11 +186,20 @@ impl Slot {
                 .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(writer);
-            if let Launch::Supervisor(Some(file)) | Launch::Core(Some(file), _) = launch {
+            if let Launch::Supervisor(Some(file)) = launch {
                 // Duplicating the file would share the offset across concurrent boots.
                 cmd.stdin(File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?);
             }
-            if let Launch::Core(_, environment) = launch {
+            if let Launch::Core(config, environment) = launch {
+                let input = match config {
+                    Some(file) => File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
+                    None => File::open("/dev/null")?,
+                };
+                let memory = File::open(crate::memory::OWN).ok();
+                let descriptors = std::iter::once(input.as_fd())
+                    .chain(memory.iter().map(AsFd::as_fd))
+                    .collect::<Vec<_>>();
+                cmd.stdin(ca_ipc::channel::bootstrap(&descriptors)?);
                 cmd.env_clear()
                     .envs(environment.iter().map(|(name, value)| (name, value)));
             }
@@ -229,6 +239,15 @@ fn test_profile(launch: Launch<'_>) -> Option<OsString> {
         Launch::Supervisor(_) => "CA_TEST_SUPERVISOR_PROFILE",
         Launch::Core(..) => "CA_TEST_CORE_PROFILE",
     })
+}
+
+/// Restore the sealed configuration on stdin and retain main's read-only
+/// memory probe across the core UID change.
+pub fn core_input() -> io::Result<Option<crate::memory::MemoryProbe>> {
+    let mut descriptors = ca_ipc::channel::take_bootstrap(io::stdin().as_fd())?.into_iter();
+    let input = descriptors.next().ok_or(io::ErrorKind::InvalidData)?;
+    rustix::stdio::dup2_stdin(input)?;
+    Ok(descriptors.next().map(crate::memory::MemoryProbe::from_fd))
 }
 
 /// Run on the original thread, before any runtime. Both children read
@@ -295,14 +314,14 @@ pub fn run_core(
     helpers: crate::helpers::Commands,
     control: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), crate::Error> {
-    run_services(helpers, || Ok(control), None)
+    run_services(helpers, |_| Ok(control), None)
 }
 
 /// Run the client API and registry on the core heartbeat runtime.
 /// Register listeners on this runtime before the bridge can announce readiness.
 pub fn run_services<F: Future<Output = ()> + Send + 'static>(
     helpers: crate::helpers::Commands,
-    initialize: impl FnOnce() -> io::Result<F>,
+    initialize: impl FnOnce(crate::HealthSource) -> io::Result<F>,
     frontend: Option<(crate::ApiServer, std::path::PathBuf, crate::Settings)>,
 ) -> Result<(), crate::Error> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -310,19 +329,20 @@ pub fn run_services<F: Future<Output = ()> + Send + 'static>(
         .build()
         .map_err(crate::Error::Runtime)?;
     runtime.block_on(async {
-        let control = initialize().map_err(crate::Error::FrontDoor)?;
+        let health = crate::HealthSource::default();
+        let control = initialize(health.clone()).map_err(crate::Error::FrontDoor)?;
         let shutdown = crate::signals()?;
         start_heartbeat();
         let stop = tokio_util::sync::CancellationToken::new();
         let api = frontend.map(|(server, path, settings)| {
             ca_core::task::spawn_named(
                 "core.frontend",
-                crate::bridge::frontend(server, path, settings, stop.clone()),
+                crate::bridge::frontend(health.clone(), server, path, settings, stop.clone()),
             )
         });
         let _control = ca_core::task::spawn_named("core.control", control);
         tracing::info!("core services ready");
-        let reason = crate::helpers::supervise(helpers, async {
+        let reason = crate::helpers::supervise(helpers, health, async {
             let reason = shutdown.await;
             stop.cancel();
             reason
@@ -351,7 +371,7 @@ mod tests {
     fn listener_registration_failure_refuses_core_startup() {
         let result = run_services(
             crate::helpers::Commands::new(),
-            || {
+            |_| {
                 assert!(tokio::runtime::Handle::try_current().is_ok());
                 Err::<std::future::Pending<()>, _>(io::Error::other("registration failed"))
             },

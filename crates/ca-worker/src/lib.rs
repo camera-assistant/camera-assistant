@@ -89,6 +89,8 @@ pub const STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// The worker's settings, passed by the supervisor as flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
+    /// Serialized sandbox status for the initial readiness message.
+    pub sandbox: Option<String>,
     /// Tokio threads (`limits.worker_threads`).
     pub worker_threads: usize,
     /// The per-track bounds.
@@ -446,6 +448,7 @@ impl Role {
                     .send_msg(
                         &ToSupervisor::Ready {
                             pid: std::process::id(),
+                            sandbox: serving.settings.sandbox.clone(),
                         },
                         &fds,
                     )
@@ -2361,6 +2364,7 @@ mod tests {
 
     fn settings() -> Settings {
         Settings {
+            sandbox: None,
             worker_threads: 1,
             limits: TrackLimits::default(),
             runner: RunnerConfig::default(),
@@ -5876,7 +5880,8 @@ mod tests {
             assert_eq!(
                 ready,
                 ToSupervisor::Ready {
-                    pid: std::process::id()
+                    pid: std::process::id(),
+                    sandbox: None
                 }
             );
             tx.send_msg(&ToWorker::Shutdown { deadline_ms: 1_000 }, &[])

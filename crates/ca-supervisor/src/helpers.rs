@@ -38,6 +38,7 @@ fn report(role: &str, operation: &str, result: io::Result<()>) {
 /// monitoring errors so a failed observation cannot start a duplicate.
 pub(crate) async fn supervise(
     commands: Commands,
+    health: crate::HealthSource,
     shutdown: impl Future<Output = ShutdownReason>,
 ) -> ShutdownReason {
     if commands.is_empty() {
@@ -63,6 +64,9 @@ pub(crate) async fn supervise(
                     .stdout(writer)
                     .spawn()
             });
+            if let Ok(Some(change)) = &result {
+                health.helper(role, change);
+            }
             report(role, "poll", result.map(drop));
         }
     };
@@ -296,7 +300,7 @@ mod tests {
             cmd.current_dir("/dev/null");
             cmd
         });
-        let reason = supervise(commands, async {
+        let reason = supervise(commands, crate::HealthSource::default(), async {
             while ATTEMPTS.load(Ordering::SeqCst) < 2 {
                 SystemClock.sleep(TICK).await;
             }
@@ -311,7 +315,12 @@ mod tests {
     async fn shutdown_already_requested_never_launches_a_helper() {
         let mut commands = Commands::new();
         commands.insert("unused", |_| panic!("shutdown must win"));
-        let reason = supervise(commands, std::future::ready(ShutdownReason::Requested)).await;
+        let reason = supervise(
+            commands,
+            crate::HealthSource::default(),
+            std::future::ready(ShutdownReason::Requested),
+        )
+        .await;
         assert_eq!(reason, ShutdownReason::Requested);
     }
 

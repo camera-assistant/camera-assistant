@@ -46,7 +46,7 @@ def typescript(node, *, excluded=()):
             return "Record<string, never>"
         fields.extend(f"{json.dumps(key)}?: never" for key in excluded)
         return "{ " + "; ".join(fields) + " }"
-    return {"boolean": "boolean", "string": "string", "integer": "number", "null": "null"}[kind]
+    return {"boolean": "boolean", "string": "string", "integer": "number", "number": "number", "null": "null"}[kind]
 
 
 def login_typescript(node):

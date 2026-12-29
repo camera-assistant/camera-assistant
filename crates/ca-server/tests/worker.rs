@@ -66,12 +66,18 @@ fn spec(options: &str) -> SourceSpec {
 async fn a_worker_runs_the_fake_source_and_stops_within_the_budget() {
     let mut worker = manager().spawn(&[554]).expect("spawns");
     let pid = worker.pid();
-    let WorkerEvent::Ready { pid: ready, memory } = worker.next_event().await else {
+    let WorkerEvent::Ready {
+        pid: ready,
+        memory,
+        sandbox,
+    } = worker.next_event().await
+    else {
         panic!("ready expected");
     };
     assert_eq!(ready, pid);
     common::assert_thp_disabled(pid);
     // The worker's `smaps_rollup` where there is a `/proc`.
+    assert!(sandbox.is_some());
     assert_eq!(memory.is_some(), cfg!(target_os = "linux"));
     worker.run_source(&spec("null")).await.expect("run source");
     assert_eq!(
@@ -224,7 +230,10 @@ async fn a_sandboxed_worker_plays_rtsps_on_its_own_connection() {
     let port = cam.addr().port();
     let mut worker = manager().spawn(&[port]).expect("spawns");
     let pid = worker.pid();
-    let WorkerEvent::Ready { pid: ready, memory } = worker.next_event().await else {
+    let WorkerEvent::Ready {
+        pid: ready, memory, ..
+    } = worker.next_event().await
+    else {
         panic!("ready expected");
     };
     assert_eq!(ready, pid);

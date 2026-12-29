@@ -47,6 +47,8 @@ pub enum Command {
     ListTokens {},
     #[serde(rename = "auth/token_revoke")]
     RevokeToken { id: String },
+    #[serde(rename = "health/get")]
+    Health {},
     #[serde(rename = "server/info")]
     Info {},
     #[serde(rename = "subscribe_events")]
@@ -127,12 +129,14 @@ pub enum Output {
     List(Vec<Camera>),
     Camera(Camera),
     Logs(Vec<Line>),
+    Health(Vec<HealthItem>),
     Done {},
 }
 
 #[derive(JsonSchema, Serialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum Event {
+    HealthChanged {},
     CameraAdded { id: String },
     CameraUpdated { id: String },
     CameraRemoved { id: String },
@@ -163,4 +167,21 @@ pub struct TokenInfo {
     pub id: String,
     pub name: String,
     pub home_assistant: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthState {
+    Ok,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Serialize)]
+pub struct HealthItem {
+    pub key: String,
+    pub state: HealthState,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub numbers: std::collections::BTreeMap<String, f64>,
 }

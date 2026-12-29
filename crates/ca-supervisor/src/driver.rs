@@ -1089,6 +1089,23 @@ impl Driver {
             .live_report(&self.spec.connection_id, live_id, event);
     }
 
+    /// Update connection demand and feed one report to the machine.
+    fn source_report(&mut self, report: WorkerReport) {
+        match &report {
+            WorkerReport::Connecting => {
+                self.connect.request(&self.shared.connects, "connecting");
+            }
+            WorkerReport::Reconnecting(_) => {
+                self.snapshot.reconnects = self.snapshot.reconnects.saturating_add(1);
+                self.connect.request(&self.shared.connects, "reconnecting");
+            }
+            WorkerReport::Live => self.connect.release("live"),
+            WorkerReport::Backoff { .. } => self.connect.release("backoff"),
+            WorkerReport::Stable => {}
+        }
+        self.feed(Input::Report(report));
+    }
+
     /// The worker said something or exited.
     fn on_worker_event(&mut self, event: WorkerEvent) {
         match event {
@@ -1099,27 +1116,20 @@ impl Driver {
             _ => self.silence = Some(self.shared.clock.sleep(WORKER_SILENCE_LIMIT)),
         }
         match event {
-            WorkerEvent::Ready { pid, memory } => {
+            WorkerEvent::Ready {
+                pid,
+                memory,
+                sandbox,
+            } => {
                 tracing::debug!(pid, memory = memory.is_some(), "worker ready");
-                if let Some(worker) = &mut self.snapshot.worker {
+                if let Some(worker) = &mut self.snapshot.worker
+                    && worker.sandbox.is_none()
+                {
                     worker.memory = memory;
+                    worker.sandbox = sandbox;
                 }
             }
-            WorkerEvent::Report(report) => {
-                match &report {
-                    WorkerReport::Connecting => {
-                        self.connect.request(&self.shared.connects, "connecting");
-                    }
-                    WorkerReport::Reconnecting(_) => {
-                        self.snapshot.reconnects = self.snapshot.reconnects.saturating_add(1);
-                        self.connect.request(&self.shared.connects, "reconnecting");
-                    }
-                    WorkerReport::Live => self.connect.release("live"),
-                    WorkerReport::Backoff { .. } => self.connect.release("backoff"),
-                    WorkerReport::Stable => {}
-                }
-                self.feed(Input::Report(report));
-            }
+            WorkerEvent::Report(report) => self.source_report(report),
             WorkerEvent::SourceStopped => {
                 self.connect.release("source stopped");
                 tracing::debug!("worker source stopped");
@@ -1708,6 +1718,7 @@ impl Driver {
             Ok(mut worker) => {
                 self.worker_serial = self.worker_serial.wrapping_add(1);
                 self.snapshot.worker = Some(WorkerProcess {
+                    sandbox: None,
                     pid: worker.pid(),
                     started: worker.started(),
                     memory: None,
@@ -3702,7 +3713,11 @@ mod tests {
     fn ready_camera(dir: &std::path::Path) -> Arc<Shared> {
         // Announce readiness, then hold the inherited channel open with
         // Attach messages queued. Only the owner can terminate this process.
-        let ready = ca_ipc::encode(&ca_ipc::ToSupervisor::Ready { pid: 1 }).unwrap();
+        let ready = ca_ipc::encode(&ca_ipc::ToSupervisor::Ready {
+            pid: 1,
+            sandbox: None,
+        })
+        .unwrap();
         let mut frame = u32::try_from(ready.len()).unwrap().to_le_bytes().to_vec();
         frame.extend(ready);
         let path = dir.join("ready");
@@ -4078,15 +4093,18 @@ mod tests {
         let _logs = captured.install();
         // Ready before the snapshot has a worker, and after.
         driver.on_worker_event(WorkerEvent::Ready {
+            sandbox: None,
             pid: 7,
             memory: None,
         });
         driver.snapshot.worker = Some(WorkerProcess {
+            sandbox: None,
             pid: 7,
             started: shared.clock.now(),
             memory: None,
         });
         driver.on_worker_event(WorkerEvent::Ready {
+            sandbox: None,
             pid: 7,
             memory: None,
         });
