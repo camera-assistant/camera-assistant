@@ -93,9 +93,9 @@
               "type": "object",
               "properties": {
                 "node_id": {
-                  "type": "integer",
-                  "format": "uint64",
-                  "minimum": 0
+                  "description": "Nonzero unsigned 64-bit identifier, at most 18446744073709551615.",
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{0,19}$"
                 }
               },
               "additionalProperties": false,
@@ -354,9 +354,9 @@
               "type": "object",
               "properties": {
                 "node_id": {
-                  "type": "integer",
-                  "format": "uint64",
-                  "minimum": 0
+                  "description": "Nonzero unsigned 64-bit identifier, at most 18446744073709551615.",
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{0,19}$"
                 }
               },
               "additionalProperties": false,

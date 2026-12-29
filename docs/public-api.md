@@ -39,6 +39,11 @@ the fixed error codes. Clients should branch on the code and treat details as te
 | `cameras/remove` | `id` | Empty object |
 | `logs/get` | Empty object | Up to 256 recent core log entries, oldest first |
 
+For Matter cameras, `streams.node_id` is a decimal string from `"1"` through
+`"18446744073709551615"`. Send digits without a sign or leading zeros. Keep
+the string intact when editing a camera, since JavaScript numbers lose
+precision for large IDs. Stored records still use unsigned integers.
+
 The authenticated identity supplies the actor for registry ownership checks.
 Log entries retain level, target, a safe message or call site, and an optional
 camera ID. The buffer omits arbitrary fields, formatted user input and third-party

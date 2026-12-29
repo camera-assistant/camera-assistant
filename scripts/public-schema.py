@@ -29,6 +29,8 @@ def typescript(node):
     kind = node["type"]
     if isinstance(kind, list):
         return " | ".join(typescript(dict(node, type=k)) for k in kind)
+    if kind == "integer" and node.get("format") not in {"uint8", "uint16", "uint32", "int8", "int16", "int32"}:
+        raise ValueError("Use a lossless public representation for wide integers")
     if kind == "array":
         return f"Array<{typescript(node['items'])}>"
     if kind == "object":

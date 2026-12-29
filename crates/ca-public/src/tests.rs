@@ -214,3 +214,35 @@ fn log_buffer_limits_and_redacts_dynamic_text_and_fields() {
     assert_eq!(lines.last().unwrap().message, "camera registry changed");
     assert!(lines.last().unwrap().camera_id.is_some());
 }
+
+#[tokio::test]
+async fn matter_node_ids_round_trip_as_decimal_strings_only() {
+    let mut ws = connect(services(Some(Owner::Local))).await;
+    read(&mut ws).await;
+    let mut camera = json!({"name":"entry","source":"matter","streams":{},
+        "recording":{"mode":"off","streams":["main"],"pre_roll":0},"enabled":true,"external_ids":{}});
+    for invalid in [
+        json!(9007199254740993_u64),
+        json!("18446744073709551616"),
+        json!("+1"),
+        json!("01"),
+        json!("0"),
+        json!(""),
+    ] {
+        camera["streams"]["node_id"] = invalid;
+        assert_eq!(
+            call(&mut ws, "cameras/add", json!({"camera":camera})).await["error_code"],
+            "invalid_request"
+        );
+    }
+    for node in ["1", "9007199254740993", "18446744073709551615"] {
+        camera["streams"]["node_id"] = json!(node);
+        let added = call(&mut ws, "cameras/add", json!({"camera":camera})).await;
+        assert_eq!(added["result"]["streams"]["node_id"], node, "{added}");
+        let id = &added["result"]["id"];
+        let fetched = call(&mut ws, "cameras/get", json!({"id":id})).await;
+        camera["streams"] = fetched["result"]["streams"].clone();
+        let updated = call(&mut ws, "cameras/update", json!({"id":id,"camera":camera})).await;
+        assert_eq!(updated["result"]["streams"]["node_id"], node);
+    }
+}
