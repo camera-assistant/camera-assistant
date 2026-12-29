@@ -241,40 +241,50 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
             let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
             break;
         }
-        tokio::select! {
+        let event = tokio::select! {
             biased;
             _ = &mut deadline, if s.identity.is_none() => {
                 let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
                 break;
             }
             _ = active.changed() => continue,
-            frame = socket.recv() => match frame {
-                Some(Ok(Message::Text(text))) => {
-                    let pending_login = s.identity.is_none();
-                    let reply = tokio::select! {
-                        biased;
-                        _ = &mut deadline, if pending_login => {
+            frame = socket.recv() => {
+                match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        let pending_login = s.identity.is_none();
+                        let reply = tokio::select! {
+                            biased;
+                            _ = &mut deadline, if pending_login => {
+                                let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
+                                break;
+                            }
+                            reply = dispatch(&mut s, &text, &mut events, peer) => reply,
+                        };
+                        if !send(&mut socket, &reply).await {
+                            break;
+                        }
+                        if s.identity.is_none() {
                             let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
                             break;
                         }
-                        reply = dispatch(&mut s, &text, &mut events, peer) => reply,
-                    };
-                    if !send(&mut socket, &reply).await {
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        // RFC 6455 §5.5.1. Tungstenite queued the reply on read.
+                        // Flush it before dropping the socket and its permit.
+                        let _ = timeout(WRITE_TIMEOUT, socket.flush()).await;
                         break;
                     }
-                    if s.identity.is_none() {
-                        let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
-                        break;
-                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    _ => break,
                 }
-                Some(Ok(Message::Close(_))) => {
-                    // RFC 6455 §5.5.1. Tungstenite queued the reply on read.
-                    // Flush it before dropping the socket and its permit.
-                    let _ = timeout(WRITE_TIMEOUT, socket.flush()).await;
-                    break;
+                // A continuously readable socket must not starve the bounded
+                // subscription. Admit one queued event after each frame.
+                let Some(rx) = &mut events else { continue };
+                match rx.try_recv() {
+                    Ok(event) => event,
+                    Err(broadcast::error::TryRecvError::Empty) => continue,
+                    Err(_) => break,
                 }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                _ => break,
             },
             event = async {
                 match &mut events {
@@ -284,11 +294,14 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
             } => {
                 // A lagged subscriber must reconnect and refresh its snapshot.
                 let Ok(event) = event else { break };
-                let Some(event) = s.admit_event(event) else { continue };
-                if !send(&mut socket, &event).await {
-                    break;
-                }
+                event
             }
+        };
+        let Some(event) = s.admit_event(event) else {
+            continue;
+        };
+        if !send(&mut socket, &event).await {
+            break;
         }
     }
 }
@@ -377,6 +390,7 @@ async fn dispatch(
         request.command,
         Command::CreateToken { .. } | Command::ListTokens {} | Command::RevokeToken { .. }
     ) {
+        let editing = !matches!(request.command, Command::ListTokens {});
         let registry = s.registry.clone();
         let auth = s.auth.clone();
         let token = principal.token.clone();
@@ -389,6 +403,13 @@ async fn dispatch(
         })
         .await
         .unwrap_or(Err(Code::InternalError));
+        if editing && matches!(result, Err(Code::InternalError)) {
+            return Reply::Failure {
+                message_id,
+                error_code: Code::InternalError,
+                details: "Token change unconfirmed. Check auth/tokens_list before retrying.".into(),
+            };
+        }
         return result.map_or_else(failure, success);
     }
     let actor = principal.actor;

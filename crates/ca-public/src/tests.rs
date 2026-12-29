@@ -900,3 +900,50 @@ async fn revocation_after_poll_blocks_log_reads_and_queued_events() {
     ));
     active.changed().await.unwrap();
 }
+
+#[tokio::test]
+async fn pipelined_commands_give_queued_events_a_turn_after_the_reply() {
+    let mut ws = connect(services(Some(Owner::Local))).await;
+    read(&mut ws).await;
+    call(&mut ws, "subscribe_events", json!({})).await;
+    let camera = json!({"name":"front","source":"rtsp","streams":{"main":"rtsp://cam/front"},"recording":{"mode":"off","streams":["main"],"pre_roll":0},"enabled":true,"external_ids":{}});
+    for message in [
+        json!({"message_id":"1","command":"cameras/add","args":{"camera":camera}}),
+        json!({"message_id":"2","command":"server/info","args":{}}),
+    ] {
+        ws.feed(Frame::text(message.to_string())).await.unwrap();
+    }
+    ws.flush().await.unwrap();
+    let added = read(&mut ws).await;
+    assert_eq!(added["message_id"], "1");
+    assert_eq!(
+        read(&mut ws).await,
+        json!({"event":"camera_added","data":{"id":added["result"]["id"]}})
+    );
+    assert_eq!(read(&mut ws).await["message_id"], "2");
+}
+
+#[tokio::test]
+async fn token_storage_error_reports_how_to_check_the_installed_state() {
+    let (dir, store) = account_store(json!({}));
+    let mut s = stored(Some(store), false, None);
+    s.identity = Some(Principal::local());
+    let mut ws = connect(s).await;
+    read(&mut ws).await;
+    let mut competing = ca_store::Store::open(&dir).unwrap();
+    let lock = competing.writer().unwrap();
+    let failed = call(&mut ws, "auth/token_create", json!({"name":"integration"})).await;
+    assert_eq!(failed["error_code"], "internal_error");
+    assert!(
+        failed["details"]
+            .as_str()
+            .unwrap()
+            .contains("auth/tokens_list")
+    );
+    drop(lock);
+    assert_eq!(
+        call(&mut ws, "auth/tokens_list", json!({})).await["result"],
+        json!([])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -289,13 +289,33 @@ impl Auth {
             "api_tokens".into(),
             serde_json::to_value(entries).map_err(|_| Code::InternalError)?,
         );
-        let saved = store.save_secrets(secrets);
-        // A directory sync error may follow a successful rename.
+        let saved = persist_tokens(store, secrets, |writer, data| writer.save_secrets(data));
+        // Publish the installed state even if the second sync failed.
         self.active
             .send_replace(tokens(registry)?.into_keys().collect());
-        saved.map_err(|_| Code::InternalError)?;
+        saved?;
         tracing::info!("API token set changed");
         Ok(result)
+    }
+}
+
+fn persist_tokens(
+    store: &mut ca_store::Store,
+    secrets: ca_store::Document,
+    install: impl FnOnce(
+        &mut ca_store::Writer<'_>,
+        ca_store::Document,
+    ) -> std::result::Result<(), ca_store::Error>,
+) -> Result<()> {
+    let previous = store.secrets().get("api_tokens").cloned();
+    let mut writer = store.writer().map_err(|_| Code::InternalError)?;
+    let saved = install(&mut writer, secrets);
+    // After rename the new credentials are already live. Retry
+    // durability confirmation under the same exclusive lock.
+    if saved.is_err() && writer.secrets().get("api_tokens") != previous.as_ref() {
+        writer.sync_directory().map_err(|_| Code::InternalError)
+    } else {
+        saved.map_err(|_| Code::InternalError)
     }
 }
 
@@ -393,4 +413,25 @@ fn account_validation_requires_the_setup_profile_and_complete_hashes() {
         assert!(accounts(Some(&json!({"admin":DUMMY_HASH, "other":bad}))).is_err());
     }
     assert!(accounts(Some(&json!({" ":DUMMY_HASH}))).is_err());
+}
+
+#[test]
+fn directory_sync_retry_only_confirms_an_installed_token_change() {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(crate::ServerInfo::load(None).unwrap().server_id);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let mut store = ca_store::Store::open(&dir).unwrap();
+    let mut next = store.secrets().clone();
+    next.insert("api_tokens".into(), serde_json::json!({}));
+    let failure = || ca_store::Error::Io(std::io::Error::other("simulated failure"));
+    assert!(persist_tokens(&mut store, next.clone(), |_, _| Err(failure())).is_err());
+    assert!(
+        persist_tokens(&mut store, next.clone(), |writer, data| {
+            writer.save_secrets(data)?;
+            Err(failure())
+        })
+        .is_ok()
+    );
+    assert_eq!(store.secrets(), &next);
+    std::fs::remove_dir_all(dir).unwrap();
 }

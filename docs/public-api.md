@@ -91,6 +91,12 @@ the token into the integration when issued. Core stores only a SHA-256
 digest and metadata in `secrets.json`. Up to 128 tokens can remain active
 until revoked.
 
+A storage error or lost reply can leave a token change in effect. Before
+retrying, reconnect if necessary and check `auth/tokens_list`. Revoke any
+new token whose secret you did not receive. Use a distinct name for each
+creation so you can identify it. If storage reported a failure, check
+again after restart because the change may not have reached disk.
+
 Every Preview token grants administrator access, including permission to
 issue and revoke other tokens. The Home Assistant flag selects camera
 ownership only. Revoking a token closes its sessions. Tokens created through
