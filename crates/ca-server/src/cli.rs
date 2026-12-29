@@ -203,8 +203,8 @@ pub(crate) struct ServeArgs {
     )]
     pub(crate) metrics_clients: Option<Vec<Fingerprint>>,
 
-    /// Where the daemon keeps what outlives a restart: the control TLS
-    /// listener's key and certificate. Must exist, belong to the starting uid
+    /// Persistent settings, secrets and optional control TLS identity.
+    /// Must exist, belong to the starting uid
     /// (or, started as root, to `--user`) and give the group and others no
     /// access (mode 0700 or stricter).
     #[arg(long, env = "CA_DATA_DIR", value_name = "PATH")]

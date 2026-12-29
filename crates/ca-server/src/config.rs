@@ -236,6 +236,8 @@ fn rust_log_filter(value: Option<&OsStr>) -> Result<Option<String>, IgnoredRustL
 /// Everything resolved, grouped by the crate that consumes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
+    /// Optional persistent state, independent of the TLS listener.
+    pub(crate) data_dir: Option<PathBuf>,
     /// For `ca-sandbox`.
     pub(crate) sandbox: SandboxConfig,
     /// For the log subscriber.
@@ -815,7 +817,7 @@ impl Resolver<'_> {
         }
     }
 
-    /// The control TLS listener, from `control.listen`, `control.clients`,
+    /// The persistent data directory and optional control TLS listener, from `control.listen`, `control.clients`,
     /// `metrics.clients` and `data_dir`: none without a listen address, and an error without
     /// a data directory for its identity. No `control.clients` is no
     /// error: the listener then admits the clients enrolled by pairing,
@@ -827,20 +829,22 @@ impl Resolver<'_> {
         file: ControlFile,
         metrics: MetricsFile,
         state_owner: (u32, u32),
-    ) -> Result<Option<ControlTls>, ConfigError> {
-        let data_dir = self.pick_required(
-            "data_dir",
-            "data_dir",
-            args.data_dir.clone().map(DisplayPath),
-            data_dir.map(DisplayPath),
-        );
+    ) -> Result<(Option<PathBuf>, Option<ControlTls>), ConfigError> {
+        let data_dir = self
+            .pick_required(
+                "data_dir",
+                "data_dir",
+                args.data_dir.clone().map(DisplayPath),
+                data_dir.map(DisplayPath),
+            )
+            .map(|path| path.0);
         let Some(listen) = self.pick_required(
             "control.listen",
             "control_listen",
             args.control_listen,
             file.listen,
         ) else {
-            return Ok(None);
+            return Ok((data_dir, None));
         };
         let clients = self.pick(
             "control.clients",
@@ -856,13 +860,16 @@ impl Resolver<'_> {
             metrics.clients.map(Pins),
             Pins(Vec::new()),
         );
-        Ok(Some(ControlTls {
-            listen,
-            clients: clients.0,
-            metrics_clients: metrics_clients.0,
-            data_dir: data_dir.ok_or(ConfigError::MissingDataDir)?.0,
-            state_owner,
-        }))
+        Ok((
+            data_dir.clone(),
+            Some(ControlTls {
+                listen,
+                clients: clients.0,
+                metrics_clients: metrics_clients.0,
+                data_dir: data_dir.ok_or(ConfigError::MissingDataDir)?,
+                state_owner,
+            }),
+        ))
     }
 
     /// `webrtc.advertise`, each address once; more than
@@ -998,7 +1005,8 @@ pub(crate) fn load(
     );
     let own_gid = rustix::process::getgid().as_raw();
     let state_owner = state_owner(starting_uid, (uid, gid), own_gid);
-    let control_tls = r.control(args, file.data_dir, file.control, file.metrics, state_owner)?;
+    let (data_dir, control_tls) =
+        r.control(args, file.data_dir, file.control, file.metrics, state_owner)?;
     let udp_listen = r.pick(
         "webrtc.udp_listen",
         "webrtc_udp_listen",
@@ -1032,6 +1040,7 @@ pub(crate) fn load(
     let log = r.log(args, file.log);
 
     let settings = Settings {
+        data_dir,
         sandbox: SandboxConfig {
             #[cfg(coverage)]
             profile_file: profile_file(),
@@ -1596,6 +1605,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(settings.supervisor.control_tls, None);
+        assert_eq!(settings.data_dir, Some(PathBuf::from("/data")));
         assert_eq!(
             source_of(&provenance, "data_dir"),
             ("/data".into(), Source::Flag)

@@ -9,6 +9,7 @@
 //! once and applies the sandbox before any runtime starts. `anyhow` lives
 //! here and nowhere else.
 
+use std::os::unix::fs::MetadataExt as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -445,6 +446,12 @@ fn start_tree(text: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Only a root launch can initialize root-owned settings before the UID change.
+/// Service-owned directories must be opened with the service account's rights.
+fn root_owned_data(starting_uid: u32, data: Option<&std::path::Path>) -> bool {
+    starting_uid == 0 && data.is_some_and(|dir| dir.metadata().is_ok_and(|meta| meta.uid() == 0))
+}
+
 /// Core owns the authenticated API and consumes worker pipes after dropping privileges.
 fn run_core(
     settings: config::Settings,
@@ -456,10 +463,18 @@ fn run_core(
     let _span = tracing::info_span!("process", kind = "core", pid = std::process::id()).entered();
     logging::install_panic_hook();
     disable_transparent_huge_pages(rustix::thread::disable_transparent_huge_pages);
+    let data = settings.data_dir.as_deref();
+    let privileged = root_owned_data(settings.supervisor.owners.starting, data);
+    if let Some(dir) = data.filter(|_| privileged) {
+        ca_store::Store::open(dir).context("persistent settings")?;
+    }
     let mut server = ca_supervisor::bind_api(&settings.supervisor).context("sockets")?;
     let ids = ca_sandbox::drop_privileges(&settings.sandbox)?;
     disable_core_dumps()?;
     follow_parent(parent)?;
+    if let Some(dir) = data.filter(|_| !privileged) {
+        ca_store::Store::open(dir).context("persistent settings")?;
+    }
     if settings.supervisor.owners.starting == 0 {
         prepare_core_socket(&socket, settings.supervisor.owners)?;
     }
@@ -616,6 +631,14 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn only_root_launches_with_root_owned_data_load_settings_before_dropping_privileges() {
+        let root = Some(std::path::Path::new("/"));
+        assert!(root_owned_data(0, root));
+        assert!(!root_owned_data(65534, root));
+        assert!(!root_owned_data(0, None));
+    }
 
     #[test]
     fn core_inherits_only_environment_variables_declared_by_serve() {

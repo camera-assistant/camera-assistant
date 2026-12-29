@@ -224,7 +224,9 @@ fn the_control_tls_listener_starts_with_its_identity_and_identity_prints_its_pin
         .mode(0o700)
         .create(&data)
         .unwrap();
-    let data = data.to_str().expect("utf-8 path");
+    let link = dir.join("data-link");
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+    let data = link.to_str().expect("utf-8 path");
     let output = ca_server()
         .args(["identity", "--data-dir", data])
         .output()
@@ -610,4 +612,44 @@ fn a_pin_in_both_client_lists_stops_the_start() {
             .contains("is configured both as a control and as a metrics client"),
         "{output:?}"
     );
+}
+
+#[test]
+fn settings_migrate_without_tls_and_a_newer_config_refuses_startup() {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = socket_dir("settings");
+    let socket = dir.join("control.sock");
+    let config = dir.join("config.json");
+    let secrets = dir.join("secrets.json");
+    std::fs::write(&config, r#"{"schema_version":0,"example":42}"#).unwrap();
+    let start = || {
+        Daemon::start(
+            &[
+                "--socket",
+                socket.to_str().unwrap(),
+                "--webrtc-udp-listen",
+                "127.0.0.1:0",
+                "--webrtc-tcp-listen",
+                "off",
+            ],
+            &[("CA_DATA_DIR", dir.to_str().unwrap())],
+        )
+    };
+    let mut daemon = start();
+    let startup = daemon.wait_for_any(&["core services ready", "child restart scheduled"]);
+    assert!(startup.contains("core services ready"), "{startup}");
+    assert_eq!(daemon.terminate().0, Some(0));
+    let data = json(&std::fs::read_to_string(&config).unwrap());
+    assert_eq!(data["schema_version"], 1);
+    assert_eq!(data["settings"]["example"], 42);
+    assert_eq!(secrets.metadata().unwrap().mode() & 0o777, 0o600);
+    let future = r#"{"schema_version":999,"private":"do-not-log"}"#;
+    std::fs::write(&config, future).unwrap();
+    let (code, lines) = start().exit();
+    assert_ne!(code, Some(0));
+    let logs = lines.join("\n");
+    assert!(logs.contains("schema_version 999 is newer"), "{logs}");
+    assert!(!logs.contains("do-not-log"));
+    assert_eq!(std::fs::read_to_string(config).unwrap(), future);
+    assert_eq!(std::fs::read_to_string(secrets).unwrap(), "{}");
 }

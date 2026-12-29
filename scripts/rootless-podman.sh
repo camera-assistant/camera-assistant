@@ -205,7 +205,7 @@ check_core_socket() {
 }
 
 # 2. As root, with CAP_SETUID, CAP_SETGID and CAP_KILL: the supervisor binds before dropping privileges.
-start --user 0 --cap-drop=all --cap-add=SETUID,SETGID,KILL --tmpfs /run/camera-assistant:rw,mode=0700 --tmpfs /tmp:rw,mode=1777
+start --user 0 --cap-drop=all --cap-add=SETUID,SETGID,KILL --volume "$VOLUME:/data" --tmpfs /run/camera-assistant:rw,mode=0700 --tmpfs /tmp:rw,mode=1777
 echo "OK: ready as root with CAP_SETUID, CAP_SETGID and CAP_KILL"
 sandboxed
 check_core_socket "/tmp/ca-core-$ID"

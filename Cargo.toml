@@ -251,6 +251,7 @@ ca-ipc = { path = "crates/ca-ipc" }
 ca-mux = { path = "crates/ca-mux" }
 ca-rtsp = { path = "crates/ca-rtsp" }
 ca-sandbox = { path = "crates/ca-sandbox" }
+ca-store = { path = "crates/ca-store" }
 ca-supervisor = { path = "crates/ca-supervisor" }
 ca-testing = { path = "crates/ca-testing" }
 ca-tls = { path = "crates/ca-tls" }
