@@ -181,28 +181,68 @@ UDP. They exercise the source without changing a contributor's camera.
 
 ### Replay the recovery-point clip
 
-Run `mise exec -- mediamtx crates/ca-testing/mediamtx.yml` in one terminal
-with the [sample ports](../tests/rtsp/README.md) free. In another Bash
-terminal at the repository root, set `clip` to the Matroska file above.
-The publisher uses TCP for both readers. Their arguments select the
-transport from MediaMTX to the observer.
+From the repository root on Linux, run `mise install --locked` and leave the
+[sample ports](../tests/rtsp/README.md) free. This Bash block uses Python 3
+and the [sample harness](../tests/rtsp/serve.py) to create a temporary clip,
+start MediaMTX and wait up to 15 seconds for the published path to be ready.
+The one-second offset after readiness sets the approximate join time.
 
 ```bash
-(
-  set -eu
-  mise exec -- cargo build --locked -p ca-rtsp --example observe
-  url=rtsp://127.0.0.1:8554/sei
-  "$(mise where http:ffmpeg-lgpl)/bin/ffmpeg" -nostdin -v error -re -stream_loop -1 \
-    -i "$clip" -c copy -f rtsp -rtsp_transport tcp "$url" &
-  publisher=$!
-  trap 'kill "$publisher" 2>/dev/null || true' EXIT
-  sleep 1
-  kill -0 "$publisher"
-  target/debug/examples/observe tcp 16 <<<"$url" &
-  tcp=$!
-  target/debug/examples/observe udp 16 <<<"$url"
-  wait "$tcp"
-)
+mise exec -- python3 -B - <<'PY'
+import itertools, re, socket, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+
+sys.path.insert(0, "tests/rtsp")
+from serve import BIN, CONFIG, build_observer, stop, url, wait_ready
+
+observer = build_observer()
+ffmpeg = [BIN / "ffmpeg", "-nostdin", "-v", "error"]
+with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+    clip = Path(tmp) / "sei.mkv"
+    raw = subprocess.check_output(ffmpeg + [
+        "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=5", "-t", "12",
+        "-c:v", "libopenh264", "-threads", "1", "-g", "30", "-f", "h264", "-"])
+    sei = bytes.fromhex("00 00 00 01 06 06 02 2c 40 80")
+    slices = itertools.count(1)
+
+    def insert(match):
+        return (sei if next(slices) % 5 == 0 else b"") + match[0]
+
+    stream = re.sub(rb"\x00\x00\x00?\x01[\x01\x21\x41\x61]", insert, raw)
+    subprocess.run(ffmpeg + [
+        "-framerate", "5", "-f", "h264", "-i", "-", "-c", "copy", "-bsf:v",
+        'setts=pts=N/(5*TB):dts=N/(5*TB):duration=1/(5*TB)', clip],
+        input=stream, check=True)
+    pts = subprocess.check_output([
+        BIN / "ffprobe", "-v", "error", "-show_entries", "packet=pts_time",
+        "-of", "csv=p=0", clip], text=True)
+    if list(map(float, pts.splitlines())) != [i / 5 for i in range(60)]:
+        raise RuntimeError("Unexpected frame timestamps")
+
+    for port in (8554, 9997):
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", port))
+    server = subprocess.Popen(["mediamtx", CONFIG], stdout=subprocess.DEVNULL)
+    stack.callback(stop, server)
+    wait_ready([server], set())
+    publisher = subprocess.Popen(ffmpeg + [
+        "-re", "-stream_loop", "-1", "-i", clip, "-c", "copy", "-f", "rtsp",
+        "-rtsp_transport", "tcp", url(clip)])
+    stack.callback(stop, publisher)
+    wait_ready([server, publisher], {clip.stem})
+    time.sleep(1)
+
+    def read(transport):
+        return subprocess.check_output([observer, transport, "16"],
+                                       input=url(clip), text=True, timeout=41)
+
+    with ThreadPoolExecutor(2) as pool:
+        for transport, report in zip(("tcp", "udp"), pool.map(read, ("tcp", "udp"))):
+            print(transport, report.strip())
+PY
 ```
 
 Check both JSON reports for `spacing_frames` of `[30]` and matching
