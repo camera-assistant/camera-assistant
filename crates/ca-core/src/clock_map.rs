@@ -1,5 +1,10 @@
 //! The clock mapper: from a track's RTP timestamps to the daemon's
-//! monotonic clock, one per source connection, never per source.
+//! monotonic clock. Each connection fits its own RTP timestamps. Active
+//! RTSP connections on a camera share the earliest slewed offset when their
+//! 30-second minima agree within 100 ms. Missing or stale connections
+//! fall back independently. Fresh disagreement puts the reporting group
+//! on arrival timing. The camera's wall anchor is
+//! independent of these fits and survives connection resets.
 //!
 //! Without Sender Reports every track of a connection maps by arrival on
 //! one shared base, so the daemon introduces no skew of its own. With them
@@ -28,7 +33,7 @@
 //! nanoseconds, RTP time in ticks, slopes as fractions. Anything that would
 //! overflow is treated as no mapping, and the arrival is used.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -249,8 +254,12 @@ impl State {
     /// apart, which fits.
     fn ntp_nanos(base: u64, ntp: u64) -> i64 {
         let diff = i128::from(i64::from_ne_bytes(ntp.wrapping_sub(base).to_ne_bytes()));
+        // Round to the nearest nanosecond. Truncating a fractional NTP
+        // tick down in both directions can put the two connections on
+        // opposite sides of the inclusive camera tolerance.
         let nanos = diff
             .saturating_mul(NANOS_PER_SEC)
+            .saturating_add(1_i128 << 31)
             .checked_shr(32)
             .unwrap_or(0);
         i64::try_from(nanos).unwrap_or(i64::MAX)
@@ -395,10 +404,19 @@ impl State {
             .max_by_key(|lead| lead.unsigned_abs())
     }
 
+    /// The minimum still inside the report window at frame or health time.
+    fn minimum(&self, at: Instant) -> Option<i64> {
+        self.offsets
+            .iter()
+            .filter(|(time, _)| at.saturating_duration_since(*time) <= FIT_WINDOW)
+            .map(|(_, offset)| *offset)
+            .min()
+    }
+
     /// The capture time of `rtp` on `track` from its Sender Reports.
-    fn capture_time(&self, track: TrackId, rtp: u32) -> Option<Instant> {
+    fn capture_time(&self, track: TrackId, rtp: u32, offset: i64) -> Option<Instant> {
         let ntp = self.tracks.get(&track)?.fit?.at(rtp)?;
-        let local = ntp.checked_add(self.offset?)?;
+        let local = ntp.checked_add(offset)?;
         let (_, base) = self.base?;
         let magnitude = Duration::from_nanos(local.unsigned_abs());
         if local >= 0 {
@@ -409,9 +427,266 @@ impl State {
     }
 }
 
+/// Maximum spread of the camera's recent minimum arrival-minus-NTP offsets.
+const CAMERA_TOLERANCE: Duration = Duration::from_millis(100);
+
+/// A segment of the worker's monotonic-to-UTC mapping. An anchor is
+/// immutable so a consumer can finish its old segment after a correction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WallAnchor {
+    /// First monotonic instant of this segment.
+    pub start: Instant,
+    /// Server time sampled at the start, independent of the camera's NTP.
+    wall: std::time::SystemTime,
+}
+
+impl WallAnchor {
+    /// Map a capture time, including a buffered frame before the anchor.
+    pub fn project(self, at: Instant) -> Option<std::time::SystemTime> {
+        if at >= self.start {
+            self.wall.checked_add(at.duration_since(self.start))
+        } else {
+            self.wall.checked_sub(self.start.duration_since(at))
+        }
+    }
+}
+
+/// The worker's single sampler counts consecutive errors in one direction.
+#[derive(Debug, Default)]
+struct Drift {
+    /// Sign and length of the current run, reset by a good sample.
+    streak: i8,
+    /// Ordered recording boundaries protected from sample time through publication.
+    corrections: VecDeque<Instant>,
+    /// Native rings can retain a whole GOP regardless of its age.
+    rings: Vec<std::sync::Weak<crate::source::TrackSet>>,
+    /// A snapshot can outlive its ring. Each recording pins its own position.
+    readers: Vec<std::sync::Weak<Mutex<Option<Instant>>>>,
+}
+
+impl Drift {
+    /// Discard only boundaries no ring or recording can still cross.
+    fn prune(&mut self, now: Instant) {
+        let mut floor = self
+            .rings
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(|set| set.recording_floor())
+            .min()
+            .unwrap_or(now);
+        for reader in self.readers.iter().filter_map(std::sync::Weak::upgrade) {
+            let Some(at) = *reader.lock().unwrap_or_else(PoisonError::into_inner) else {
+                // Registered before taking the snapshot, awaiting its first frame.
+                return;
+            };
+            floor = floor.min(at);
+        }
+        while self
+            .corrections
+            .front()
+            .is_some_and(|first| *first <= floor)
+        {
+            self.corrections.pop_front();
+        }
+    }
+
+    /// Three one-second observations beyond one second, or a step of
+    /// five seconds in either direction, open a new wall-time segment.
+    fn correction(&mut self, anchor: WallAnchor, sample: WallAnchor) -> bool {
+        let expected = anchor.project(sample.start).unwrap_or(anchor.wall);
+        let (sign, error) = match sample.wall.duration_since(expected) {
+            Ok(delta) => (1, delta),
+            Err(delta) => (-1, delta.duration()),
+        };
+        if error <= Duration::from_secs(1) || self.streak.signum() != sign {
+            self.streak = 0;
+        }
+        if error > Duration::from_secs(1) {
+            self.streak = self.streak.saturating_add(sign);
+        }
+        if error >= Duration::from_secs(5) || self.streak.unsigned_abs() >= 3 {
+            self.streak = 0;
+            return true;
+        }
+        false
+    }
+}
+
+/// A recording's progress through camera clock corrections. Dropping the
+/// reader releases its position even on cancellation or a failed start.
+#[derive(Debug)]
+pub struct CorrectionReader {
+    /// Holds the timeline through source changes.
+    timeline: Arc<CameraTimeline>,
+    /// Highest video capture consumed. Never locked before the sampler lock.
+    position: Arc<Mutex<Option<Instant>>>,
+}
+
+impl CorrectionReader {
+    /// Count boundaries in (previous, capture] once, even with reordered video.
+    pub fn advance(&self, capture: Instant) -> usize {
+        let drift = self
+            .timeline
+            .drift
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = position.unwrap_or(capture);
+        *position = Some(previous.max(capture));
+        drop(position);
+        let end = drift.corrections.partition_point(|at| *at <= capture);
+        let start = drift.corrections.partition_point(|at| *at <= previous);
+        drop(drift);
+        end.saturating_sub(start)
+    }
+}
+
+/// One camera's active RTSP connections. Only the worker changes membership.
+/// Weak entries keep neither a retired source nor the camera alive.
+#[derive(Debug)]
+pub struct CameraTimeline {
+    /// Shared across all source resets.
+    anchor: ArcSwap<WallAnchor>,
+    /// Only the main channel samples drift, never the attached sources.
+    drift: Mutex<Drift>,
+    /// Clock used to expire reports even when no new reports arrive.
+    clock: Arc<dyn crate::clock::Clock>,
+    /// Readers take a snapshot without blocking source tasks.
+    active: ArcSwap<Vec<std::sync::Weak<ClockMapper>>>,
+}
+
+impl CameraTimeline {
+    /// A worker owns this timeline across source reconnects.
+    pub fn new(clock: Arc<dyn crate::clock::Clock>) -> Self {
+        let anchor = WallAnchor {
+            start: clock.now(),
+            wall: clock.wall_now(),
+        };
+        Self {
+            clock,
+            active: ArcSwap::default(),
+            anchor: ArcSwap::from_pointee(anchor),
+            drift: Mutex::default(),
+        }
+    }
+
+    /// Latest immutable wall mapping for this camera.
+    pub fn anchor(&self) -> WallAnchor {
+        **self.anchor.load()
+    }
+
+    /// Register native tracks before their pre-record window is enabled.
+    pub fn track_ring(&self, tracks: &Arc<crate::source::TrackSet>) {
+        let mut drift = self.drift.lock().unwrap_or_else(PoisonError::into_inner);
+        drift.rings.retain(|ring| ring.strong_count() > 0);
+        drift.rings.push(Arc::downgrade(tracks));
+    }
+
+    /// Pin history before taking a snapshot. The ring may trim immediately afterwards.
+    pub fn reader(self: &Arc<Self>) -> CorrectionReader {
+        let position = Arc::new(Mutex::new(None));
+        let mut drift = self.drift.lock().unwrap_or_else(PoisonError::into_inner);
+        drift.readers.retain(|reader| reader.strong_count() > 0);
+        drift.readers.push(Arc::downgrade(&position));
+        drop(drift);
+        CorrectionReader {
+            timeline: self.clone(),
+            position,
+        }
+    }
+
+    /// Called once per worker stats interval, irrespective of stream count.
+    pub fn sample_wall(&self) {
+        let mut drift = self.drift.lock().unwrap_or_else(PoisonError::into_inner);
+        let sample = WallAnchor {
+            start: self.clock.now(),
+            wall: self.clock.wall_now(),
+        };
+        if drift.correction(self.anchor(), sample) {
+            drift.prune(sample.start);
+            drift.corrections.push_back(sample.start);
+            self.anchor.store(Arc::new(sample));
+            drop(drift);
+            tracing::warn!(
+                reason = "clock_adjustment",
+                "server wall clock moved; camera timeline re-anchored"
+            );
+        }
+    }
+
+    /// Join the active set. A standby joins only when it takes over.
+    pub fn attach(self: &Arc<Self>, mapper: &Arc<ClockMapper>) {
+        let weak = Arc::downgrade(mapper);
+        if mapper.camera.set(self.clone()).is_err() {
+            return;
+        }
+        self.active.rcu(|active| {
+            let mut next = active.as_ref().clone();
+            next.retain(|entry| entry.strong_count() > 0);
+            next.push(weak.clone());
+            next
+        });
+    }
+
+    /// A retired source can still be held by an existing viewer.
+    pub fn detach(&self, mapper: &Arc<ClockMapper>) {
+        self.active.rcu(|active| {
+            let mut next = active.as_ref().clone();
+            next.retain(|entry| !std::ptr::eq(entry.as_ptr(), mapper.as_ref()));
+            next
+        });
+    }
+
+    /// Express every connection's minimum in the caller's NTP and local
+    /// coordinates. Only connections with recent reports participate.
+    fn offset(&self, own: &ClockMapper, state: &State, at: Instant) -> Option<i64> {
+        let (ntp, local) = state.base?;
+        let active = self.active.load();
+        // A dropped connection can leave a weak entry until the next attach.
+        // Only compare windows when a live peer actually participates.
+        let mut peers = active
+            .iter()
+            .filter(|entry| !std::ptr::eq(entry.as_ptr(), own))
+            .filter_map(std::sync::Weak::upgrade)
+            .peekable();
+        if peers.peek().is_none() {
+            return state.offset;
+        }
+        let mut low = state.minimum(at)?;
+        let mut high = low;
+        // Raw minima decide agreement. Of the applied offsets, take
+        // the earliest so a rise still costs at most MAX_SLEW per report.
+        // Expiration alone must never move the shared capture time.
+        let mut applied = state.offset?;
+        for peer in peers {
+            let other = peer.state.load();
+            // A reconnect or a silent peer must not disturb healthy A/V.
+            let Some(minimum) = other.minimum(at) else {
+                continue;
+            };
+            let (sender, arrival) = other.base?;
+            let distance = arrival.max(local).duration_since(arrival.min(local));
+            let nanos = i64::try_from(distance.as_nanos()).ok()?;
+            let elapsed = if arrival < local {
+                nanos.checked_neg()?
+            } else {
+                nanos
+            };
+            let base = elapsed.checked_sub(State::ntp_nanos(ntp, sender))?;
+            let offset = base.checked_add(minimum)?;
+            applied = applied.min(base.checked_add(other.offset?)?);
+            low = low.min(offset);
+            high = high.max(offset);
+        }
+        (Duration::from_nanos(high.abs_diff(low)) <= CAMERA_TOLERANCE).then_some(applied)
+    }
+}
+
 /// The per-connection clock mapper.
 #[derive(Debug, Default)]
 pub struct ClockMapper {
+    /// Set once when this connection becomes an active RTSP source.
+    camera: std::sync::OnceLock<Arc<CameraTimeline>>,
     /// The state.
     state: ArcSwap<State>,
     /// Serializes writers (the runner's hints, the source's resets), so
@@ -423,6 +698,11 @@ impl ClockMapper {
     /// A mapper that has seen no hints.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The camera's server-time mapping when this source belongs to a worker.
+    pub fn wall_anchor(&self) -> Option<WallAnchor> {
+        self.camera.get().map(|camera| camera.anchor())
     }
 
     /// Records a hint from the source; a Sender Report updates the track's
@@ -470,20 +750,33 @@ impl ClockMapper {
     /// `arrival`: from the track's Sender Reports when it has them,
     /// otherwise the arrival itself, on the connection's shared base.
     pub fn map(&self, track: TrackId, rtp_ts: u32, arrival: Instant) -> Instant {
-        self.state
-            .load()
-            .capture_time(track, rtp_ts)
+        let state = self.state.load();
+        self.offset(&state, arrival)
+            .and_then(|offset| state.capture_time(track, rtp_ts, offset))
             .unwrap_or(arrival)
+    }
+
+    /// Both frame mapping and reported health use the same eligibility test.
+    /// A track keeps its fit until reset. The comparison window applies
+    /// to connections so sparse video stays aligned with reporting audio.
+    fn offset(&self, state: &State, at: Instant) -> Option<i64> {
+        let Some(camera) = self.camera.get() else {
+            return state.offset;
+        };
+        camera.offset(self, state, at)
     }
 
     /// How `track` is mapped now.
     pub fn mode(&self, track: TrackId) -> SyncMode {
-        let synced = self
-            .state
-            .load()
+        let state = self.state.load();
+        let synced = state
             .tracks
             .get(&track)
-            .is_some_and(|clock| clock.fit.is_some());
+            .is_some_and(|clock| clock.fit.is_some())
+            && self
+                .camera
+                .get()
+                .is_none_or(|camera| self.offset(&state, camera.clock.now()).is_some());
         if synced {
             SyncMode::SenderReports
         } else {
@@ -1285,5 +1578,366 @@ mod tests {
         }
         let withdrawn_at = withdrawn_at.expect("audio withdrawn");
         assert!((20..40).contains(&withdrawn_at), "after {withdrawn_at} s");
+    }
+
+    #[test]
+    fn rfc3550_6_4_1_sparse_video_keeps_its_fit_across_comparison_windows() {
+        let clock = Arc::new(FakeClock::default());
+        let at = clock.now();
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let main = Arc::new(ClockMapper::new());
+        camera.attach(&main);
+        main.ingest(sr(V0, 90_000, 0, 0, at));
+        clock.advance(ms(31_000));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        assert_eq!(main.map(V0, 2_700_000, clock.now()), at + ms(30_000));
+        assert_eq!(main.mode(A0), SyncMode::Arrival);
+        camera.attach(&Arc::new(ClockMapper::new()));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+
+        // Both connections report, but the main's recent report is audio.
+        let sub = Arc::new(ClockMapper::new());
+        camera.attach(&sub);
+        main.ingest(sr(A0, 48_000, 31_000, 0, clock.now()));
+        sub.ingest(sr(V0, 90_000, 31_000, 0, clock.now()));
+        clock.advance(ms(100));
+        for (track, timestamp) in [(V0, 2_790_000), (A0, 0)] {
+            assert_eq!(main.mode(track), SyncMode::SenderReports);
+            assert_eq!(main.map(track, timestamp, clock.now()), at + ms(31_000));
+        }
+        main.reset();
+        assert_eq!(main.mode(V0), SyncMode::Arrival);
+        assert_eq!(main.mode(A0), SyncMode::Arrival);
+    }
+
+    #[test]
+    fn rfc3550_6_4_1_camera_shares_only_fresh_agreeing_sender_reports() {
+        let clock = Arc::new(FakeClock::default());
+        let at = clock.now();
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let main = Arc::new(ClockMapper::new());
+        let sub = Arc::new(ClockMapper::new());
+        camera.attach(&main);
+        camera.attach(&main);
+        assert_eq!(camera.active.load().len(), 1);
+        main.ingest(sr(V0, 90_000, 0, 100, at));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        camera.attach(&sub);
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        assert_eq!(sub.mode(V0), SyncMode::Arrival);
+        assert_eq!(main.map(V0, 100, at + ms(10)), at);
+        // A different RTP origin and rate, and exactly 100 ms extra delay.
+        sub.ingest(sr(V0, 1_000, 1001, 700, at + ms(1101)));
+        clock.advance(ms(1200));
+        for (mapper, ts) in [(&main, 90_100), (&sub, 699)] {
+            assert_eq!(mapper.mode(V0), SyncMode::SenderReports);
+            assert_eq!(mapper.map(V0, ts, clock.now()), at + ms(1000));
+        }
+        // A late report cannot displace the minimum before it expires.
+        sub.ingest(sr(V0, 1_000, 2001, 1700, at + ms(2401)));
+        clock.advance(ms(28_800));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        assert_eq!(sub.mode(V0), SyncMode::SenderReports);
+        clock.advance(ms(1));
+        assert_eq!(sub.mode(V0), SyncMode::SenderReports);
+        assert_eq!(sub.map(V0, 1700, clock.now()), at + ms(2101));
+        assert_eq!(main.mode(V0), SyncMode::Arrival);
+        let wall = main.wall_anchor().unwrap();
+        main.reset();
+        assert_eq!(sub.mode(V0), SyncMode::SenderReports);
+        assert_eq!(sub.map(V0, 1700, clock.now()), at + ms(2101));
+        sub.reset();
+        assert_eq!(sub.wall_anchor(), Some(wall));
+        main.ingest(sr(V0, 90_000, 0, 0, clock.now()));
+        sub.ingest(sr(V0, 90_000, 0, 0, clock.now() + ms(101)));
+        clock.advance(ms(120));
+        for mapper in [&main, &sub] {
+            assert_eq!(mapper.mode(V0), SyncMode::Arrival);
+            assert_eq!(mapper.map(V0, 0, clock.now()), clock.now());
+        }
+        camera.detach(&sub);
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        let replacement = Arc::new(ClockMapper::new());
+        camera.attach(&replacement);
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        drop(replacement);
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        let next = Arc::new(ClockMapper::new());
+        camera.attach(&next);
+        assert_eq!(camera.active.load().len(), 2);
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+    }
+
+    #[test]
+    fn rfc3550_6_4_1_shared_offset_slews_only_on_reports_after_both_minima_expire() {
+        let clock = Arc::new(FakeClock::default());
+        let at = clock.now();
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let main = Arc::new(ClockMapper::new());
+        let sub = Arc::new(ClockMapper::new());
+        for mapper in [&main, &sub] {
+            camera.attach(mapper);
+            mapper.ingest(sr(V0, 1000, 0, 0, at));
+            mapper.ingest(sr(V0, 1000, 10_000, 10_000, at + ms(10_200)));
+        }
+        clock.advance(ms(30_001));
+        let check = |delay: u64| {
+            for mapper in [&main, &sub] {
+                assert_eq!(mapper.mode(V0), SyncMode::SenderReports);
+                assert_eq!(mapper.map(V0, 29_000, clock.now()), at + ms(29_000 + delay));
+            }
+        };
+        // Both raw minima rose 200 ms. Reading health or mapping frames
+        // must not advance either connection's applied offset.
+        check(0);
+        check(0);
+        let report = sr(V0, 1000, 30_000, 30_000, at + ms(30_200));
+        clock.advance(ms(199));
+        main.ingest(report);
+        check(0);
+        sub.ingest(report);
+        check(5);
+        check(5);
+        // A shorter transit time immediately lowers the shared offset.
+        clock.advance(ms(800));
+        main.ingest(sr(V0, 1000, 31_000, 31_000, clock.now()));
+        assert_eq!(sub.mode(V0), SyncMode::Arrival);
+        sub.ingest(sr(V0, 1000, 31_000, 31_000, clock.now()));
+        check(0);
+    }
+
+    #[test]
+    fn rfc3550_6_4_1_camera_expires_the_minimum_even_with_recent_reports() {
+        let clock = Arc::new(FakeClock::default());
+        let at = clock.now();
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let main = Arc::new(ClockMapper::new());
+        let sub = Arc::new(ClockMapper::new());
+        camera.attach(&main);
+        camera.attach(&sub);
+        main.ingest(sr(V0, 1000, 0, 0, at));
+        sub.ingest(sr(V0, 1000, 0, 0, at + ms(150)));
+        sub.ingest(sr(V0, 1000, 1000, 1000, at + ms(1050)));
+        sub.ingest(sr(V0, 1000, 2000, 2000, at + ms(2150)));
+        main.ingest(sr(V0, 1000, 2000, 2000, at + ms(2000)));
+        clock.advance(ms(31_050));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        assert_eq!(sub.map(V0, 2000, clock.now()), at + ms(2000));
+        clock.advance(ms(1));
+        assert_eq!(main.mode(V0), SyncMode::Arrival);
+        assert_eq!(sub.mode(V0), SyncMode::Arrival);
+    }
+
+    #[test]
+    fn camera_wall_corrections_require_sustained_drift_or_a_large_step() {
+        let at = SystemClock.now();
+        let wall = std::time::SystemTime::UNIX_EPOCH + ms(60_000);
+        let anchor = WallAnchor { start: at, wall };
+        assert_eq!(
+            anchor.project(at.checked_sub(ms(30)).unwrap()),
+            Some(wall - ms(30))
+        );
+        let mut drift = Drift::default();
+        let mut tick = 0;
+        let mut sample = |error: i64| {
+            tick += 1;
+            let start = at + ms(tick * 1000);
+            let expected = wall + ms(tick * 1000);
+            let delta = ms(error.unsigned_abs());
+            drift.correction(
+                anchor,
+                WallAnchor {
+                    start,
+                    wall: if error < 0 {
+                        expected - delta
+                    } else {
+                        expected + delta
+                    },
+                },
+            )
+        };
+        for error in [1001, 1001, 1000, 1001, 1001, -1001, -1001] {
+            assert!(!sample(error));
+        }
+        assert!(sample(-1001));
+        assert!(!sample(4999));
+        assert!(!sample(4999));
+        assert!(sample(4999));
+        assert!(sample(5000));
+        assert!(sample(-5000));
+    }
+
+    #[test]
+    fn wall_step_replaces_one_anchor_for_all_connections_without_rewriting_the_old_one() {
+        let clock = Arc::new(FakeClock::default());
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let main = Arc::new(ClockMapper::new());
+        let sub = Arc::new(ClockMapper::new());
+        camera.attach(&main);
+        camera.attach(&sub);
+        let initial = camera.anchor();
+        camera.sample_wall();
+        assert_eq!(camera.anchor(), initial);
+        let old = WallAnchor {
+            wall: initial.wall - ms(5000),
+            ..initial
+        };
+        camera.anchor.store(Arc::new(old));
+        clock.advance(ms(1000));
+        camera.sample_wall();
+        assert_eq!(main.wall_anchor(), sub.wall_anchor());
+        assert_eq!(camera.anchor().start, clock.now());
+        assert_eq!(camera.anchor().project(clock.now()), Some(clock.wall_now()));
+        assert_eq!(old.project(clock.now()), Some(clock.wall_now() - ms(5000)));
+    }
+
+    #[tokio::test]
+    async fn recording_waits_for_a_sample_taken_before_its_capture() {
+        use std::sync::mpsc;
+
+        #[derive(Debug)]
+        struct PausedClock {
+            clock: FakeClock,
+            start: Instant,
+            sampled: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl crate::clock::Clock for PausedClock {
+            fn now(&self) -> Instant {
+                self.clock.now()
+            }
+
+            fn wall_now(&self) -> std::time::SystemTime {
+                let wall = self.clock.wall_now();
+                if self.now() == self.start {
+                    return wall;
+                }
+                self.sampled.send(()).unwrap();
+                self.resume.lock().unwrap().recv_timeout(ms(5000)).unwrap();
+                wall + ms(5000)
+            }
+
+            fn sleep(&self, duration: Duration) -> crate::task::BoxFuture<'static, ()> {
+                self.clock.sleep(duration)
+            }
+        }
+
+        let clock = FakeClock::default();
+        let (sampled, boundary) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let clock = Arc::new(PausedClock {
+            start: clock.now(),
+            clock,
+            sampled,
+            resume: Mutex::new(paused),
+        });
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let reader = camera.reader();
+        assert_eq!(reader.advance(clock.now()), 0);
+        let tick = clock.sleep(ms(1000));
+        clock.clock.advance(ms(1000));
+        tick.await;
+        std::thread::scope(|scope| {
+            scope.spawn(|| camera.sample_wall());
+            boundary.recv_timeout(ms(2000)).unwrap();
+            clock.clock.advance(ms(10));
+            let capture = clock.now();
+            let (ready, started) = mpsc::sync_channel(0);
+            let (send, result) = mpsc::channel();
+            let cursor = &reader;
+            scope.spawn(move || {
+                ready.send(()).unwrap();
+                send.send(cursor.advance(capture)).unwrap();
+            });
+            started.recv().unwrap();
+            let early = result.recv_timeout(ms(50));
+            resume.send(()).unwrap();
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(result.recv().unwrap(), 1);
+            assert_eq!(reader.advance(capture + ms(10)), 0);
+        });
+    }
+
+    #[test]
+    fn only_live_rings_pin_the_oldest_replayable_keyframe() {
+        use crate::source::TrackSet;
+        let clock = Arc::new(FakeClock::default());
+        let at = clock.now();
+        let camera = CameraTimeline::new(clock);
+        let set = TrackSet::new(crate::track::TrackLimits::default(), at);
+        let mut publisher = set.publisher();
+        let video = publisher.declare(
+            Kind::Video,
+            crate::codec::Codec::H264 {
+                profile_level_id: None,
+                sps: None,
+                pps: None,
+            },
+            90_000,
+        );
+        video.set_prerecord(Some(ms(30_000)));
+        camera.track_ring(&set);
+        assert!(video.publish_frame(crate::media::MediaFrame {
+            ts: crate::media::MediaTime::ZERO,
+            wallclock: at,
+            arrival: at,
+            keyframe: true,
+            discontinuity: false,
+            epoch: 0,
+            payload: bytes::Bytes::from_static(&[1]),
+        }));
+        camera.track_ring(&TrackSet::new(crate::track::TrackLimits::default(), at));
+        let peer = TrackSet::new(crate::track::TrackLimits::default(), at);
+        camera.track_ring(&peer);
+        let mut drift = camera.drift.lock().unwrap();
+        assert_eq!(drift.rings.len(), 2);
+        drift.corrections.push_back(at + ms(10_000));
+        drift.prune(at + ms(600_000));
+        assert_eq!(drift.corrections.len(), 1);
+        drop(drift);
+        video.set_prerecord(None);
+        let mut drift = camera.drift.lock().unwrap();
+        drift.prune(at + ms(600_000));
+        assert!(drift.corrections.is_empty());
+        drop(drift);
+    }
+
+    #[test]
+    fn snapshots_pin_history_until_consumed_or_dropped() {
+        let clock = Arc::new(FakeClock::default());
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let start = clock.now();
+        let reader = camera.reader();
+        let slow = camera.reader();
+        assert_eq!(camera.drift.lock().unwrap().readers.len(), 2);
+        let step = || {
+            camera.anchor.store(Arc::new(WallAnchor {
+                start: clock.now(),
+                wall: clock.wall_now() - ms(5000),
+            }));
+            clock.advance(ms(1000));
+            camera.sample_wall();
+        };
+        for _ in 0..600 {
+            step();
+        }
+        assert_eq!(reader.advance(start), 0);
+        assert_eq!(reader.advance(clock.now()), 600);
+        assert_eq!(reader.advance(start), 0);
+        assert_eq!(slow.advance(start), 0);
+        step();
+        assert_eq!(slow.advance(start + ms(2000)), 2);
+        step();
+        assert_eq!(camera.drift.lock().unwrap().corrections.len(), 600);
+        drop(slow);
+        step();
+        assert_eq!(camera.drift.lock().unwrap().corrections.len(), 3);
+        assert_eq!(reader.advance(clock.now()), 3);
+        drop(reader);
+        step();
+        assert_eq!(camera.drift.lock().unwrap().corrections.len(), 1);
+        let _fresh = camera.reader();
+        assert_eq!(camera.drift.lock().unwrap().readers.len(), 1);
     }
 }

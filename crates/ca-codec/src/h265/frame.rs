@@ -1,7 +1,7 @@
 //! The frame layer of H.265 normalization, on the side branch: RTP packets
 //! in, complete access units out as Annex B with the parameter sets
 //! in-band before every IRAP picture, keyframes recognized (IRAP, CRA only
-//! without skipped leading pictures, or a recovery point), lost or oversize
+//! without skipped leading pictures), lost or oversize
 //! units dropped and counted, and the camera's habits (marker bit,
 //! B-frames) observed.
 //! It never holds more than `max_frame_bytes` for the open unit: a unit
@@ -27,8 +27,7 @@ pub use crate::h264::FrameStats;
 pub struct AccessUnit {
     /// The RTP timestamp, as sent.
     pub ts: u32,
-    /// A joinable IRAP picture, or a recovery point on intra-refresh
-    /// cameras.
+    /// A joinable IRAP picture.
     pub keyframe: bool,
     /// Annex B, parameter sets in-band before an IRAP picture.
     pub payload: Bytes,
@@ -53,7 +52,7 @@ pub struct Depacketizer {
     au: Vec<u8>,
     /// Its timestamp.
     au_ts: Option<u32>,
-    /// It holds a joinable IRAP picture or a recovery point.
+    /// It holds a joinable IRAP picture.
     au_keyframe: bool,
     /// The parameter sets it already holds: VPS, SPS, PPS.
     au_has_sets: [bool; 3],
@@ -274,7 +273,6 @@ impl Depacketizer {
                 }
                 self.au_has_sets[2] = true;
             }
-            nal::PREFIX_SEI_NUT if sps::has_recovery_point(unit) => self.au_keyframe = true,
             nal::RASL_N | nal::RASL_R => self.rasl_seen = true,
             _ if nal::is_irap(unit_type) => {
                 if self.au_has_sets != [true; 3] && self.sets.annex_b_append(&mut sets) {
@@ -576,11 +574,25 @@ mod tests {
     }
 
     #[test]
-    fn recovery_points_count_as_keyframes_and_b_frames_are_noticed() {
+    fn recovery_point_alone_is_not_a_keyframe_h265_d_2_8() {
+        // recovery_poc_cnt = 4. The picture carrying the SEI is not a safe join point.
+        let sei = [nal::PREFIX_SEI_NUT << 1, 1, 6, 2, 0x11, 0x40, 0x80];
+        assert!(sps::has_recovery_point(&sei));
+        let mut f = Feed::new();
+        f.push(1000, false, &sei);
+        f.push(1000, true, &slice(3));
+        assert!(!f.take()[0].keyframe);
+        f.push(4000, false, &sei);
+        f.push(4000, true, &idr(3));
+        assert!(f.take()[0].keyframe);
+    }
+
+    #[test]
+    fn zero_count_recovery_is_not_a_keyframe_and_b_frames_are_noticed() {
         let mut f = Feed::new();
         f.push(1000, false, &recovery_point_sei());
         f.push(1000, true, &slice(3));
-        assert!(f.take()[0].keyframe);
+        assert!(!f.take()[0].keyframe);
         // Another prefix SEI (user data unregistered) is no keyframe.
         f.push(
             1000,

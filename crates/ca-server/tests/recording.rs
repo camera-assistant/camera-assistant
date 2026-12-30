@@ -267,6 +267,193 @@ fn assert_ended_whole(fetched: &Fetched, recording_id: &str, events: &[Value], r
     );
 }
 
+/// Simulate a substream switching to a different NTP source without
+/// disturbing the RTP cadence or the host wall clock.
+#[derive(Debug, Default)]
+struct SenderClock(std::sync::atomic::AtomicBool);
+
+impl Clock for SenderClock {
+    fn now(&self) -> std::time::Instant {
+        SystemClock.now()
+    }
+
+    fn wall_now(&self) -> std::time::SystemTime {
+        let shifted = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        SystemClock.wall_now() + Duration::from_secs(u64::from(shifted))
+    }
+
+    fn sleep(&self, duration: Duration) -> ca_core::task::BoxFuture<'static, ()> {
+        SystemClock.sleep(duration)
+    }
+}
+
+/// The same worker must report fallback for both tracks when only the
+/// second camera connection's sender clock changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rfc3550_6_4_1_camera_sync_follows_sender_agreement_in_stream_health() {
+    let shifted = Arc::new(SenderClock::default());
+    let config = || CameraConfig {
+        sr_every: 6,
+        ..CameraConfig::default()
+    };
+    let main = FakeCamera::start(config(), Arc::new(SystemClock))
+        .await
+        .unwrap();
+    let sub = FakeCamera::start(config(), shifted.clone()).await.unwrap();
+    let (mut server, dir) = daemon("camera-sync", &[], &[]);
+    server.first("supervisor ready");
+    let mut control = Control::connect(&dir.join("ca-server.sock")).await;
+    for (id, cam) in [("main", &main), ("sub", &sub)] {
+        control
+            .call(
+                json!({"type":"stream/put", "stream_id":id, "camera_id":"front",
+            "sources":[ca_testing::source(&cam.url(), json!({}))], "preload":true,
+            "prerecord_ms":2000}),
+            )
+            .await;
+    }
+    for (disagree, expected) in [
+        (false, "sender_reports"),
+        (true, "arrival"),
+        (false, "sender_reports"),
+    ] {
+        shifted
+            .0
+            .store(disagree, std::sync::atomic::Ordering::Relaxed);
+        within("both streams to report the expected sync mode", async {
+            loop {
+                let mut matched = true;
+                for id in ["main", "sub"] {
+                    let stream = control
+                        .call(json!({"type":"stream/get","stream_id":id}))
+                        .await;
+                    matched &= stream["tracks"][0]["sync"] == expected;
+                }
+                if matched {
+                    break;
+                }
+                SystemClock.sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+    }
+    assert_eq!(server.terminate().0, Some(0));
+    main.stop().await;
+    sub.stop().await;
+}
+
+/// Exercise the persisted registry through the real core, supervisor and
+/// sandboxed worker. Only an authenticated RTSP session can fill each ring.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_credentials_reach_both_streams_in_one_worker_rfc7617_2() {
+    use ca_registry::{
+        Credentials, Input, Limits, Mode, Owner, Recording, Registry, Source, Stream,
+    };
+    use ca_testing::fake_camera::Stats;
+
+    let user = "camera-reader38";
+    let password = "sentinel38@:/%";
+    let cam = FakeCamera::start(
+        CameraConfig {
+            auth: Some((user.into(), password.into())),
+            audio: Some(CameraAudio::Aac),
+            // Additional supported SDP tracks must not displace the first pair.
+            sdp_media_lines: concat!(
+                "m=video 0 RTP/AVP 98\r\na=rtpmap:98 H264/90000\r\na=control:track2\r\n",
+                "m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:track3\r\n",
+            )
+            .into(),
+            ..CameraConfig::default()
+        },
+        Arc::new(SystemClock),
+    )
+    .await
+    .unwrap();
+    let dir = socket_dir("registry-rtsp");
+    let socket = dir.join("control.sock");
+    let mut registry = Registry::open(
+        Some(ca_store::Store::open(&dir).unwrap()),
+        false,
+        Limits {
+            streams: 2,
+            prerecord_ms: 2000,
+            url_chars: 4096,
+        },
+        |_| {},
+    )
+    .unwrap();
+    let camera = registry
+        .add(
+            Owner::Local,
+            Input {
+                name: "Front".into(),
+                enabled: true,
+                external_ids: std::collections::BTreeMap::new(),
+                source: Source::Rtsp {
+                    main: format!("rtsp://{}/main", cam.addr()),
+                    sub: Some(format!("rtsp://{}/sub", cam.addr())),
+                },
+                recording: Recording {
+                    mode: Mode::Continuous,
+                    streams: vec![Stream::Main, Stream::Sub],
+                    pre_roll: 2,
+                },
+            },
+            Some(Credentials::new(user.into(), password.into())),
+        )
+        .unwrap();
+    drop(registry);
+
+    let mut daemon = Daemon::start(
+        &[
+            "--socket",
+            socket.to_str().unwrap(),
+            "--webrtc-udp-listen",
+            "127.0.0.1:0",
+            "--webrtc-tcp-listen",
+            "off",
+        ],
+        &[("CA_DATA_DIR", dir.to_str().unwrap())],
+    );
+    daemon.wait_for("core demand reconciled");
+    let mut control = Control::connect(&socket).await;
+    let mut logs = daemon.startup_logs().to_vec();
+    let mut workers = std::collections::BTreeSet::new();
+    for role in ["main", "sub"] {
+        let stream = control
+            .wait_window(&format!("{}.{role}", camera.id()), 500)
+            .await;
+        workers.insert(
+            stream["sources"][0]["connection"]["worker"]["pid"]
+                .as_u64()
+                .unwrap(),
+        );
+        logs.push(stream.to_string());
+    }
+    assert_eq!(workers.len(), 1);
+    let stats = cam.stats();
+    assert_eq!(Stats::get(&stats.playing), 2);
+    assert_eq!(Stats::get(&stats.udp_setups), 0);
+    for role in ["main", "sub"] {
+        assert!(stats.connection_log().iter().any(|c| {
+            c.played
+                && c.setups == ["track0", "track1"]
+                && c.describe_uris
+                    .iter()
+                    .any(|uri| uri.ends_with(&format!("/{role}")))
+        }));
+    }
+    let (exit_code, rest) = daemon.terminate();
+    assert_eq!(exit_code, Some(0));
+    logs.extend(rest);
+    assert_eq!(Stats::get(&stats.teardowns), 2);
+    assert!(
+        logs.iter()
+            .all(|line| !line.contains(user) && !line.contains("sentinel38"))
+    );
+    cam.stop().await;
+}
+
 /// Supply only the test registry's input. The real core process opens
 /// its own socket and sends the complete snapshot.
 #[cfg(feature = "source-fake")]

@@ -551,6 +551,9 @@ impl RecordingEntry {
         if from_ms > to_ms {
             return Err("gap ends before it begins");
         }
+        if reason == RecordingGapReason::ClockAdjustment && from_ms != to_ms {
+            return Err("clock adjustment must have equal endpoints");
+        }
         if self.gaps >= MAX_GAP_EVENTS {
             return Err("more gaps than a recording reports");
         }
@@ -1357,12 +1360,21 @@ mod tests {
         for (report, reason) in [
             (gap("solar_flare", 0, 1), "gap names an unknown reason"),
             (gap("lagged", 2, 1), "gap ends before it begins"),
+            (
+                gap("clock_adjustment", 1, 2),
+                "clock adjustment must have equal endpoints",
+            ),
         ] {
             assert_eq!(applied(&mut recording, report).unwrap_err(), reason);
         }
         // A gap may be empty.
         assert!(applied(&mut recording, gap("lagged", 1, 1)).is_ok());
-        for _ in 2..MAX_GAP_EVENTS {
+        let event = passed(applied(&mut recording, gap("clock_adjustment", 42, 42)));
+        assert_eq!(
+            event,
+            json!({"type":"gap", "reason":"clock_adjustment", "from_ms":42, "to_ms":42})
+        );
+        for _ in 3..MAX_GAP_EVENTS {
             assert!(applied(&mut recording, gap("overflow", 1, 1)).is_ok());
         }
         assert_eq!(

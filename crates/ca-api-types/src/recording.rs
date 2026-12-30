@@ -9,8 +9,8 @@
 //! are one HTTP response body, `GET /v0/recording/{recording_id}` ([`recording_path`]) on
 //! the same socket, in the chunked transfer coding (RFC 9112 §7.1): the body
 //! ends with its last chunk when the file is whole, and without it when the
-//! recording was cut (RFC 9112 §8). The events say how the recording went; its gaps
-//! are holes on the file's timeline, not marked inside the file.
+//! recording was cut (RFC 9112 §8). Gap events identify missing media or
+//! wall-clock corrections on the file's timeline.
 
 use std::fmt;
 
@@ -100,13 +100,13 @@ pub enum RecordingEvent {
         /// For humans.
         message: String,
     },
-    /// The recording has a hole: no media between `from_ms` and `to_ms`, so
-    /// the file's timeline has a hole of that length.
+    /// A discontinuity in recording media time. A clock adjustment has
+    /// equal endpoints because it changes the wall clock without losing media.
     #[cfg_attr(feature = "schema", schemars(title = "RecordingEventGap"))]
     Gap {
         /// Why.
         reason: RecordingGapReason,
-        /// Where the hole begins, in milliseconds of the recording's media time
+        /// Where the discontinuity begins, in milliseconds of the recording's media time
         /// (from its first frame), as the file counts it.
         from_ms: u32,
         /// Where it ends, likewise.
@@ -128,8 +128,9 @@ pub enum RecordingEvent {
         /// The media time the file covers, in milliseconds; 0 for the
         /// same ends.
         duration_ms: u32,
-        /// The gaps the recording had, every one counted even where not each
-        /// was reported as an event.
+        /// Total gaps, including zero-duration clock adjustments and gaps
+        /// beyond the first 256 events. A positive count alone does not
+        /// establish that media was lost.
         gaps: u32,
     },
 }
@@ -166,7 +167,7 @@ impl fmt::Display for RecordingWarningCode {
     }
 }
 
-/// Why a recording has a hole: the `reason` of `gap`.
+/// Why a recording has a discontinuity: the `reason` of `gap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -185,6 +186,9 @@ pub enum RecordingGapReason {
     /// The recording fell behind the stream's frames and missed some; it goes
     /// on from the next keyframe.
     Lagged,
+    /// The server corrected its wall-clock mapping. Both endpoints mark
+    /// the first affected video sample. Earlier media times stay unchanged.
+    ClockAdjustment,
 }
 
 impl RecordingGapReason {
@@ -195,6 +199,7 @@ impl RecordingGapReason {
             Self::FramesDropped => "frames_dropped",
             Self::Overflow => "overflow",
             Self::Lagged => "lagged",
+            Self::ClockAdjustment => "clock_adjustment",
         }
     }
 
@@ -228,7 +233,9 @@ pub enum RecordingCloseReason {
     /// The connection's worker process died; the body ends without its
     /// last chunk.
     WorkerCrashed,
-    /// The source sent no keyframe to start at in time.
+    /// The start timeout elapsed before tracks were ready or a usable
+    /// video keyframe arrived. A live source can still produce frames
+    /// without an IDR or joinable IRAP picture.
     SourceNotLive,
     /// The body's reader went away before the recording ended.
     ClientGone,
@@ -401,6 +408,7 @@ mod tests {
             RecordingGapReason::FramesDropped,
             RecordingGapReason::Overflow,
             RecordingGapReason::Lagged,
+            RecordingGapReason::ClockAdjustment,
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), reason.as_str());
             assert_eq!(RecordingGapReason::parse(reason.as_str()), Some(reason));

@@ -116,6 +116,74 @@ timeout. No run showed an SPS or PPS change, a recovery-only picture or a
 keyframe flag disagreement. Cameras that change PPS or use periodic intra
 refresh still need testing.
 
+## Step 3 · Session and clock checks
+
+On 2026-12-30 we checked the SDP and RTCP reports for the four direct
+streams above for [issue 38](https://github.com/camera-assistant/backlog/issues/38).
+Each SDP advertised one video and one audio track. Selecting the first
+track **of each kind** matched the video size and audio codec previously
+received by the RTSP source, including when audio came first.
+
+| Endpoint | SDP order | H.264 main / sub | Audio | Authentication |
+|---|---|---|---|---|
+| A | Video, audio | 2560×1920 / 640×480 | AAC | Digest |
+| B | Audio, video | 1920×1080 / 1024×576 | AAC | None required |
+
+For each endpoint we opened both streams together for 35 seconds. After a
+5-second warm-up we compared the minimum local arrival time minus sender
+NTP time over the same 30 seconds on each stream. These are independent
+measurements by track kind, before the worker's fit and rejection rules.
+
+| Endpoint | Kind | Main / sub reports | Absolute difference between minima |
+|---|---|---|---:|
+| A | Video | 5 / 4 | 2.374 ms |
+| A | Audio | 5 / 5 | 0.870 ms |
+| B | Video | 2 / 1 | 40.827 ms |
+| B | Audio | 3 / 3 | 0.108 ms |
+
+All four differences were within 100 ms. Only one substream video report
+arrived on B in this window, so repeat the measurement before drawing
+conclusions about long-term agreement. Reports cannot reveal delays before
+the sender timestamps the media.
+
+The worker compares the minimum across accepted reports on each active
+RTSP connection, using a 30-second window. When the spread is at most
+100 ms it uses the earliest of the connections’ applied offsets. Each
+offset drops immediately and rises by at most 5 ms per accepted report.
+Expiring a minimum alone does not advance capture times while the streams
+remain synchronized. A track keeps its fit until reset, even when only
+the other track reports during the comparison window.
+
+One detail differs from the original plan. With multiple connections,
+a stream without recent reports uses arrival timing on its own. A healthy
+peer keeps using its reports through the outage. This preserves its A/V
+timing, though alignment between streams is then unknown. If fresh
+connections disagree by more than 100 ms, they all use arrival timing.
+They resume sharing at or below 100 ms. A spread near the threshold can
+therefore switch modes repeatedly. Check `tracks[].sync` for `arrival`
+or `sender_reports`.
+
+The camera keeps one server wall-clock anchor across reconnects. The
+worker samples it once per second and resets it on a step of at least
+5 seconds or after three consecutive errors over 1 second in the same
+direction. Recordings report a zero-duration `clock_adjustment` gap when
+video crosses the change, including during pre-roll. Media duration stays
+on the monotonic timeline. The worker retains corrections while a ring can
+replay an earlier keyframe or a recording can still cross them, even if
+the GOP outlasts the configured window.
+
+The recording API reports the first 256 gaps individually. Both missing
+media and clock corrections count toward that limit and `closed.gaps`.
+A nonzero count alone does not establish footage loss. Check the reason
+even for equal endpoints. The event carries neither the size nor the
+direction of a correction, so consumers cannot reconstruct wall time
+from these events alone.
+
+If frames keep arriving but recording ends with `source_not_live`, check
+whether a usable keyframe arrived before the start timeout. A camera
+sending only recovery points cannot start a recording. In the observer
+output compare `frames`, `keys` and `recovery_only` over the same window.
+
 ## Sample results
 
 On 2026-12-30, on x86-64 Linux with MediaMTX 1.21.4 and FFmpeg 9.0.2,
@@ -135,9 +203,9 @@ TCP then UDP. Windows lasted 9 seconds, or 23 seconds for the long GOP.
 
 Both resize sessions carried four SPS changes between 160×96 and 320×192.
 The PPS stayed constant. Every sample's source flags agreed with IDR/IRAP inspection.
-The H.264 and H.265 codec tests for recovery points demonstrate a known
-exception. The existing source marks a recovery point alone as a keyframe.
-Decision 12 excludes it, and step 3 covers that change.
+The baseline source also flagged recovery-only pictures as keyframes.
+Under decision 12, the H.264 and H.265 assemblers now require an IDR or
+joinable IRAP picture respectively.
 
 The [RTSPS suite](../crates/ca-rtsp/tests/rtsps.rs) passed with a simulated
 camera, including pinned playback, wrong-pin rejection and rejection of an
@@ -175,8 +243,9 @@ UDP. They exercise the source without changing a contributor's camera.
   two readers on the same path, one over TCP and one over UDP. Each
   16-second session received 80 frames with two IDRs 30 frames apart
   and 15 recovery-only pictures. Counts depend on when observation
-  starts. The observer reported 15 keyframe flag disagreements and
-  excluded recovery-only pictures under decision 12. This checks signaling only.
+  starts. The baseline observer reported 15 keyframe flag disagreements.
+  After the step 3 keyframe change, TCP and UDP each delivered two IDRs
+  and 15 recovery-only pictures with zero disagreements. This checks signaling only.
   Actual periodic intra refresh still needs testing on a camera that uses it.
 
 ### Replay the recovery-point clip
