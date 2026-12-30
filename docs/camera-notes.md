@@ -185,7 +185,9 @@ From the repository root on Linux, run `mise install --locked` and leave the
 [sample ports](../tests/rtsp/README.md) free. This Bash block uses Python 3
 and the [sample harness](../tests/rtsp/serve.py) to create a temporary clip,
 start MediaMTX and wait up to 15 seconds for the published path to be ready.
-The one-second offset after readiness sets the approximate join time.
+MediaMTX logs go to stderr so startup errors stay visible and stdout holds
+only the two labeled reports. The one-second offset after readiness sets
+the approximate join time.
 
 ```bash
 mise exec -- python3 -B - <<'PY'
@@ -225,7 +227,7 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", port))
-    server = subprocess.Popen(["mediamtx", CONFIG], stdout=subprocess.DEVNULL)
+    server = subprocess.Popen(["mediamtx", CONFIG], stdout=sys.stderr)
     stack.callback(stop, server)
     wait_ready([server], set())
     publisher = subprocess.Popen(ffmpeg + [
