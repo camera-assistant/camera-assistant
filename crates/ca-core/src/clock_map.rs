@@ -32,7 +32,7 @@
 //! nanoseconds, RTP time in ticks, slopes as fractions. Anything that would
 //! overflow is treated as no mapping, and the arrival is used.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -456,7 +456,10 @@ struct Drift {
     /// Sign and length of the current run, reset by a good sample.
     streak: i8,
     /// Ordered recording boundaries protected from sample time through publication.
-    corrections: Vec<Instant>,
+    corrections: VecDeque<Instant>,
+    /// Longest window ever enabled on a stream of this camera. A shorter
+    /// request must not discard another stream's or a snapshot's history.
+    pre_roll: Duration,
 }
 
 impl Drift {
@@ -482,9 +485,10 @@ impl Drift {
     }
 }
 
-/// At most one correction per second. Retain more than the 300-second
-/// pre-roll limit, with room for frames queued behind a slow reader.
-const CORRECTION_HISTORY: usize = 512;
+/// Extra history for the GOP preceding the window and queued frames.
+/// The worker samples once per second. Even at the largest u32 millisecond
+/// window the deque grows only on corrections, without preallocation.
+const CORRECTION_MARGIN: Duration = Duration::from_secs(512);
 
 /// One camera's active RTSP connections. Only the worker changes membership.
 /// Weak entries keep neither a retired source nor the camera alive.
@@ -520,6 +524,12 @@ impl CameraTimeline {
         **self.anchor.load()
     }
 
+    /// Extend retention before a connection starts buffering a longer window.
+    pub fn retain_pre_roll(&self, ms: u32) {
+        let mut drift = self.drift.lock().unwrap_or_else(PoisonError::into_inner);
+        drift.pre_roll = drift.pre_roll.max(Duration::from_millis(u64::from(ms)));
+    }
+
     /// Called once per worker stats interval, irrespective of stream count.
     pub fn sample_wall(&self) {
         let mut drift = self.drift.lock().unwrap_or_else(PoisonError::into_inner);
@@ -528,10 +538,15 @@ impl CameraTimeline {
             wall: self.clock.wall_now(),
         };
         if drift.correction(self.anchor(), sample) {
-            if drift.corrections.len() == CORRECTION_HISTORY {
-                drift.corrections.remove(0);
+            let horizon = drift.pre_roll.saturating_add(CORRECTION_MARGIN);
+            while drift
+                .corrections
+                .front()
+                .is_some_and(|first| sample.start.saturating_duration_since(*first) > horizon)
+            {
+                drift.corrections.pop_front();
             }
-            drift.corrections.push(sample.start);
+            drift.corrections.push_back(sample.start);
             self.anchor.store(Arc::new(sample));
             drop(drift);
             tracing::warn!(
@@ -1769,14 +1784,26 @@ mod tests {
             start,
             wall: clock.wall_now() - ms(5000),
         };
-        for _ in 0..=CORRECTION_HISTORY {
+        // One stream buffers ten minutes. Another disables pre-roll.
+        camera.retain_pre_roll(600_000);
+        camera.retain_pre_roll(0);
+        for _ in 0..600 {
             camera.anchor.store(Arc::new(old));
             clock.advance(ms(1000));
             camera.sample_wall();
         }
-        assert_eq!(camera.adjustments(start, clock.now()), CORRECTION_HISTORY);
-        assert_eq!(camera.adjustments(start, start + ms(1000)), 0);
+        assert_eq!(camera.adjustments(start, clock.now()), 600);
+        assert_eq!(camera.adjustments(start, start + ms(1000)), 1);
         assert_eq!(camera.adjustments(start + ms(2000), start + ms(4000)), 2);
         assert_eq!(camera.adjustments(clock.now(), start), 0);
+        // Retain the inclusive horizon. The next sample evicts only
+        // the first boundary, even after a long quiet interval.
+        for (elapsed, remaining) in [(CORRECTION_MARGIN + ms(1000), 1), (ms(1), 0)] {
+            camera.anchor.store(Arc::new(old));
+            clock.advance(elapsed);
+            camera.sample_wall();
+            assert_eq!(camera.adjustments(start, start + ms(1000)), remaining);
+            assert_eq!(camera.adjustments(start + ms(1000), start + ms(2000)), 1);
+        }
     }
 }

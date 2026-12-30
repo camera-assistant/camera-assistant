@@ -160,7 +160,10 @@ worker samples it once per second and resets it on a step of at least
 5 seconds or after three consecutive errors over 1 second in the same
 direction. Recordings report a zero-duration `clock_adjustment` gap when
 video crosses the change, including during pre-roll. Media duration stays
-on the monotonic timeline.
+on the monotonic timeline. The worker keeps corrections for the longest
+pre-roll requested on that camera plus 512 seconds for the preceding GOP
+and queued frames. The recording API sends at most 256 individual gap
+events and counts later gaps in the closing report.
 
 ## Sample results
 
