@@ -3,12 +3,31 @@
 [RTSP ingest and the ring, step 2](https://github.com/camera-assistant/backlog/blob/main/docs/plans/rtsp-ingest-and-ring.md#steps)
 tracks compatibility in [issue 37](https://github.com/camera-assistant/backlog/issues/37).
 Initial observations used `fe5d862` on 2026-12-30.
-Model, firmware, the availability of a
-fixed keyframe setting and RTSPS support remain unconfirmed.
+The follow-up checks used the observer at `be58348`.
+
+Video and keyframe gaps include the wait before the first matching frame
+and the time after the last one. Spacing in frames counts only intervals
+between successive keyframes.
 
 ## Real cameras
 
-### A · Reolink (identified by the contributor)
+### A · Reolink Video Doorbell WiFi
+
+The device reported firmware `v3.0.0.6460_2605211897` and hardware revision
+`DB_566128M5MP_W`. Read-only encoder queries returned these settings and
+supported GOP ranges. No camera settings were changed.
+
+| Stream | H.264 profile | Resolution | Configured fps | Bitrate (kbps) | GOP setting (range) | Observed IDR spacing |
+|---|---|---|---:|---:|---|---|
+| Main | High | 2560×1920 | 20 | 4,096 | 2 (1–2) | 40 frames, about 2 s |
+| Sub | High | 640×480 | 10 | 256 | 4 (1–4) | 40 frames, about 4 s |
+
+Both streams expose a configurable keyframe interval. The measured spacing
+matches the configured GOP values in seconds at the configured frame rates.
+Neither range reaches 60 seconds. The device advertised RTSP and HTTPS
+separately, with no explicit RTSPS capability or port. Secure RTSP playback
+remains unverified on this device. The queried controls did not advertise
+periodic intra refresh or an SPS/PPS repetition policy.
 
 **Main stream.** The observer at `be58348` received 2560×1920 H.264 video
 and AAC-LC audio directly over both transports. A separate TCP client
@@ -71,9 +90,8 @@ persistent block during testing. The original timeout remains unexplained.
 
 ### B · Separate RTSP endpoint
 
-The main stream the contributor supplied
-earlier matched this entry's host, port and path. Its server identifies
-itself as EvoStream. The two endpoints have different hosts. Whether they
+The server identifies itself as EvoStream. The manufacturer, model,
+firmware, configurable keyframe interval and RTSPS support remain unknown. The two endpoints have different hosts. Whether they
 serve the same physical camera is unverified. The following results apply
 only to B's main stream and its own substream. Both delivered H.264 and
 AAC-LC directly. Each row is one independent session.
@@ -126,6 +144,142 @@ camera, including pinned playback, wrong-pin rejection and rejection of an
 untrusted self-signed certificate. The sample server has TLS off. No sample
 needed an FFmpeg bridge. FFmpeg supplied the test input. The evidence leaves
 the 60-second policy and the need for a bridge on real devices open.
+
+## Additional loopback checks
+
+These separate experiments used the same MediaMTX and LGPL FFmpeg versions
+as the samples above, with OpenH264 video at 160×96. Each ran over TCP and
+UDP. They exercise the source without changing a contributor's camera.
+
+- **Changing PPS.** Alternate two 2-second Main profile clips encoded with
+  CAVLC and CABAC at 5 fps, with an IDR every five frames. Join the MP4s
+  into MPEG-TS and loop with stream copy as for the resize sample. Each
+  12-second session delivered 60 frames, 12 IDRs and five PPS changes.
+  The SPS and resolution stayed constant.
+- **Long GOP.** Loop a 62-second clip at 5 fps with a 310-frame GOP. Each
+  128-second run delivered 640 frames and two IDRs. The longest video
+  gap was 241 ms and the complete GOP held 940,655 bytes. The longest
+  stretch without an IDR was 61,999 ms, exceeding the proposed 60-second
+  threshold despite continuous video. This maximum includes the start
+  and end of the observation window, so it cannot tell us the exact time
+  between the two IDRs. The observer only measures gaps. This test neither
+  enforced the proposed 60-second limit nor exercised the reconnect policy.
+- **Recovery points.** Encode 12 seconds of Annex B video at 5 fps with
+  a 30-frame GOP. Insert a recovery-point SEI with a recovery count of four
+  before every fifth non-IDR slice (NAL type 1). Count across both GOPs.
+  The bytes including the start code are `00 00 00 01 06 06 02 2c 40 80`.
+  When remuxing to Matroska, use
+  `-bsf:v 'setts=pts=N/(5*TB):dts=N/(5*TB):duration=1/(5*TB)'` with stream
+  copy. FFprobe confirmed 60 packet timestamps spaced 200 ms apart.
+  Publish the loop to MediaMTX over TCP. About one second later start
+  two readers on the same path, one over TCP and one over UDP. Each
+  16-second session received 80 frames with two IDRs 30 frames apart
+  and 15 recovery-only pictures. Counts depend on when observation
+  starts. The observer reported 15 keyframe flag disagreements and
+  excluded recovery-only pictures under decision 12. This checks signaling only.
+  Actual periodic intra refresh still needs testing on a camera that uses it.
+
+### Replay the recovery-point clip
+
+From the repository root on Linux, run `mise install --locked` and leave the
+[sample ports](../tests/rtsp/README.md) free. This Bash block uses Python 3
+and the [sample harness](../tests/rtsp/serve.py) to create a temporary clip,
+start MediaMTX and wait up to 15 seconds for the published path to be ready.
+MediaMTX logs go to stderr so startup errors stay visible and stdout holds
+only the two labeled reports. The one-second offset after readiness sets
+the approximate join time.
+
+```bash
+mise exec -- python3 -B - <<'PY'
+import itertools, re, signal, socket, subprocess, sys, tempfile, time
+from contextlib import ExitStack
+from pathlib import Path
+
+sys.path.insert(0, "tests/rtsp")
+from serve import BIN, CONFIG, build_observer, stop, url, wait_ready
+
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+observer = build_observer()
+ffmpeg = [BIN / "ffmpeg", "-nostdin", "-v", "error"]
+with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+    clip = Path(tmp) / "sei.mkv"
+    raw = subprocess.check_output(ffmpeg + [
+        "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=5", "-t", "12",
+        "-c:v", "libopenh264", "-threads", "1", "-g", "30", "-f", "h264", "-"])
+    sei = bytes.fromhex("00 00 00 01 06 06 02 2c 40 80")
+    slices = itertools.count(1)
+
+    def insert(match):
+        return (sei if next(slices) % 5 == 0 else b"") + match[0]
+
+    stream = re.sub(rb"\x00\x00\x00?\x01[\x01\x21\x41\x61]", insert, raw)
+    subprocess.run(ffmpeg + [
+        "-framerate", "5", "-f", "h264", "-i", "-", "-c", "copy", "-bsf:v",
+        'setts=pts=N/(5*TB):dts=N/(5*TB):duration=1/(5*TB)', clip],
+        input=stream, check=True)
+    pts = subprocess.check_output([
+        BIN / "ffprobe", "-v", "error", "-show_entries", "packet=pts_time",
+        "-of", "csv=p=0", clip], text=True)
+    if list(map(float, pts.splitlines())) != [i / 5 for i in range(60)]:
+        raise RuntimeError("Unexpected frame timestamps")
+
+    # Inspect the finished clip independently of the RTSP source.
+    annex_b = subprocess.check_output(ffmpeg + [
+        "-i", clip, "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", "-"])
+    units = re.split(rb"\x00\x00\x00?\x01", annex_b)[1:]
+    # Two IDRs leave 58 non-IDR slices, with a marker before every fifth.
+    if units.count(sei[4:]) != 11:
+        raise RuntimeError("Expected 11 recovery markers in the Matroska clip")
+
+    for port in (8554, 9997):
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", port))
+    server = subprocess.Popen(["mediamtx", CONFIG], stdout=sys.stderr)
+    stack.callback(stop, server)
+    wait_ready([server], set())
+    publisher = subprocess.Popen(ffmpeg + [
+        "-re", "-stream_loop", "-1", "-i", clip, "-c", "copy", "-f", "rtsp",
+        "-rtsp_transport", "tcp", url(clip)])
+    stack.callback(stop, publisher)
+    wait_ready([server, publisher], {clip.stem})
+    time.sleep(1)
+
+    readers = {}
+    for transport in ("tcp", "udp"):
+        reader = subprocess.Popen([observer, transport, "16"], text=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        stack.callback(stop, reader)
+        reader.stdin.write(url(clip))
+        reader.stdin.close()
+        readers[transport] = reader
+    for transport, reader in readers.items():
+        if reader.wait(timeout=41):
+            raise RuntimeError(f"{transport} observer failed")
+        print(transport, reader.stdout.read().strip())
+PY
+```
+
+The replay builds the current checkout. Record `git rev-parse HEAD` with
+each run. To reproduce the baseline, run this block at server commit
+`83ccdd60c44d85ecaf72914f37efecf07447c7a9` with its pinned tools.
+
+For each transport, first check that `keys` is at least two, `spacing_frames`
+is `[30]` and `recovery_only` is positive. If any check fails, the keyframe
+comparison is inconclusive. The replay verifies 11 recovery markers in
+the finished clip before publication. A zero `recovery_only` count after
+that check means the observer saw no recovery-only pictures. The report
+cannot tell where markers were lost or went unrecognized. Check the
+published stream and the observer before drawing conclusions.
+
+When those checks pass, compare `flag_disagreements` with `recovery_only`.
+
+- At the baseline the counts match. The [H.264 assembler](https://github.com/camera-assistant/camera-assistant/blob/83ccdd60c44d85ecaf72914f37efecf07447c7a9/crates/ca-codec/src/h264/frame.rs#L296)
+  marks recovery points as keyframes, while the observer counts only IDRs.
+- A source implementing decision 12 should report zero disagreements on
+  this clip even though recovery points are present. The totals alone
+  cannot identify which pictures disagreed. Investigate unexpected counts
+  against the assembler and observer at the tested revision.
 
 ## Contribute a camera result
 
