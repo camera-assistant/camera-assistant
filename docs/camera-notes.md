@@ -3,12 +3,27 @@
 [RTSP ingest and the ring, step 2](https://github.com/camera-assistant/backlog/blob/main/docs/plans/rtsp-ingest-and-ring.md#steps)
 tracks compatibility in [issue 37](https://github.com/camera-assistant/backlog/issues/37).
 Initial observations used `fe5d862` on 2026-12-30.
-Model, firmware, the availability of a
-fixed keyframe setting and RTSPS support remain unconfirmed.
+The follow-up checks used the observer at `be58348`.
 
 ## Real cameras
 
-### A · Reolink (identified by the contributor)
+### A · Reolink Video Doorbell WiFi
+
+The device reported firmware `v3.0.0.6460_2605211897` and hardware revision
+`DB_566128M5MP_W`. Read-only encoder queries returned these settings and
+supported GOP ranges. No camera settings were changed.
+
+| Stream | H.264 profile | Resolution | Configured fps | Bitrate (kbps) | GOP setting (range) | Observed IDR spacing |
+|---|---|---|---:|---:|---|---|
+| Main | High | 2560×1920 | 20 | 4,096 | 2 (1–2) | 40 frames, about 2 s |
+| Sub | High | 640×480 | 10 | 256 | 4 (1–4) | 40 frames, about 4 s |
+
+Both streams expose a configurable keyframe interval. The measured spacing
+matches the configured GOP values in seconds at the configured frame rates.
+Neither range reaches 60 seconds. The device advertised RTSP and HTTPS
+separately, with no explicit RTSPS capability or port. Secure RTSP playback
+remains unverified on this device. The queried controls did not advertise
+periodic intra refresh or an SPS/PPS repetition policy.
 
 **Main stream.** The observer at `be58348` received 2560×1920 H.264 video
 and AAC-LC audio directly over both transports. A separate TCP client
@@ -71,9 +86,8 @@ persistent block during testing. The original timeout remains unexplained.
 
 ### B · Separate RTSP endpoint
 
-The main stream the contributor supplied
-earlier matched this entry's host, port and path. Its server identifies
-itself as EvoStream. The two endpoints have different hosts. Whether they
+The server identifies itself as EvoStream. The manufacturer, model,
+firmware, configurable keyframe interval and RTSPS support remain unknown. The two endpoints have different hosts. Whether they
 serve the same physical camera is unverified. The following results apply
 only to B's main stream and its own substream. Both delivered H.264 and
 AAC-LC directly. Each row is one independent session.
@@ -126,6 +140,30 @@ camera, including pinned playback, wrong-pin rejection and rejection of an
 untrusted self-signed certificate. The sample server has TLS off. No sample
 needed an FFmpeg bridge. FFmpeg supplied the test input. The evidence leaves
 the 60-second policy and the need for a bridge on real devices open.
+
+## Additional loopback checks
+
+These separate experiments used the same MediaMTX and LGPL FFmpeg versions
+as the samples above, with OpenH264 video at 160×96. Each ran over TCP and
+UDP. They exercise the source without changing a contributor's camera.
+
+- **Changing PPS.** Alternate two 2-second Main profile clips encoded with
+  CAVLC and CABAC at 5 fps, with an IDR every five frames. Join the MP4s
+  into MPEG-TS and loop with stream copy as for the resize sample. Each
+  12-second session delivered 60 frames, 12 IDRs and five PPS changes.
+  The SPS and resolution stayed constant.
+- **Long GOP.** Loop a 62-second clip at 5 fps with a 310-frame GOP. Each
+  128-second run delivered 640 frames and two IDRs. The longest video
+  gap was 241 ms and the complete GOP held 940,655 bytes. The 61,999 ms
+  IDR gap would cross the proposed 60-second threshold despite continuous
+  video. The observer measures gaps without reconnecting. This test does
+  not establish how common such intervals are on hardware.
+- **Recovery points.** Insert a recovery-point SEI with a recovery count
+  of four before every fifth non-IDR slice in a synthetic Annex B stream
+  with a 30-frame GOP. Each 16-second run saw six IDRs and 33 recovery-only
+  pictures. The source marked all 33 as keyframes. The observer excluded
+  them under decision 12. This checks signaling only. Actual periodic
+  intra refresh still needs testing on a camera that uses it.
 
 ## Contribute a camera result
 
