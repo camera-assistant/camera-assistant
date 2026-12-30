@@ -76,22 +76,8 @@ Each command gets one reply with the same `message_id` and either `result` or
 Malformed requests without a usable ID receive an empty ID. The schema defines
 the fixed error codes. Clients should branch on the code and treat details as text.
 
-| Command | Arguments | Result |
-| --- | --- | --- |
-| `auth/login` | `username` and `password`, `token`, or an empty object through trusted ingress | Empty object |
-| `auth/token_create` | `name`, optional `home_assistant` boolean | `id` and one-time disclosure of `token` |
-| `auth/tokens_list` | Empty object | List of IDs, names and Home Assistant flags |
-| `auth/token_revoke` | `id` | Empty object, closes sessions using the token |
-| `server/info` | Empty object | Same information as the greeting |
-| `health/get` | Empty object | All current health items |
-| `subscribe_events` | Empty object | Empty object, then camera and health events |
-| `cameras/list` | Empty object | Camera records without credentials |
-| `cameras/get` | `id` | One camera |
-| `cameras/add` | `camera`, optional `credentials` | New camera with assigned ID and owner |
-| `cameras/update` | `id` and either a replacement `camera` with optional `credentials`, a `recording` policy, or `clear_credentials: "yes"` | Updated camera on replacement, otherwise an empty object |
-| `cameras/remove` | `id` | Empty object |
-| `logs/get` | Empty object | Up to 256 recent service log entries, oldest first |
-| `logs/set_level` | Required `level` and optional `overrides` object | Empty object |
+See the [generated reference](api-reference.md) for a complete example session,
+commands, results, events and field types.
 
 For the Home Assistant integration, create a token manually with
 `home_assistant: true` so its cameras have Home Assistant ownership. Copy
@@ -189,7 +175,7 @@ A client that needs a newer version should ask the user to update the server.
 A client below the minimum needs a client update.
 
 Edit the Rust message types, then run `python3 scripts/public-schema.py`.
-Commit both [JSON Schema](../crates/ca-public/schema/api.json) and
+Commit the [reference](api-reference.md), [JSON Schema](../crates/ca-public/schema/api.json) and
 [TypeScript declarations](../crates/ca-public/schema/api.ts) alongside the
 Rust changes. CI and the commit hook run the generator with `--check`.
 The bundle names four frame types under `properties`. Each reference describes

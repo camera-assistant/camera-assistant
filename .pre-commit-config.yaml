@@ -98,10 +98,10 @@ repos:
         files: ^(crates|fuzz)/|^Cargo\.(toml|lock)$
         pass_filenames: false
       - id: public-schema
-        name: public API schema and TypeScript declarations
+        name: public API schema, TypeScript declarations and reference
         entry: python3 scripts/public-schema.py --check
         language: system
-        files: ^(crates/ca-(public|registry)/|scripts/public-schema\.py|Cargo\.(toml|lock))
+        files: ^(crates/ca-(public|registry)/|scripts/public-schema\.py|docs/api-reference\.md|Cargo\.(toml|lock))
         pass_filenames: false
       - id: api-schema
         name: api schema (schema/api.json matches the DTOs)

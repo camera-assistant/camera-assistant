@@ -1,0 +1,10 @@
+[
+  {"server_id":"0123456789abcdef0123456789abcdef","server_version":"0.0.0-dev","schema_version":1,"min_supported_schema_version":1},
+  {"message_id":"1","command":"auth/login","args":{"username":"admin","password":"<your password>"}},
+  {"message_id":"1","result":{}},
+  {"message_id":"2","command":"cameras/list","args":{}},
+  {"message_id":"2","result":[]},
+  {"message_id":"3","command":"subscribe_events","args":{}},
+  {"message_id":"3","result":{}},
+  {"event":"health_changed","data":{}}
+]
