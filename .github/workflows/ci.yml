@@ -101,8 +101,18 @@ jobs:
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
         with:
           version: 2026.11.8
-          install_args: rust cmake # cmake builds libopus
+          install_args: rust cmake ${{ matrix.target == 'aarch64-unknown-linux-gnu' && 'zig github:rust-cross/cargo-zigbuild' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-${{ matrix.target }}
       - run: cargo build --release --locked --target "$TARGET" --bin ca-server
+
+      - name: Check health reporting and dump protection on native ARM Linux
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          test "$(uname -m)" = aarch64
+          cargo test --locked --target aarch64-unknown-linux-musl -p ca-ipc --lib bootstrap_requires_all_descriptors
+          cargo test --locked --target aarch64-unknown-linux-musl -p ca-server --test tree -- health:: tests::main_and_children_disable_core_dumps
