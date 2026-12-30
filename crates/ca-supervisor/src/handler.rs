@@ -2253,6 +2253,7 @@ fn source_in_use(
         tracing::info!(
             stream.id = %stream_id,
             other.id = %other,
+            camera_id = source.key.camera.as_deref().map(crate::worker::log_camera),
             url = %url,
             "stream/put refused: the source is another stream's"
         );
@@ -8351,9 +8352,21 @@ pub(crate) mod tests {
     /// unsubscribe itself.
     #[tokio::test]
     async fn unsubscribing_a_live_output_ends_it_session_closed() {
-        let dir = private_dir("live-unsubscribe");
+        check_live_stop("live-unsubscribe", false).await;
+    }
+
+    #[tokio::test]
+    async fn disconnecting_stops_the_live_output_with_camera_context() {
+        check_live_stop("live-disconnect", true).await;
+    }
+
+    async fn check_live_stop(name: &str, disconnect: bool) {
+        let dir = private_dir(name);
         let s = Arc::new(with_live(&blocking_worker(&dir), Arc::new(SystemClock)));
-        result(call(&s, &put("front", "fake://127.0.0.1:1/", false)).await);
+        let mut put: Value =
+            serde_json::from_str(&put("front", "fake://127.0.0.1:1/", false)).unwrap();
+        put["camera_id"] = json!("front-camera");
+        result(call(&s, &put.to_string()).await);
         let mut commands = intercept(&s, 16);
         let create = spawn_named("test.live_create", {
             let s = Arc::clone(&s);
@@ -8362,7 +8375,13 @@ pub(crate) mod tests {
         let live_id = live_start(&mut commands).await;
         live_report(&s, &live_id, live_started());
         let (_answer, _events) = started(within(create).await.unwrap());
-        assert!(s.unsubscribed(ConnectionId(1), 2).is_none());
+        let captured = Captured::default();
+        let _logs = captured.install();
+        if disconnect {
+            s.connection_closed(ConnectionId(1));
+        } else {
+            assert!(s.unsubscribed(ConnectionId(1), 2).is_none());
+        }
         let_assert!(
             Some(DriverCommand::StopLive { live_id: stopped }) = within(commands.recv()).await
         );
@@ -8371,6 +8390,16 @@ pub(crate) mod tests {
             s.shared.lock().lives[&live_id].ending,
             Some(LiveCloseReason::SessionClosed)
         );
+        live_report(&s, &live_id, live_closed(ca_ipc::STOPPED_AS_ASKED));
+        for message in ["live output stop asked of its worker", "live output closed"] {
+            assert!(
+                captured
+                    .lines(message)
+                    .iter()
+                    .any(|line| line.contains("front-camera")),
+                "{message}"
+            );
+        }
         s.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();
     }

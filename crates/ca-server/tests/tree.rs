@@ -571,12 +571,15 @@ mod health {
         let mut ws = login(&address).await;
         let id = "0123456789abcdef0123456789abcdef";
         let put = json!({"type":"stream/put","stream_id":"main","camera_id":format!("{id}.{id}"),"preload":true,"sources":[{"protocol":"fake","url":"fake://127.0.0.1/main"}]});
-        let output = super::common::ca_server()
-            .args(["ctl", "--socket"])
-            .arg(socket)
-            .args(["--compact", "raw", &put.to_string()])
-            .output()
-            .unwrap();
+        let submit = |request: &Value| {
+            super::common::ca_server()
+                .args(["ctl", "--socket"])
+                .arg(&socket)
+                .args(["--compact", "raw", &request.to_string()])
+                .output()
+                .unwrap()
+        };
+        let output = submit(&put);
         assert!(output.status.success(), "{output:?}");
         daemon.wait_for("worker ready");
         assert!(
@@ -585,18 +588,26 @@ mod health {
                 .iter()
                 .any(|line| line.contains("worker starting"))
         );
+        let rejected = "fedcba9876543210fedcba9876543210";
+        let mut conflict = put;
+        conflict["camera_id"] = json!(format!("{rejected}.{id}"));
+        conflict["stream_id"] = json!("conflict");
+        let _reply = submit(&conflict);
+        let refusal = "stream/put refused: the source is another stream's";
+        assert_eq!(json(&daemon.wait_for(refusal))["camera_id"], rejected);
         call(&mut ws, "logs/set_level", json!({"level":"info"})).await;
         let check = async {
             loop {
                 let lines = call(&mut ws, "logs/get", json!({})).await;
-                let has = |msg: &str| {
+                let has = |msg: &str, camera: &str| {
                     lines
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|line| line["message"] == msg && line["camera_id"] == id)
+                        .any(|line| line["message"] == msg && line["camera_id"] == camera)
                 };
-                if has("camera worker started")
+                if has("camera worker started", id)
+                    && has(refusal, rejected)
                     && lines.as_array().unwrap().iter().any(|line| {
                         line["target"] == "ca_worker"
                             && line["message"] == "log level changed"

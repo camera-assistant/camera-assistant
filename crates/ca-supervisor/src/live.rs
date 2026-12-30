@@ -360,6 +360,11 @@ impl State {
     /// one already being stopped, changes nothing. A `live/create` still
     /// waiting gets `reason` at once.
     pub(crate) fn end_live(&mut self, live_id: &str, reason: LiveCloseReason) {
+        // One disconnect can stop outputs from several cameras.
+        let _camera = self
+            .lives
+            .get(live_id)
+            .map(|entry| self.camera_span(&entry.connection).entered());
         let Some(entry) = self.lives.get_mut(live_id) else {
             tracing::debug!(
                 live.id = live_id,
@@ -428,6 +433,7 @@ impl State {
         let Some(mut entry) = self.lives.remove(live_id) else {
             return;
         };
+        let _camera = self.camera_span(&entry.connection).entered();
         if let Some(waiting) = entry.waiting.take() {
             let _told = waiting.send(Err(reason));
         }
