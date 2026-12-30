@@ -39,6 +39,12 @@ class SourceTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 validate_source("long-gop.mkv", self.report | {field: value})
 
+    def test_requires_positive_complete_and_trailing_gop_bytes(self):
+        for field in ("max_gop_video_bytes", "trailing_gop_video_bytes"):
+            for value in (0, None):
+                with self.subTest(field=field, value=value), self.assertRaises(RuntimeError):
+                    validate_source("long-gop.mkv", self.report | {field: value})
+
     def test_requires_audio_and_irap(self):
         opus = self.report | dict(video="h265", audio="opus", frames=45, keys=45, audio_frames=450,
                                   spacing_frames=[1], max_key_gap_ms=230)

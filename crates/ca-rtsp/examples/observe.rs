@@ -18,6 +18,27 @@ use ca_rtsp::RtspFactory;
 use ca_testing::Harness;
 use serde_json::json;
 
+/// Annex B payload bytes for groups whose opening key picture was observed.
+#[derive(Default)]
+struct GopBytes {
+    /// Largest group bounded by two observed key pictures.
+    largest: Option<usize>,
+    /// Bytes since the last key picture, including that picture.
+    trailing: Option<usize>,
+}
+
+impl GopBytes {
+    /// A key picture closes the previous group before contributing its own bytes.
+    fn push(&mut self, key: bool, bytes: usize) {
+        if key {
+            self.largest = self.largest.max(self.trailing);
+            self.trailing = Some(bytes);
+        } else if let Some(total) = &mut self.trailing {
+            *total = total.saturating_add(bytes);
+        }
+    }
+}
+
 /// Observe video in arrival order. Ignore the partial first GOP and report
 /// the unfinished final group separately. Include both edges in silence limits.
 async fn observe(harness: &mut Harness, seconds: u64) -> Result<serde_json::Value, &'static str> {
@@ -38,8 +59,7 @@ async fn observe(harness: &mut Harness, seconds: u64) -> Result<serde_json::Valu
     let mut key = start;
     let mut gap = Duration::ZERO;
     let mut key_gap = Duration::ZERO;
-    let mut group = 0usize;
-    let mut largest = 0;
+    let mut gop = GopBytes::default();
     let mut frames = 0u64;
     let mut audio_frames = 0u64;
     let mut keys = 0u64;
@@ -63,18 +83,17 @@ async fn observe(harness: &mut Harness, seconds: u64) -> Result<serde_json::Valu
                 let frame = frame.map_err(|_| "video closed or lagged")?;
                 gap = gap.max(frame.arrival.duration_since(last));
                 last = frame.arrival;
-                if sets.inspect(family, &frame.payload, frame.keyframe) {
+                let is_key = sets.inspect(family, &frame.payload, frame.keyframe);
+                gop.push(is_key, frame.payload.len());
+                if is_key {
                     key_gap = key_gap.max(last.duration_since(key));
                     key = last;
                     if keys > 0 {
-                        largest = largest.max(group);
                         spacing.insert(frames.saturating_sub(last_index));
                     }
                     last_index = frames;
                     keys = keys.saturating_add(1);
-                    group = 0;
                 }
-                group = group.saturating_add(frame.payload.len());
                 frames = frames.saturating_add(1);
             }
             result = async {
@@ -93,8 +112,8 @@ async fn observe(harness: &mut Harness, seconds: u64) -> Result<serde_json::Valu
         "video": family.name(), "frames": frames,
         "audio": audio.map(|t| t.codec().family().name()), "audio_frames": audio_frames,
         "keys": keys, "spacing_frames": spacing,
-        "trailing_gop_video_bytes": (keys > 0).then_some(group),
-        "max_gop_video_bytes": (keys >= 2).then_some(largest),
+        "trailing_gop_video_bytes": gop.trailing,
+        "max_gop_video_bytes": gop.largest,
         "max_video_gap_ms": gap.max(end.duration_since(last)).as_millis(),
         "max_key_gap_ms": key_gap.max(end.duration_since(key)).as_millis(),
         "sps_changes": sets.sps_changes, "pps_changes": sets.pps_changes,
@@ -251,6 +270,36 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn gop_bytes_exclude_the_partial_group_before_the_first_key() {
+        let mut gop = GopBytes::default();
+        gop.push(false, 1000);
+        assert_eq!((gop.largest, gop.trailing), (None, None));
+        gop.push(true, 19);
+        gop.push(false, 7);
+        assert_eq!((gop.largest, gop.trailing), (None, Some(26)));
+        gop.push(true, 11);
+        assert_eq!((gop.largest, gop.trailing), (Some(26), Some(11)));
+    }
+
+    #[test]
+    fn largest_complete_gop_excludes_the_unfinished_tail() {
+        let mut gop = GopBytes::default();
+        for (key, bytes) in [
+            (true, 3),
+            (true, 11),
+            (false, 5),
+            (false, 7),
+            (true, 9),
+            (true, 31),
+            (false, 13),
+        ] {
+            gop.push(key, bytes);
+        }
+        // Complete groups weigh 3, 23 and 9 bytes. The open group already exceeds all three.
+        assert_eq!((gop.largest, gop.trailing), (Some(23), Some(44)));
+    }
 
     #[test]
     fn camera_exit_during_teardown_invalidates_a_finished_report() {

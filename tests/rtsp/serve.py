@@ -114,7 +114,11 @@ def validate_source(file, report):
     minimum = 105 if file == "long-gop.mkv" else 35
     if report["frames"] < minimum or report["keys"] < 2 or report["flag_disagreements"]:
         raise RuntimeError(f"{file}: insufficient frames or wrong keyframe flags")
-    largest = max(report["max_gop_video_bytes"], report["trailing_gop_video_bytes"])
+    # With at least two keys, both the completed and open GOP contain a key picture.
+    totals = (report["max_gop_video_bytes"], report["trailing_gop_video_bytes"])
+    if any(total is None or total <= 0 for total in totals):
+        raise RuntimeError(f"{file}: missing or empty video GOP")
+    largest = max(totals)
     if report["max_video_gap_ms"] >= 5000 or largest > 8 * 1024 * 1024:
         raise RuntimeError(f"{file}: stall or oversized video GOP")
     spacing = {"long-gop.mkv": 50, "opus.mkv": 1}.get(file, 5)
