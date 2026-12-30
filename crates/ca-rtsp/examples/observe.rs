@@ -1,0 +1,242 @@
+//! Observe one RTSP source in the test process, without a worker or recording.
+//! Only aggregate evidence leaves the process. Read the URL from stdin so it
+//! never appears in process arguments. See tests/rtsp/README.md.
+
+use std::io::{self, Write as _};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ca_codec::{
+    h264::{self, nal},
+    h265,
+};
+use ca_core::clock::{Clock as _, SystemClock};
+use ca_core::codec::{CodecFamily, Kind};
+use ca_core::source::{ResolvedPeer, SourceFactory as _};
+use ca_core::source_url::SourceUrl;
+use ca_rtsp::RtspFactory;
+use ca_testing::Harness;
+use serde_json::json;
+
+/// Observe video in arrival order. Ignore the partial first GOP and report
+/// only completed groups. Include both edges of the window in silence limits.
+async fn observe(harness: &Harness, seconds: u64) -> Result<(), &'static str> {
+    let tracks = harness.tracks.tracks();
+    let video = tracks
+        .iter()
+        .find(|t| t.codec().kind() == Kind::Video)
+        .ok_or("no video")?;
+    let audio = tracks.iter().find(|t| t.codec().kind() == Kind::Audio);
+    let mut pictures = video.subscribe_frames();
+    let mut sound = audio.map(|t| t.subscribe_frames());
+    let family = video.codec().family();
+    if !matches!(family, CodecFamily::H264 | CodecFamily::H265) {
+        return Err("expected H.264 or H.265");
+    }
+    let start = SystemClock.now();
+    let mut last = start;
+    let mut key = start;
+    let mut gap = Duration::ZERO;
+    let mut key_gap = Duration::ZERO;
+    let mut group = 0usize;
+    let mut largest = 0;
+    let mut frames = 0u64;
+    let mut audio_frames = 0u64;
+    let mut keys = 0u64;
+    let mut spacing = std::collections::BTreeSet::new();
+    let mut last_index = 0;
+    let mut sets = ParameterSets::default();
+    let window = SystemClock.sleep(Duration::from_secs(seconds));
+    tokio::pin!(window);
+    loop {
+        tokio::select! {
+            () = &mut window => break,
+            frame = pictures.recv() => {
+                let frame = frame.map_err(|_| "video closed or lagged")?;
+                gap = gap.max(frame.arrival.duration_since(last));
+                last = frame.arrival;
+                if sets.inspect(family, &frame.payload, frame.keyframe) {
+                    key_gap = key_gap.max(last.duration_since(key));
+                    key = last;
+                    if keys > 0 {
+                        largest = largest.max(group);
+                        spacing.insert(frames.saturating_sub(last_index));
+                    }
+                    last_index = frames;
+                    keys = keys.saturating_add(1);
+                    group = 0;
+                }
+                group = group.saturating_add(frame.payload.len());
+                frames = frames.saturating_add(1);
+            }
+            result = async {
+                match &mut sound {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                result.map_err(|_| "audio closed or lagged")?;
+                audio_frames = audio_frames.saturating_add(1);
+            }
+        }
+    }
+    let end = SystemClock.now();
+    let report = json!({
+        "video": family.name(), "frames": frames,
+        "audio": audio.map(|t| t.codec().family().name()), "audio_frames": audio_frames,
+        "keys": keys, "spacing_frames": spacing,
+        "max_gop_video_bytes": (keys >= 2).then_some(largest),
+        "max_video_gap_ms": gap.max(end.duration_since(last)).as_millis(),
+        "max_key_gap_ms": key_gap.max(end.duration_since(key)).as_millis(),
+        "sps_changes": sets.sps_changes, "pps_changes": sets.pps_changes,
+        "sizes": sets.sizes, "recovery_only": sets.recovery_only,
+        "flag_disagreements": sets.disagreements,
+    });
+    writeln!(io::stdout(), "{report}").map_err(|_| "report write failed")
+}
+
+/// H.264 and H.265 parameter sets and recovery evidence from the actual Annex B frames.
+#[derive(Default)]
+struct ParameterSets {
+    /// Last sequence parameter set.
+    sps: Vec<u8>,
+    /// Last picture parameter set.
+    pps: Vec<u8>,
+    /// Changes after the first SPS.
+    sps_changes: usize,
+    /// Changes after the first PPS.
+    pps_changes: usize,
+    /// Dimensions from distinct SPS units.
+    sizes: std::collections::BTreeSet<(u32, u32)>,
+    /// Recovery points without IDR or IRAP.
+    recovery_only: usize,
+    /// Differences between the source and decision 12.
+    disagreements: usize,
+}
+
+impl ParameterSets {
+    /// Count IDR and IRAP directly (H.264 and H.265 Table 7-1).
+    fn inspect(&mut self, family: CodecFamily, payload: &[u8], flagged: bool) -> bool {
+        let mut key = false;
+        let mut recovery = false;
+        for unit in nal::annex_b_units(payload) {
+            let (sps, pps) = if family == CodecFamily::H265 {
+                let kind = h265::nal::unit_type(unit);
+                key |= kind.is_some_and(h265::nal::is_irap);
+                recovery |=
+                    kind == Some(h265::nal::PREFIX_SEI_NUT) && h265::has_recovery_point(unit);
+                (
+                    kind == Some(h265::nal::SPS_NUT),
+                    kind == Some(h265::nal::PPS_NUT),
+                )
+            } else {
+                let kind = unit.first().copied().map(nal::nal_type);
+                key |= kind == Some(nal::NAL_IDR);
+                recovery |= kind == Some(nal::NAL_SEI) && h264::has_recovery_point(unit);
+                (kind == Some(nal::NAL_SPS), kind == Some(nal::NAL_PPS))
+            };
+            if sps && unit != self.sps {
+                self.sps_changes = self
+                    .sps_changes
+                    .saturating_add(usize::from(!self.sps.is_empty()));
+                self.sps = unit.to_vec();
+                let size = if family == CodecFamily::H265 {
+                    h265::parse_sps(unit).ok().map(|i| (i.width, i.height))
+                } else {
+                    h264::parse_sps(unit).ok().map(|i| (i.width, i.height))
+                };
+                if let Some(size) = size {
+                    self.sizes.insert(size);
+                }
+            }
+            if pps && unit != self.pps {
+                self.pps_changes = self
+                    .pps_changes
+                    .saturating_add(usize::from(!self.pps.is_empty()));
+                self.pps = unit.to_vec();
+            }
+        }
+        self.recovery_only = self
+            .recovery_only
+            .saturating_add(usize::from(recovery && !key));
+        self.disagreements = self
+            .disagreements
+            .saturating_add(usize::from(flagged != key));
+        key
+    }
+}
+
+/// Run a single bounded observation with normal certificate verification.
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), &'static str> {
+    let mut args = std::env::args().skip(1);
+    let transport = args.next().ok_or("expected tcp or udp")?;
+    let seconds = args
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| (1..=3600).contains(n))
+        .ok_or("expected 1..3600 seconds")?;
+    let mut input = String::new();
+    io::stdin()
+        .read_line(&mut input)
+        .map_err(|_| "cannot read URL")?;
+    let url = SourceUrl::parse(input.trim()).map_err(|_| "invalid URL")?;
+    let default = RtspFactory
+        .default_port(url.scheme())
+        .ok_or("expected rtsp or rtsps")?;
+    let options = match (url.scheme(), transport.as_str()) {
+        ("rtsps", "tcp") => json!({}),
+        ("rtsp", "tcp" | "udp") => json!({"transport":transport}),
+        _ => return Err("invalid transport"),
+    };
+    let source = RtspFactory
+        .validate(&url, &options)
+        .map_err(|_| "invalid source")?;
+    let addrs = tokio::net::lookup_host((url.host(), url.port().unwrap_or(default)))
+        .await
+        .map_err(|_| "resolution failed")?
+        .collect();
+    let peer = ResolvedPeer {
+        host: url.host().to_owned(),
+        addrs,
+    };
+    let mut harness = Harness::start(source.as_ref(), peer, Arc::new(SystemClock));
+    if !harness.wait_ready().await {
+        return Err(harness.finish().await.code());
+    }
+    let result = observe(&harness, seconds).await;
+    harness.cancel();
+    let exit = harness.finish().await;
+    if !matches!(exit, ca_core::source::SourceError::Ended(_)) {
+        return Err(exit.code());
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::missing_docs_in_private_items,
+        reason = "test code"
+    )]
+
+    use super::*;
+
+    #[test]
+    fn recovery_without_idr_is_not_a_cut_h264_d_2_7() {
+        let mut sets = ParameterSets::default();
+        let recovery = [0, 0, 0, 1, 6, 6, 1, 0xc4, 0x80, 0, 0, 0, 1, 0x41, 1];
+        assert!(!sets.inspect(CodecFamily::H264, &recovery, true));
+        assert_eq!((sets.recovery_only, sets.disagreements), (1, 1));
+    }
+
+    #[test]
+    fn repeated_pps_is_not_a_change_h264_7_3_2_2() {
+        let mut sets = ParameterSets::default();
+        for byte in [1, 1, 2] {
+            sets.inspect(CodecFamily::H264, &[0, 0, 0, 1, 0x68, byte], false);
+        }
+        assert_eq!(sets.pps_changes, 1);
+    }
+}

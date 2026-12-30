@@ -1,0 +1,89 @@
+# RTSP camera notes
+
+[RTSP ingest and the ring, step 2](https://github.com/camera-assistant/backlog/blob/main/docs/plans/rtsp-ingest-and-ring.md#steps)
+tracks compatibility in [issue 37](https://github.com/camera-assistant/backlog/issues/37).
+**Real cameras are pending.** No contributor device was available for this run.
+
+## Sample results
+
+On 2026-12-30, on x86-64 Linux with MediaMTX 1.21.4 and FFmpeg 9.0.2,
+all five [sample publishers](../tests/rtsp/README.md) passed over TCP and UDP.
+Run `mise run rtsp-samples --check --source` from the repository root after
+`mise install --locked`. FFprobe decodes the publisher independently over TCP.
+The table comes from the Rust source's frame subscriptions. Each pair gives
+TCP then UDP. Windows lasted 9 seconds, or 23 seconds for the long GOP.
+
+| Sample | Video / audio | Video frames | Audio frames | Frames per GOP | Largest video GOP (bytes) | Longest video gap (ms) | Longest key gap (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| aac | H.264 / AAC-LC | 45 / 45 | 424 / 410 | 5 | 14,855 | 221 / 221 | 1,021 / 1,021 |
+| opus | H.265 / Opus | 45 / 45 | 450 / 440 | 1 | 3,474 | 234 / 234 | 234 / 234 |
+| pcmu | H.264 / G.711 μ-law | 45 / 45 | 423 / 414 | 5 | 14,855 | 230 / 230 | 1,000 / 1,000 |
+| long-gop | H.264 / none | 115 / 115 | 0 / 0 | 50 | 150,717 | 240 / 241 | 10,000 / 10,000 |
+| resize | H.264 / none | 45 / 45 | 0 / 0 | 5 | 28,139 | 241 / 242 | 1,041 / 1,042 |
+
+Both resize sessions carried four SPS changes between 160×96 and 320×192.
+The PPS stayed constant. Changed PPS and periodic intra refresh still need
+camera evidence. Every sample's source flags agreed with IDR/IRAP inspection.
+The H.264 and H.265 codec tests for recovery points demonstrate a known
+exception. The existing source marks a recovery point alone as a keyframe.
+Decision 12 excludes it, and step 3 covers that change.
+
+The [RTSPS suite](../crates/ca-rtsp/tests/rtsps.rs) passed with a simulated
+camera, including pinned playback, wrong-pin rejection and rejection of an
+untrusted self-signed certificate. The sample server has TLS off. No sample
+needed an FFmpeg bridge. FFmpeg supplied the test input. The evidence leaves
+the 60-second policy and the need for a bridge on real devices open.
+
+## Contribute a camera result
+
+Use only a camera you have permission to test. Run locally on Linux on a
+trusted network. The observer connects directly, without the worker sandbox,
+and opens one session. Use a view-only account. Avoid interrupting recording
+on devices with few connection slots. Keep addresses, credentials, serial
+numbers, raw logs, captures and footage out of reports.
+
+1. Record the brand, model, firmware, stream role, codec settings, frame rate,
+   and whether the UI offers a fixed keyframe interval. Note the configured
+   value and units. An observed regular interval alone cannot establish this.
+2. From the repository root run `mise install --locked`. In Bash, run the
+   following with shell tracing off. Paste the full URL at the hidden prompt.
+   The subshell discards the variable on exit.
+
+   ```bash
+   (
+     set +x
+     IFS= read -rs -p 'Camera URL: ' camera_url || exit 1
+     printf '\n'
+     printf '%s\n' "$camera_url" | mise exec -- cargo run --quiet --locked -p ca-rtsp --example observe -- tcp 180
+   )
+   ```
+
+3. Repeat with `udp 180` for plain RTSP if supported. For RTSPS use the
+   camera's TLS URL and `tcp 180`. The observer uses normal certificate
+   verification. Record trust failures separately. Repeat for the substream.
+   If authorized, test a resolution change during playback and a separate
+   run with intra refresh enabled. Restore settings afterward.
+4. Report each run separately using the fields below. Repeat unexpected
+   results on a stable connection. Mark unsupported, failed and untested
+   cases explicitly. A failed run cannot establish a passing bound.
+
+| Report field | What to include |
+|---|---|
+| Device and setup | Brand, model, firmware, revision tested, role, settings, duration and transport |
+| Outcome | Success or safe error code, video and audio codecs and frame counts |
+| Parameter sets | Sizes, SPS and PPS change counts, whether frames continued after a change |
+| Refresh | Mode, recovery-only count and flag disagreements. An SEI alone cannot prove the camera uses periodic refresh |
+| Keyframes | Fixed interval option, observed spacing in frames, IDR/IRAP count and maximum key gap. Flag gaps ≥60,000 ms even if other frames arrived |
+| Stalls | Maximum video arrival gap. Flag gaps ≥5,000 ms |
+| Memory | Largest complete video GOP in bytes. Compare with the default 8 MiB (8,388,608 bytes) fragment limit |
+| Fallback | Direct playback result, reproducible failure and any separately verified bridge result. Leave the bridge decision pending without evidence |
+
+Gaps use arrival time and include the wait at both ends of the observation.
+The harness measures silence without the runner's reconnect policy. With no
+keys, the whole window counts as a key gap. With fewer than two keys, GOP
+size is unknown. The observer sums Annex B video payloads from an IDR or
+IRAP up to the next one, excluding that next picture. This screens video
+against the [default bound](../crates/ca-core/src/recording.rs). The
+[current muxer](../crates/ca-mux/src/lib.rs) also counts audio and can cut a
+fragment earlier. A video GOP below the bound alone cannot guarantee a
+combined fragment fits.
