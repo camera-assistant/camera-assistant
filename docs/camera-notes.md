@@ -223,6 +223,14 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
     if list(map(float, pts.splitlines())) != [i / 5 for i in range(60)]:
         raise RuntimeError("Unexpected frame timestamps")
 
+    # Inspect the finished clip independently of the RTSP source.
+    annex_b = subprocess.check_output(ffmpeg + [
+        "-i", clip, "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", "-"])
+    units = re.split(rb"\x00\x00\x00?\x01", annex_b)[1:]
+    # Two IDRs leave 58 non-IDR slices, with a marker before every fifth.
+    if units.count(sei[4:]) != 11:
+        raise RuntimeError("Expected 11 recovery markers in the Matroska clip")
+
     for port in (8554, 9997):
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -257,8 +265,14 @@ each run. To reproduce the baseline, run this block at server commit
 `83ccdd60c44d85ecaf72914f37efecf07447c7a9` with its pinned tools.
 
 For each transport, first check that `keys` is at least two, `spacing_frames`
-is `[30]` and `recovery_only` is positive. Otherwise the run lacks the
-expected input. Then compare `flag_disagreements` with `recovery_only`.
+is `[30]` and `recovery_only` is positive. If any check fails, the keyframe
+comparison is inconclusive. The replay verifies 11 recovery markers in
+the finished clip before publication. A zero `recovery_only` count after
+that check means the observer saw no recovery-only pictures. The report
+cannot tell where markers were lost or went unrecognized. Check the
+published stream and the observer before drawing conclusions.
+
+When those checks pass, compare `flag_disagreements` with `recovery_only`.
 
 - At the baseline the counts match. The [H.264 assembler](https://github.com/camera-assistant/camera-assistant/blob/83ccdd60c44d85ecaf72914f37efecf07447c7a9/crates/ca-codec/src/h264/frame.rs#L296)
   marks recovery points as keyframes, while the observer counts only IDRs.
