@@ -5,6 +5,10 @@ tracks compatibility in [issue 37](https://github.com/camera-assistant/backlog/i
 Initial observations used `fe5d862` on 2026-12-30.
 The follow-up checks used the observer at `be58348`.
 
+Video and keyframe gaps include the wait before the first matching frame
+and the time after the last one. Spacing in frames counts only intervals
+between successive keyframes.
+
 ## Real cameras
 
 ### A · Reolink Video Doorbell WiFi
@@ -154,10 +158,11 @@ UDP. They exercise the source without changing a contributor's camera.
   The SPS and resolution stayed constant.
 - **Long GOP.** Loop a 62-second clip at 5 fps with a 310-frame GOP. Each
   128-second run delivered 640 frames and two IDRs. The longest video
-  gap was 241 ms and the complete GOP held 940,655 bytes. The 61,999 ms
-  IDR gap would cross the proposed 60-second threshold despite continuous
-  video. The observer measures gaps without reconnecting. This test does
-  not establish how common such intervals are on hardware.
+  gap was 241 ms and the complete GOP held 940,655 bytes. The longest
+  stretch without an IDR was 61,999 ms, exceeding the proposed 60-second
+  threshold despite continuous video. This maximum includes the start
+  and end of the observation window, so it cannot tell us the exact time
+  between the two IDRs. The observer does not reconnect on timeout.
 - **Recovery points.** Insert a recovery-point SEI with a recovery count
   of four before every fifth non-IDR slice in a synthetic Annex B stream
   with a 30-frame GOP. Each 16-second run saw six IDRs and 33 recovery-only
