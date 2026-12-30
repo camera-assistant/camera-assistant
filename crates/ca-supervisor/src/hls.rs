@@ -766,6 +766,12 @@ impl State {
         let Some(session) = self.hls.sessions.remove(hls_id) else {
             return false;
         };
+        // Capture before the last viewer releases the live output. This
+        // also covers idle expiry, unsubscribe and connection loss.
+        let _camera = self
+            .lives
+            .get(&session.output)
+            .map(|live| self.camera_span(&live.connection).entered());
         if tell {
             session.deliver(
                 hls_id,

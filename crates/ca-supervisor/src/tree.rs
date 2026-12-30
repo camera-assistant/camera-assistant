@@ -270,12 +270,43 @@ impl LogLink {
     }
 }
 
+/// The child receives only its own sender. Dropping the process handle
+/// aborts the relay even if the child has shut down its datagram socket.
+pub(crate) struct WorkerLogs {
+    /// One-shot bootstrap socket for the child.
+    pub(crate) bootstrap: OwnedFd,
+    /// Bounded by the lifetime of this worker process.
+    pub(crate) relay: tokio_util::task::AbortOnDropHandle<()>,
+}
+
+impl LogLink {
+    /// Never pass the supervisor's endpoint to a sandboxed worker.
+    fn isolate(&self) -> io::Result<WorkerLogs> {
+        let (reader, sender) = UnixDatagram::pair()?;
+        reader.set_nonblocking(true)?;
+        sender.set_nonblocking(true)?;
+        let reader = tokio::net::UnixDatagram::from_std(reader)?;
+        let bootstrap = ca_ipc::channel::bootstrap(&[self.policy.as_fd(), sender.as_fd()])?;
+        let upstream = self.events.try_clone()?;
+        let relay = ca_core::task::spawn_named("worker.logs", async move {
+            // Reject truncated datagrams instead of forwarding a valid prefix.
+            let mut bytes = [0; 1025];
+            while let Ok(n) = reader.recv(&mut bytes).await {
+                if let Some(record) = bytes.get(..n).filter(|record| record.len() <= 1024) {
+                    let _sent = upstream.send(record);
+                }
+            }
+        });
+        Ok(WorkerLogs {
+            bootstrap,
+            relay: tokio_util::task::AbortOnDropHandle::new(relay),
+        })
+    }
+}
+
 /// No launch socket in standalone worker-manager tests.
-pub(crate) fn worker_logs() -> io::Result<Option<OwnedFd>> {
-    WORKER_LOGS
-        .get()
-        .map(|logs| ca_ipc::channel::bootstrap(&[logs.policy.as_fd(), logs.events.as_fd()]))
-        .transpose()
+pub(crate) fn worker_logs() -> io::Result<Option<WorkerLogs>> {
+    WORKER_LOGS.get().map(LogLink::isolate).transpose()
 }
 
 /// Restore the sealed configuration on stdin before parsing it. Only core
@@ -427,6 +458,41 @@ mod tests {
 
     use super::*;
     use ca_core::clock::FakeClock;
+
+    #[tokio::test]
+    async fn shutting_down_one_worker_log_socket_preserves_other_producers() {
+        let (reader, events) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        events.set_nonblocking(true).unwrap();
+        let reader = tokio::net::UnixDatagram::from_std(reader).unwrap();
+        let supervisor = LogLink {
+            policy: File::open("/dev/null").unwrap(),
+            events,
+        };
+        let child = |link: &WorkerLogs| {
+            LogLink::take(
+                &mut ca_ipc::channel::take_bootstrap(link.bootstrap.as_fd())
+                    .unwrap()
+                    .into_iter(),
+            )
+            .unwrap()
+        };
+        let first = supervisor.isolate().unwrap();
+        let second = supervisor.isolate().unwrap();
+        child(&first)
+            .events
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        supervisor.events.send(b"supervisor").unwrap();
+        let sibling = child(&second);
+        sibling.events.send(&[1; 1100]).unwrap();
+        sibling.events.send(b"sibling").unwrap();
+        let mut buf = [0; 32];
+        for expected in [b"supervisor".as_slice(), b"sibling"] {
+            let n = reader.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
+    }
 
     #[test]
     fn listener_registration_failure_refuses_core_startup() {

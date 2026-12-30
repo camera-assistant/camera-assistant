@@ -422,6 +422,22 @@ fn core_uses_variable(serve: &clap::Command, key: &std::ffi::OsStr) -> bool {
     serve.get_arguments().any(|arg| arg.get_env() == Some(key))
 }
 
+/// Keep the original writer for core. Opening a new file description through
+/// procfs must never grant write access, even without Landlock.
+fn log_policy() -> std::io::Result<std::fs::File> {
+    let policy = std::fs::File::from(rustix::fs::memfd_create(
+        "ca-levels",
+        rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+    )?);
+    policy.set_len(1)?;
+    rustix::fs::fchmod(&policy, rustix::fs::Mode::RUSR)?;
+    rustix::fs::fcntl_add_seals(
+        &policy,
+        rustix::fs::SealFlags::GROW | rustix::fs::SealFlags::SHRINK | rustix::fs::SealFlags::SEAL,
+    )?;
+    Ok(policy)
+}
+
 /// Only main keeps the launching credentials for future privileged binds.
 /// It never opens a listener or starts a runtime.
 fn start_tree(text: Option<&str>) -> anyhow::Result<()> {
@@ -444,21 +460,12 @@ fn start_tree(text: Option<&str>) -> anyhow::Result<()> {
     let environment = std::env::vars_os()
         .filter(|(key, _)| core_uses_variable(serve, key))
         .collect::<Vec<_>>();
-    let policy = std::fs::File::from(rustix::fs::memfd_create(
-        "ca-levels",
-        rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
-    )?);
-    policy.set_len(1)?;
-    rustix::fs::fcntl_add_seals(
-        &policy,
-        rustix::fs::SealFlags::GROW | rustix::fs::SealFlags::SHRINK | rustix::fs::SealFlags::SEAL,
-    )?;
     ca_supervisor::tree::run(
         &supervisor,
         &core,
         &environment,
         text.map(snapshot).transpose()?.as_ref(),
-        policy,
+        log_policy()?,
     )?;
     Ok(())
 }
@@ -809,6 +816,35 @@ mod tests {
         check_signal_access(true, || Ok(drop_only | CapabilitySet::KILL)).unwrap();
         check_signal_access(false, || panic!("non-root keeps its uid")).unwrap();
         assert!(check_signal_access(true, || Err(rustix::io::Errno::PERM)).is_err());
+    }
+
+    #[test]
+    fn reopening_the_policy_cannot_upgrade_the_reader() {
+        use std::os::{
+            fd::AsRawFd as _,
+            unix::fs::{FileExt as _, PermissionsExt as _},
+        };
+        let writer = log_policy().unwrap();
+        assert_eq!(
+            writer.metadata().unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        let reader = std::fs::File::open(format!("/proc/self/fd/{}", writer.as_raw_fd())).unwrap();
+        writer.write_all_at(&[42], 0).unwrap();
+        let mut byte = [0];
+        reader.read_exact_at(&mut byte, 0).unwrap();
+        assert_eq!(byte, [42]);
+        if !rustix::process::geteuid().is_root() {
+            assert_eq!(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(format!("/proc/self/fd/{}", reader.as_raw_fd()))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
     }
 
     #[test]

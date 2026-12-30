@@ -318,9 +318,14 @@ impl WorkerManager {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        if let Some(logs) = crate::tree::worker_logs().map_err(SpawnError::Channel)? {
-            command.stdout(Stdio::from(logs)).arg("--log-link");
-        }
+        let logs = crate::tree::worker_logs()
+            .map_err(SpawnError::Channel)?
+            .map(|link| {
+                command
+                    .stdout(Stdio::from(link.bootstrap))
+                    .arg("--log-link");
+                link.relay
+            });
         if let Some(id) = camera {
             command.arg(format!("--camera-id={}", log_camera(id)));
         }
@@ -348,6 +353,7 @@ impl WorkerManager {
             clock: Arc::clone(&self.clock),
             events,
             reader,
+            _logs: logs,
             _uplink: uplink,
             relay_owner,
             datagrams: Arc::new(datagrams),
@@ -637,6 +643,8 @@ pub struct Worker {
     events: mpsc::Receiver<WorkerEvent>,
     /// The relay task.
     reader: JoinHandle<()>,
+    /// Each worker has an independent, nonblocking log relay.
+    _logs: Option<AbortOnDropHandle<()>>,
     /// The task reading the datagram channel for the TCP relays, which
     /// ends with the worker.
     _uplink: Option<AbortOnDropHandle<()>>,

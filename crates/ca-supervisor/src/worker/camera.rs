@@ -286,6 +286,7 @@ impl Worker {
             clock: Arc::clone(&self.clock),
             events,
             reader,
+            _logs: None,
             _uplink: None,
             relay_owner: self.relay_owner,
             datagrams: Arc::clone(&self.datagrams),

@@ -464,6 +464,24 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn named_tasks_keep_the_camera_at_info_level() {
+        let sub = subscriber(
+            LogFormat::Json,
+            service_filter("info").unwrap(),
+            std::io::sink,
+            clock(),
+        );
+        let _guard = tracing::subscriber::set_default(sub);
+        let camera =
+            tracing::error_span!(target: "ca_camera_context", "camera", camera_id = "front");
+        let task = camera.in_scope(|| {
+            ca_core::task::spawn_named("recording.fetch", async { tracing::Span::current().id() })
+        });
+        assert!(camera.id().is_some());
+        assert_eq!(task.await.unwrap(), camera.id());
+    }
+
     #[test]
     fn spans_created_while_off_retain_their_camera_after_reload() {
         use std::io::Read as _;
