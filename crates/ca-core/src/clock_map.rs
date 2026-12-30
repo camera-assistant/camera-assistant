@@ -1,8 +1,9 @@
 //! The clock mapper: from a track's RTP timestamps to the daemon's
 //! monotonic clock. Each connection fits its own RTP timestamps. Active
 //! RTSP connections on a camera share the earliest slewed offset when their
-//! 30-second minima agree within 100 ms. A missing, stale or incompatible
-//! peer report puts them on arrival timing. The camera's wall anchor is
+//! 30-second minima agree within 100 ms. Missing or stale connections
+//! fall back independently. Fresh disagreement puts the reporting group
+//! on arrival timing. The camera's wall anchor is
 //! independent of these fits and survives connection resets.
 //!
 //! Without Sender Reports every track of a connection maps by arrival on
@@ -637,7 +638,7 @@ impl CameraTimeline {
     }
 
     /// Express every connection's minimum in the caller's NTP and local
-    /// coordinates. A missing or stale report on either side prevents sync.
+    /// coordinates. Only connections with recent reports participate.
     fn offset(&self, own: &ClockMapper, state: &State, at: Instant) -> Option<i64> {
         let (ntp, local) = state.base?;
         let active = self.active.load();
@@ -659,6 +660,10 @@ impl CameraTimeline {
         let mut applied = state.offset?;
         for peer in peers {
             let other = peer.state.load();
+            // A reconnect or a silent peer must not disturb healthy A/V.
+            let Some(minimum) = other.minimum(at) else {
+                continue;
+            };
             let (sender, arrival) = other.base?;
             let distance = arrival.max(local).duration_since(arrival.min(local));
             let nanos = i64::try_from(distance.as_nanos()).ok()?;
@@ -668,7 +673,7 @@ impl CameraTimeline {
                 nanos
             };
             let base = elapsed.checked_sub(State::ntp_nanos(ntp, sender))?;
-            let offset = base.checked_add(other.minimum(at)?)?;
+            let offset = base.checked_add(minimum)?;
             applied = applied.min(base.checked_add(other.offset?)?);
             low = low.min(offset);
             high = high.max(offset);
@@ -1618,8 +1623,9 @@ mod tests {
         main.ingest(sr(V0, 90_000, 0, 100, at));
         assert_eq!(main.mode(V0), SyncMode::SenderReports);
         camera.attach(&sub);
-        assert_eq!(main.mode(V0), SyncMode::Arrival);
-        assert_eq!(main.map(V0, 100, at + ms(10)), at + ms(10));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        assert_eq!(sub.mode(V0), SyncMode::Arrival);
+        assert_eq!(main.map(V0, 100, at + ms(10)), at);
         // A different RTP origin and rate, and exactly 100 ms extra delay.
         sub.ingest(sr(V0, 1_000, 1001, 700, at + ms(1101)));
         clock.advance(ms(1200));
@@ -1633,11 +1639,13 @@ mod tests {
         assert_eq!(main.mode(V0), SyncMode::SenderReports);
         assert_eq!(sub.mode(V0), SyncMode::SenderReports);
         clock.advance(ms(1));
-        assert_eq!(sub.mode(V0), SyncMode::Arrival);
-        assert_eq!(sub.map(V0, 1700, clock.now()), clock.now());
+        assert_eq!(sub.mode(V0), SyncMode::SenderReports);
+        assert_eq!(sub.map(V0, 1700, clock.now()), at + ms(2101));
         assert_eq!(main.mode(V0), SyncMode::Arrival);
         let wall = main.wall_anchor().unwrap();
         main.reset();
+        assert_eq!(sub.mode(V0), SyncMode::SenderReports);
+        assert_eq!(sub.map(V0, 1700, clock.now()), at + ms(2101));
         sub.reset();
         assert_eq!(sub.wall_anchor(), Some(wall));
         main.ingest(sr(V0, 90_000, 0, 0, clock.now()));
@@ -1651,13 +1659,13 @@ mod tests {
         assert_eq!(main.mode(V0), SyncMode::SenderReports);
         let replacement = Arc::new(ClockMapper::new());
         camera.attach(&replacement);
-        assert_eq!(main.mode(V0), SyncMode::Arrival);
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
         drop(replacement);
         assert_eq!(main.mode(V0), SyncMode::SenderReports);
         let next = Arc::new(ClockMapper::new());
         camera.attach(&next);
         assert_eq!(camera.active.load().len(), 2);
-        assert_eq!(main.mode(V0), SyncMode::Arrival);
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
     }
 
     #[test]

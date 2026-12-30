@@ -151,10 +151,17 @@ RTSP connection, using a 30-second window. When the spread is at most
 100 ms it uses the earliest of the connections’ applied offsets. Each
 offset drops immediately and rises by at most 5 ms per accepted report.
 Expiring a minimum alone does not advance capture times while the streams
-remain synchronized. When comparing multiple connections, missing, stale
-or disagreeing connection reports cause arrival timing. A track keeps its
-fit until reset, even when only the other track reports during the
-comparison window. Check `tracks[].sync` for `arrival` or `sender_reports`.
+remain synchronized. A track keeps its fit until reset, even when only
+the other track reports during the comparison window.
+
+One detail differs from the original plan. With multiple connections,
+a stream without recent reports uses arrival timing on its own. A healthy
+peer keeps using its reports through the outage. This preserves its A/V
+timing, though alignment between streams is then unknown. If fresh
+connections disagree by more than 100 ms, they all use arrival timing.
+They resume sharing at or below 100 ms. A spread near the threshold can
+therefore switch modes repeatedly. Check `tracks[].sync` for `arrival`
+or `sender_reports`.
 
 The camera keeps one server wall-clock anchor across reconnects. The
 worker samples it once per second and resets it on a step of at least

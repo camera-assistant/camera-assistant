@@ -2592,7 +2592,7 @@
         },
         {
           "const": "source_not_live",
-          "description": "The source sent no keyframe to start at in time.",
+          "description": "The start timeout elapsed before tracks were ready or a usable\nvideo keyframe arrived. A live source can still produce frames\nwithout an IDR or joinable IRAP picture.",
           "type": "string"
         },
         {
@@ -2764,7 +2764,7 @@
               "type": "integer"
             },
             "gaps": {
-              "description": "The gaps the recording had, every one counted even where not each\nwas reported as an event.",
+              "description": "Total gaps, including zero-duration clock adjustments and gaps\nbeyond the first 256 events. A positive count alone does not\nestablish that media was lost.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -4786,7 +4786,7 @@
           ]
         },
         "sync": {
-          "description": "How the track is timed now: `arrival` until the camera's first\nSender Report for it, `sender_reports` from then on, `arrival` again\non a new timeline until the next report; at most a second old. A\nderived track's is its source's.",
+          "description": "Current timing, at most a second old. `sender_reports` uses the\ntrack's fitted clock. `arrival` applies before its first accepted\nreport on a timeline. With multiple RTSP connections, a connection\nwithout recent reports uses arrival timing while healthy peers\nkeep their fits. Disagreeing fresh connections use arrival timing.\nA derived track inherits its source's timing.",
           "type": "string"
         },
         "width": {

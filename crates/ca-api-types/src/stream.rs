@@ -214,10 +214,12 @@ pub struct TrackInfo {
     pub codec: String,
     /// The native track a derived track came from.
     pub derived_from: Option<String>,
-    /// How the track is timed now: `arrival` until the camera's first
-    /// Sender Report for it, `sender_reports` from then on, `arrival` again
-    /// on a new timeline until the next report; at most a second old. A
-    /// derived track's is its source's.
+    /// Current timing, at most a second old. `sender_reports` uses the
+    /// track's fitted clock. `arrival` applies before its first accepted
+    /// report on a timeline. With multiple RTSP connections, a connection
+    /// without recent reports uses arrival timing while healthy peers
+    /// keep their fits. Disagreeing fresh connections use arrival timing.
+    /// A derived track inherits its source's timing.
     pub sync: String,
     /// The delay a derived track's transcoder adds, in milliseconds; absent
     /// on native tracks.

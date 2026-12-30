@@ -128,8 +128,9 @@ pub enum RecordingEvent {
         /// The media time the file covers, in milliseconds; 0 for the
         /// same ends.
         duration_ms: u32,
-        /// The gaps the recording had, every one counted even where not each
-        /// was reported as an event.
+        /// Total gaps, including zero-duration clock adjustments and gaps
+        /// beyond the first 256 events. A positive count alone does not
+        /// establish that media was lost.
         gaps: u32,
     },
 }
@@ -232,7 +233,9 @@ pub enum RecordingCloseReason {
     /// The connection's worker process died; the body ends without its
     /// last chunk.
     WorkerCrashed,
-    /// The source sent no keyframe to start at in time.
+    /// The start timeout elapsed before tracks were ready or a usable
+    /// video keyframe arrived. A live source can still produce frames
+    /// without an IDR or joinable IRAP picture.
     SourceNotLive,
     /// The body's reader went away before the recording ended.
     ClientGone,
