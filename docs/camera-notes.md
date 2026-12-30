@@ -2,7 +2,7 @@
 
 [RTSP ingest and the ring, step 2](https://github.com/camera-assistant/backlog/blob/main/docs/plans/rtsp-ingest-and-ring.md#steps)
 tracks compatibility in [issue 37](https://github.com/camera-assistant/backlog/issues/37).
-The observer at `fe5d862` tested two RTSP endpoints on 2026-12-30.
+Initial observations used `fe5d862` on 2026-12-30.
 Model, firmware, the availability of a
 fixed keyframe setting and RTSPS support remain unconfirmed.
 
@@ -14,17 +14,26 @@ and path, TCP authentication succeeded. The 180-second observation received
 370 H.264 frames at 640×480 and 188 AAC-LC frames. The separate 30-second
 UDP attempt returned `source_timeout`.
 
-TCP playback stalled. The longest observed video gap was 78.933 seconds,
-above the 5-second stall limit. The longest window without an IDR was
-120.711 seconds, above the proposed 60-second limit. These measurements
-include the observation boundaries. Video also stopped arriving, so these
-results cannot establish a 120-second keyframe interval during continuous
-playback. The observer does not run the worker's reconnect policy.
+The first TCP run reported 78.933 seconds without video and 120.711 seconds
+without an IDR. **These figures cannot establish a live stall.** The original
+observer kept timing silence after a source exit. Stopping a loopback server
+4 seconds into a 12-second test produced an 8-second gap and a successful
+exit. The observer now reports a premature session end as an error. The
+first run did not record whether the source exited early.
 
-The 10 observed IDRs were spaced 40 frames apart. The largest complete
-video GOP was 134,326 bytes, below 8 MiB. No SPS or PPS changes, recovery-only
-pictures or keyframe flag disagreements were observed. The cause of the
-interruption and whether a bridge would help remain open.
+The 10 IDRs in that run were spaced 40 frames apart. The largest complete
+video GOP was 134,326 bytes. No SPS or PPS changes, recovery-only pictures
+or keyframe flag disagreements were observed.
+
+A diagnostic build tracked source completion, packet arrival and frame
+delivery for another 180 seconds over TCP. Video began 2.150 seconds into
+the window. The source delivered 1,780 video frames, 45 keyframes and
+2,779 audio frames. It reported no RTP loss or reordering and stayed active
+until cancellation. A separate FFmpeg TCP session received video and audio
+for a 110-second observation. Neither client showed a gap over one second
+after startup. No host suspension was detected. The original interruption
+remains unexplained and gives no basis for changing the 60-second limit or
+adding a bridge.
 
 **B · Separate RTSP endpoint.** The main stream the contributor supplied
 earlier matched this entry's host, port and path. Its server identifies
