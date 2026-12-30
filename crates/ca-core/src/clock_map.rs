@@ -480,12 +480,18 @@ impl Drift {
     }
 }
 
+/// At most one correction per second. Retain more than the 300-second
+/// pre-roll limit, with room for frames queued behind a slow reader.
+const CORRECTION_HISTORY: usize = 512;
+
 /// One camera's active RTSP connections. Only the worker changes membership.
 /// Weak entries keep neither a retired source nor the camera alive.
 #[derive(Debug)]
 pub struct CameraTimeline {
     /// Shared across all source resets.
     anchor: ArcSwap<WallAnchor>,
+    /// Monotonic boundaries for recordings reading buffered frames.
+    corrections: ArcSwap<Vec<Instant>>,
     /// Only the main channel samples drift, never the attached sources.
     drift: Mutex<Drift>,
     /// Clock used to expire reports even when no new reports arrive.
@@ -505,6 +511,7 @@ impl CameraTimeline {
             clock,
             active: ArcSwap::default(),
             anchor: ArcSwap::from_pointee(anchor),
+            corrections: ArcSwap::default(),
             drift: Mutex::default(),
         }
     }
@@ -526,8 +533,22 @@ impl CameraTimeline {
                 reason = "clock_adjustment",
                 "server wall clock moved; camera timeline re-anchored"
             );
+            let mut changes = self.corrections.load().as_ref().clone();
+            if changes.len() == CORRECTION_HISTORY {
+                changes.remove(0);
+            }
+            changes.push(sample.start);
+            self.corrections.store(Arc::new(changes));
             self.anchor.store(Arc::new(sample));
         }
+    }
+
+    /// Count corrections in (previous, capture], including during pre-roll.
+    pub fn adjustments(&self, previous: Instant, capture: Instant) -> usize {
+        let changes = self.corrections.load();
+        changes
+            .partition_point(|at| *at <= capture)
+            .saturating_sub(changes.partition_point(|at| *at <= previous))
     }
 
     /// Join the active set. A standby joins only when it takes over.
@@ -1603,5 +1624,25 @@ mod tests {
         assert_eq!(camera.anchor().start, clock.now());
         assert_eq!(camera.anchor().project(clock.now()), Some(clock.wall_now()));
         assert_eq!(old.project(clock.now()), Some(clock.wall_now() - ms(5000)));
+    }
+
+    #[test]
+    fn adjustment_history_bounds_storage_and_counts_only_crossed_boundaries() {
+        let clock = Arc::new(FakeClock::default());
+        let camera = CameraTimeline::new(clock.clone());
+        let start = clock.now();
+        let old = WallAnchor {
+            start,
+            wall: clock.wall_now() - ms(5000),
+        };
+        for _ in 0..=CORRECTION_HISTORY {
+            camera.anchor.store(Arc::new(old));
+            clock.advance(ms(1000));
+            camera.sample_wall();
+        }
+        assert_eq!(camera.adjustments(start, clock.now()), CORRECTION_HISTORY);
+        assert_eq!(camera.adjustments(start, start + ms(1000)), 0);
+        assert_eq!(camera.adjustments(start + ms(2000), start + ms(4000)), 2);
+        assert_eq!(camera.adjustments(clock.now(), start), 0);
     }
 }

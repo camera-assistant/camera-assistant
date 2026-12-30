@@ -1149,6 +1149,7 @@ impl Serving<'_> {
                     Ok(pipe) => {
                         self.recordings.start_reserved(
                             RecordingStart {
+                                timeline: self.timeline.clone(),
                                 spec,
                                 pipe,
                                 tracks: Arc::clone(running.tracks.tracks()),
@@ -7636,6 +7637,7 @@ mod tests {
         let_assert!(ToWorker::StartRecording(spec) = start_recording("waiting"));
         recordings.start_reserved(
             RecordingStart {
+                timeline: Arc::new(CameraTimeline::new(clock.clone())),
                 spec,
                 pipe: tokio::net::unix::pipe::Sender::from_owned_fd(writer).unwrap(),
                 tracks: TrackSet::new(TrackLimits::default(), clock.now()),
@@ -7681,6 +7683,7 @@ mod tests {
         serving.recording_rx = recording_rx;
         let (reader, writer) = recording_pipe();
         serving.recordings.start(RecordingStart {
+            timeline: serving.timeline.clone(),
             spec: RecordingSpec {
                 recording_id: "k1".into(),
                 prerecord_ms: 0,
@@ -7771,6 +7774,7 @@ mod tests {
         publisher.ready();
         let (_reader, writer) = recording_pipe();
         serving.recordings.start(RecordingStart {
+            timeline: serving.timeline.clone(),
             spec: RecordingSpec {
                 recording_id: "k1".into(),
                 prerecord_ms: 0,

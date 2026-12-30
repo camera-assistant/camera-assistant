@@ -126,6 +126,7 @@ use bytes::Bytes;
 use ca_codec::transcode::recording::{ToOpus, ToOpusError, transcodes};
 use ca_codec::{h264, h265};
 use ca_core::clock::Clock;
+use ca_core::clock_map::CameraTimeline;
 use ca_core::codec::{Codec, Kind};
 use ca_core::interleave::{GapReason, Interleaver, Out, ReliableQueue};
 use ca_core::media::{MediaFrame, MediaTime};
@@ -290,6 +291,8 @@ fn millis(duration: Duration) -> u32 {
 
 /// What a recording needs from the worker to run.
 pub(crate) struct RecordingStart {
+    /// Camera wall-clock changes, including those inside the pre-roll.
+    pub(crate) timeline: Arc<CameraTimeline>,
     /// What the client asked for.
     pub(crate) spec: RecordingSpec,
     /// The write end of the pipe the bytes go to.
@@ -513,6 +516,7 @@ async fn run(
     reports: mpsc::Sender<(String, RecordingReport)>,
 ) -> (String, RecordingReport) {
     let RecordingStart {
+        timeline,
         spec,
         pipe,
         tracks,
@@ -522,7 +526,7 @@ async fn run(
         transcode,
     } = start;
     let mut recording = Recording::new(
-        &spec, pipe, factory, settings, clock, transcode, started, reports,
+        &spec, pipe, factory, settings, clock, timeline, transcode, started, reports,
     );
     tracing::debug!(
         recording.id = %recording.id,
@@ -785,6 +789,10 @@ fn transcoder(
 
 /// One recording's state.
 struct Recording {
+    /// The camera's clock boundaries, shared across recording tasks.
+    timeline: Arc<CameraTimeline>,
+    /// High-water mark so reordered pictures cannot repeat a correction.
+    last_video_capture: Option<Instant>,
     /// Its id.
     id: String,
     /// How far before its start it asked to begin.
@@ -905,6 +913,7 @@ impl Recording {
         factory: Arc<dyn RecordingMuxerFactory>,
         settings: RecordingSettings,
         clock: Arc<dyn Clock>,
+        timeline: Arc<CameraTimeline>,
         transcode: BuildTranscode,
         started: Instant,
         reports: mpsc::Sender<(String, RecordingReport)>,
@@ -914,6 +923,8 @@ impl Recording {
         let after = Duration::from_millis(u64::from(spec.duration_ms)).min(settings.max_duration);
         let end_at = started.checked_add(after).unwrap_or(started);
         Self {
+            timeline,
+            last_video_capture: None,
             id: spec.recording_id.clone(),
             before: Duration::from_millis(u64::from(spec.prerecord_ms)),
             audio: spec.audio,
@@ -1447,6 +1458,7 @@ impl Recording {
         // The queue's hole resets the continuity, which then sees none.
         let hole = self.holes.remove(&track);
         let from = self.muxer.media_time(track);
+        let capture = captured(&frame);
         let bytes = self.muxer.push(track, frame).map_err(self.failed("push"))?;
         let to = self.muxer.media_time(track);
         self.reached = self.reached.max(to);
@@ -1455,6 +1467,16 @@ impl Recording {
             (None, Seen::Reconnects) => self.gap("reconnect", from, to),
             (None, Seen::Jumps) => self.continuity.jumped(from, to),
             (None, Seen::Follows | Seen::Undecodable) => {}
+        }
+        if track == Kind::Video {
+            let previous = self.last_video_capture.get_or_insert(capture);
+            if capture > *previous {
+                let count = self.timeline.adjustments(*previous, capture);
+                *previous = capture;
+                for _ in 0..count {
+                    self.gap("clock_adjustment", to, to);
+                }
+            }
         }
         self.queue(bytes);
         Ok(())
@@ -1919,6 +1941,7 @@ mod tests {
     /// A connection's tracks on a fake clock, each keeping [`WINDOW`], and
     /// the recordings that read them.
     struct Rig {
+        timeline: Arc<CameraTimeline>,
         clock: Arc<FakeClock>,
         t0: Instant,
         set: Arc<TrackSet>,
@@ -1952,6 +1975,7 @@ mod tests {
             }
             let (reports_tx, reports) = mpsc::channel(capacity);
             Self {
+                timeline: Arc::new(CameraTimeline::new(clock.clone())),
                 clock,
                 t0,
                 set,
@@ -2069,6 +2093,7 @@ mod tests {
         ) -> Reader {
             let (reader, writer) = io::pipe().unwrap();
             self.recordings.start(RecordingStart {
+                timeline: self.timeline.clone(),
                 spec,
                 pipe: pipe::Sender::from_owned_fd(OwnedFd::from(writer)).unwrap(),
                 tracks: Arc::clone(&self.set),
@@ -2825,6 +2850,56 @@ mod tests {
         assert_eq!(reports, vec![closed("stopped", bytes.len(), 200, 1)]);
     }
 
+    /// The server steps forward at 200 ms, then back at 400 ms.
+    #[derive(Debug)]
+    struct SteppingWall(Arc<FakeClock>, Instant);
+
+    impl Clock for SteppingWall {
+        fn now(&self) -> Instant {
+            self.0.now()
+        }
+
+        fn wall_now(&self) -> std::time::SystemTime {
+            let shifted = (200..400).contains(&self.now().duration_since(self.1).as_millis());
+            self.0.wall_now() + Duration::from_secs(5 * u64::from(shifted))
+        }
+
+        fn sleep(&self, duration: Duration) -> ca_core::task::BoxFuture<'static, ()> {
+            self.0.sleep(duration)
+        }
+    }
+
+    #[tokio::test]
+    async fn clock_adjustments_mark_pre_roll_and_live_video_once_without_stretching_media() {
+        let mut rig = Rig::new(None);
+        rig.timeline = Arc::new(CameraTimeline::new(Arc::new(SteppingWall(
+            rig.clock.clone(),
+            rig.t0,
+        ))));
+        rig.video_frame(0, 0, true, 16);
+        rig.video_frame(100, 2, false, 16);
+        rig.advance_to(200);
+        rig.timeline.sample_wall();
+        rig.video_frame(200, 4, false, 16);
+        let reader = rig.start(spec(500, LONG, false));
+        settle().await;
+        assert_eq!(rig.report().await, started(200, None));
+        assert_eq!(rig.report().await, gap("clock_adjustment", 200, 200));
+        // A reordered frame before the boundary cannot cross it a second time.
+        rig.video_frame(150, 3, false, 16);
+        rig.video_frame(300, 6, false, 16);
+        rig.advance_to(400);
+        rig.timeline.sample_wall();
+        rig.video_frame(400, 8, false, 16);
+        rig.video_frame(500, 10, false, 16);
+        settle().await;
+        assert_eq!(rig.report().await, gap("clock_adjustment", 400, 400));
+        rig.recordings.stop("k1", EndReason::Stopped);
+        let reports = rig.until_closed().await;
+        let bytes = reader.rest().await;
+        assert_eq!(reports, vec![closed("stopped", bytes.len(), 500, 2)]);
+    }
+
     /// Frames dropped inside an epoch (the video's timestamp jumps by more
     /// than twice its frame interval) are a `frames_dropped` gap, B-frames are
     /// none; a reconnect (a new epoch) is a `reconnect` gap from the last frame
@@ -2982,6 +3057,7 @@ mod tests {
             let (reports_tx, reports) = mpsc::channel(1024);
             let mut recordings = Recordings::new(reports_tx);
             recordings.start(RecordingStart {
+                timeline: Arc::new(CameraTimeline::new(clock.clone())),
                 spec: spec(millis(ask.before), LONG, false),
                 pipe: pipe::Sender::from_owned_fd(pipe).unwrap(),
                 tracks: Arc::clone(tracks),
@@ -6452,6 +6528,7 @@ mod tests {
             Arc::new(FakeRecordingMuxerFactory::default()),
             RecordingSettings::default(),
             rig.clock.clone(),
+            rig.timeline.clone(),
             ToOpus::new,
             rig.at(150),
             reports,

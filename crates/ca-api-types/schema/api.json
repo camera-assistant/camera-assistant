@@ -2716,10 +2716,10 @@
           "type": "object"
         },
         {
-          "description": "The recording has a hole: no media between `from_ms` and `to_ms`, so\nthe file's timeline has a hole of that length.",
+          "description": "A discontinuity in recording media time. A clock adjustment has\nequal endpoints because it changes the wall clock without losing media.",
           "properties": {
             "from_ms": {
-              "description": "Where the hole begins, in milliseconds of the recording's media time\n(from its first frame), as the file counts it.",
+              "description": "Where the discontinuity begins, in milliseconds of the recording's media time\n(from its first frame), as the file counts it.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -2791,7 +2791,7 @@
       ]
     },
     "RecordingGapReason": {
-      "description": "Why a recording has a hole: the `reason` of `gap`.",
+      "description": "Why a recording has a discontinuity: the `reason` of `gap`.",
       "oneOf": [
         {
           "const": "reconnect",
@@ -2811,6 +2811,11 @@
         {
           "const": "lagged",
           "description": "The recording fell behind the stream's frames and missed some; it goes\non from the next keyframe.",
+          "type": "string"
+        },
+        {
+          "const": "clock_adjustment",
+          "description": "The server corrected its wall-clock mapping. Both endpoints mark\nthe first affected video sample. Earlier media times stay unchanged.",
           "type": "string"
         }
       ]
