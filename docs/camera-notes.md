@@ -1,0 +1,183 @@
+# RTSP camera notes
+
+[RTSP ingest and the ring, step 2](https://github.com/camera-assistant/backlog/blob/main/docs/plans/rtsp-ingest-and-ring.md#steps)
+tracks compatibility in [issue 37](https://github.com/camera-assistant/backlog/issues/37).
+Initial observations used `fe5d862` on 2026-12-30.
+Model, firmware, the availability of a
+fixed keyframe setting and RTSPS support remain unconfirmed.
+
+## Real cameras
+
+### A · Reolink (identified by the contributor)
+
+**Main stream.** The observer at `be58348` received 2560×1920 H.264 video
+and AAC-LC audio directly over both transports. A separate TCP client
+decoded a frame at the same resolution. Each row covers one session.
+
+| Transport | Seconds | Video / audio frames | IDRs | Largest complete GOP (bytes) | Unfinished GOP (bytes) | Longest video gap (ms) | Longest IDR gap (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TCP | 180 | 3,584 / 2,798 | 90 | 1,085,376 | 696,346 | 893 | 2,266 |
+| UDP | 30 | 600 / 469 | 15 | 1,069,131 | 1,045,388 | 234 | 2,095 |
+
+Both sessions delivered about 20 fps with 40 frames between IDRs (about
+2 seconds). Neither reached the 5-second stall limit. The 180-second TCP
+run stayed below the proposed 60-second keyframe timeout. The UDP run
+was shorter than that timeout. All observed video groups stayed below
+8 MiB. Neither run showed an SPS or PPS change, recovery-only picture,
+keyframe flag disagreement or playback error. No bridge was needed.
+
+**Substream over TCP.** The saved
+host was unreachable. With the corrected host and the same credentials, port
+and path, TCP authentication succeeded. The 180-second observation received
+370 H.264 frames at 640×480 and 188 AAC-LC frames.
+
+The first TCP run reported 78.933 seconds without video and 120.711 seconds
+without an IDR. **These figures cannot establish a live stall.** The original
+observer kept timing silence after a source exit. Stopping a loopback server
+4 seconds into a 12-second test produced an 8-second gap and a successful
+exit. The observer now reports a premature session end as an error. The
+first run did not record whether the source exited early.
+
+The 10 IDRs in that run were spaced 40 frames apart. The largest complete
+video GOP was 134,326 bytes. No SPS or PPS changes, recovery-only pictures
+or keyframe flag disagreements were observed.
+
+A diagnostic build tracked source completion, packet arrival and frame
+delivery for another 180 seconds over TCP. Video began 2.150 seconds into
+the window. The source delivered 1,780 video frames, 45 keyframes and
+2,779 audio frames. It reported no RTP loss or reordering and stayed active
+until cancellation. A separate FFmpeg TCP session received video and audio
+for a 110-second observation. Neither client showed a gap over one second
+after startup. No host suspension was detected. The original interruption
+remains unexplained and gives no basis for changing the 60-second limit or
+adding a bridge.
+
+**Substream over UDP.** The initial attempt returned `source_timeout`. That code
+alone cannot distinguish a control request timeout from a 10-second wait
+for the first RTP packet after PLAY. Two 30-second diagnostic runs on the
+same substream and network completed without TCP media fallback.
+
+| Run | PLAY to first RTP | RTP / RTCP datagrams before filtering | Rejected | Video / audio frames | IDRs |
+|---|---:|---:|---:|---:|---:|
+| 1 | 195 ms | 1,306 / 14 | 0 | 300 / 468 | 8 |
+| 2 | 850 ms | 1,301 / 14 | 0 | 300 / 469 | 8 |
+
+Both runs completed DESCRIBE, SETUP for both tracks and PLAY. The camera
+supplied server ports for both tracks and the expected source address.
+All four initial UDP sends succeeded in each run. The receiver observed
+no sequence loss, reordering or duplicates. An independent UDP-only FFmpeg
+run received 701 demuxed packets in 30 seconds. These results rule out a
+persistent block during testing. The original timeout remains unexplained.
+
+### B · Separate RTSP endpoint
+
+The main stream the contributor supplied
+earlier matched this entry's host, port and path. Its server identifies
+itself as EvoStream. The two endpoints have different hosts. Whether they
+serve the same physical camera is unverified. The following results apply
+only to B's main stream and its own substream. Both delivered H.264 and
+AAC-LC directly. Each row is one independent session.
+The main stream was 1920×1080 and the direct substream was 1024×576.
+The substream rows cover only the direct camera feed. The contributor uses
+a separate Frigate relay for the low-quality stream. Both test containers
+resolved the relay host but timed out connecting to its RTSP port. Playback
+through the relay remains unverified.
+
+| Role | Transport | Seconds | Video / audio frames | IDRs | Frames per GOP | Largest video GOP (bytes) | Longest video gap (ms) | Longest IDR gap (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Main | TCP | 180 | 5,474 / 8,436 | 36 | 152 | 544,532 | 134 | 5,020 |
+| Main | UDP | 30 | 914 / 1,408 | 6 | 152 | 526,076 | 116 | 5,002 |
+| Sub | TCP | 180 | 2,774 / 8,436 | 36 | 77 | 759,807 | 161 | 5,018 |
+| Sub | UDP | 30 | 461 / 1,408 | 6 | 77 | 457,127 | 131 | 5,016 |
+
+Endpoint B needed no bridge for direct playback. All four runs stayed below the 5-second video
+stall limit and 8 MiB video GOP threshold. The longest wait between IDRs
+was 5.020 seconds. The TCP windows exceeded the proposed 60-second timeout
+without triggering that condition. The UDP windows were shorter than the
+timeout. No run showed an SPS or PPS change, a recovery-only picture or a
+keyframe flag disagreement. Cameras that change PPS or use periodic intra
+refresh still need testing.
+
+## Sample results
+
+On 2026-12-30, on x86-64 Linux with MediaMTX 1.21.4 and FFmpeg 9.0.2,
+all five [sample publishers](../tests/rtsp/README.md) passed over TCP and UDP.
+Run `mise run rtsp-samples --check --source` from the repository root after
+`mise install --locked`. FFprobe decodes the publisher independently over TCP.
+The table comes from the Rust source's frame subscriptions. Each pair gives
+TCP then UDP. Windows lasted 9 seconds, or 23 seconds for the long GOP.
+
+| Sample | Video / audio | Video frames | Audio frames | Frames per GOP | Largest video GOP (bytes) | Longest video gap (ms) | Longest key gap (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| aac | H.264 / AAC-LC | 45 / 45 | 424 / 410 | 5 | 14,855 | 221 / 221 | 1,021 / 1,021 |
+| opus | H.265 / Opus | 45 / 45 | 450 / 440 | 1 | 3,474 | 234 / 234 | 234 / 234 |
+| pcmu | H.264 / G.711 μ-law | 45 / 45 | 423 / 414 | 5 | 14,855 | 230 / 230 | 1,000 / 1,000 |
+| long-gop | H.264 / none | 115 / 115 | 0 / 0 | 50 | 150,717 | 240 / 241 | 10,000 / 10,000 |
+| resize | H.264 / none | 45 / 45 | 0 / 0 | 5 | 28,139 | 241 / 242 | 1,041 / 1,042 |
+
+Both resize sessions carried four SPS changes between 160×96 and 320×192.
+The PPS stayed constant. Every sample's source flags agreed with IDR/IRAP inspection.
+The H.264 and H.265 codec tests for recovery points demonstrate a known
+exception. The existing source marks a recovery point alone as a keyframe.
+Decision 12 excludes it, and step 3 covers that change.
+
+The [RTSPS suite](../crates/ca-rtsp/tests/rtsps.rs) passed with a simulated
+camera, including pinned playback, wrong-pin rejection and rejection of an
+untrusted self-signed certificate. The sample server has TLS off. No sample
+needed an FFmpeg bridge. FFmpeg supplied the test input. The evidence leaves
+the 60-second policy and the need for a bridge on real devices open.
+
+## Contribute a camera result
+
+Use only a camera you have permission to test. Run locally on Linux on a
+trusted network. The observer connects directly, without the worker sandbox,
+and opens one session. Use a view-only account. Avoid interrupting recording
+on devices with few connection slots. Keep addresses, credentials, serial
+numbers, raw logs, captures and footage out of reports.
+
+1. Record the brand, model, firmware, stream role, codec settings, frame rate,
+   and whether the UI offers a fixed keyframe interval. Note the configured
+   value and units. An observed regular interval alone cannot establish this.
+2. From the repository root run `mise install --locked`. In Bash, run the
+   following with shell tracing off. Paste the full URL at the hidden prompt.
+   The subshell discards the variable on exit.
+
+   ```bash
+   (
+     set +x
+     IFS= read -rs -p 'Camera URL: ' camera_url || exit 1
+     printf '\n'
+     printf '%s\n' "$camera_url" | mise exec -- cargo run --quiet --locked -p ca-rtsp --example observe -- tcp 180
+   )
+   ```
+
+3. Repeat with `udp 180` for plain RTSP if supported. For RTSPS use the
+   camera's TLS URL and `tcp 180`. The observer uses normal certificate
+   verification. Record trust failures separately. Repeat for the substream.
+   If authorized, test a resolution change during playback and a separate
+   run with intra refresh enabled. Restore settings afterward.
+4. Report each run separately using the fields below. Repeat unexpected
+   results on a stable connection. Mark unsupported, failed and untested
+   cases explicitly. A failed run cannot establish a passing bound.
+
+| Report field | What to include |
+|---|---|
+| Device and setup | Brand, model, firmware, revision tested, role, settings, duration and transport |
+| Outcome | Success or safe error code, video and audio codecs and frame counts |
+| Parameter sets | Sizes, SPS and PPS change counts, whether frames continued after a change |
+| Refresh | Mode, recovery-only count and flag disagreements. An SEI alone cannot prove the camera uses periodic refresh |
+| Keyframes | Fixed interval option, observed spacing in frames, IDR/IRAP count and maximum key gap. Flag gaps ≥60,000 ms even if other frames arrived |
+| Stalls | Maximum video arrival gap. Flag gaps ≥5,000 ms |
+| Memory | Largest complete video GOP and bytes in the unfinished final GOP. Compare with the default 8 MiB (8,388,608 bytes) fragment limit |
+| Fallback | Direct playback result, reproducible failure and any separately verified bridge result. Leave the bridge decision pending without evidence |
+
+Gaps use arrival time and include the wait at both ends of the observation.
+The harness measures silence without the runner's reconnect policy. With no
+keys, the whole window counts as a key gap. With fewer than two keys, GOP
+size is unknown. With at least one key, `trailing_gop_video_bytes` is a lower
+bound on the last group, which may already exceed the limit. The observer sums Annex B video payloads from an IDR or
+IRAP up to the next one, excluding that next picture. This screens video
+against the [default bound](../crates/ca-core/src/recording.rs). The
+[current muxer](../crates/ca-mux/src/lib.rs) also counts audio and can cut a
+fragment earlier. A video GOP below the bound alone cannot guarantee a
+combined fragment fits.

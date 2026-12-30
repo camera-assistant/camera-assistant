@@ -77,7 +77,7 @@ jobs:
         with:
           shared-key: musl-tests
       - run: python3 -B tests/rtsp/test_serve.py
-      - run: mise run rtsp-samples --check
+      - run: mise run rtsp-samples --check --source
       - run: mise run test-musl
       - name: Doctests
         run: cargo test --workspace --all-features --locked --doc --target "$(uname -m)-unknown-linux-musl"

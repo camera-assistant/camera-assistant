@@ -11,6 +11,11 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+# Include the observer's regression tests in the workspace nextest run.
+[[example]]
+name = "observe"
+test = true
+
 [dependencies]
 bytes = { workspace = true }
 futures-util = { workspace = true } # `FutureExt`: a request's future mapped into its deadline's result; the driver's read of what already waits before its timers (`now_or_never`)

@@ -20,10 +20,16 @@ loopback only. Leave TCP ports 8554 and 9997 and UDP ports 8000 and 8001 free.
 | `long-gop.mkv` | `rtsp://127.0.0.1:8554/long-gop` | H.264, one keyframe every 10 s | None | 10 s |
 | `resize.mpegts` | `rtsp://127.0.0.1:8554/resize` | H.264, alternates 160×96 and 320×192 every 2 s | None | 4 s |
 
-Run `mise run rtsp-samples --check` for the same check as CI. It starts the
+Run `mise run rtsp-samples --check --source` to repeat CI. The `--check` option starts the
 publishers, decodes each RTSP stream over TCP with ffprobe, checks the tracks,
 keyframe spacing and resolution switches, then stops the processes. A viewer
 joining the long-GOP stream can wait up to ten seconds for the first picture.
+
+The `--source` option runs the [RTSP source observer](../../crates/ca-rtsp/examples/observe.rs)
+over both TCP and UDP for every sample. It checks the frames published by
+`ca-rtsp`, including audio, the long GOP and repeated in-band SPS changes.
+Either option also works alone. See the [camera notes](../../docs/camera-notes.md)
+for results and how to test an authorized device.
 
 ## Making the recordings
 
