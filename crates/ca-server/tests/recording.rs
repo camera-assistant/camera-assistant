@@ -267,6 +267,118 @@ fn assert_ended_whole(fetched: &Fetched, recording_id: &str, events: &[Value], r
     );
 }
 
+/// Exercise the persisted registry through the real core, supervisor and
+/// sandboxed worker. Only an authenticated RTSP session can fill each ring.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_credentials_reach_both_streams_in_one_worker_rfc7617_2() {
+    use ca_registry::{
+        Credentials, Input, Limits, Mode, Owner, Recording, Registry, Source, Stream,
+    };
+    use ca_testing::fake_camera::Stats;
+
+    let user = "camera-reader38";
+    let password = "sentinel38@:/%";
+    let cam = FakeCamera::start(
+        CameraConfig {
+            auth: Some((user.into(), password.into())),
+            audio: Some(CameraAudio::Aac),
+            // Additional supported SDP tracks must not displace the first pair.
+            sdp_media_lines: concat!(
+                "m=video 0 RTP/AVP 98\r\na=rtpmap:98 H264/90000\r\na=control:track2\r\n",
+                "m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:track3\r\n",
+            )
+            .into(),
+            ..CameraConfig::default()
+        },
+        Arc::new(SystemClock),
+    )
+    .await
+    .unwrap();
+    let dir = socket_dir("registry-rtsp");
+    let socket = dir.join("control.sock");
+    let mut registry = Registry::open(
+        Some(ca_store::Store::open(&dir).unwrap()),
+        false,
+        Limits {
+            streams: 2,
+            prerecord_ms: 2000,
+            url_chars: 4096,
+        },
+        |_| {},
+    )
+    .unwrap();
+    let camera = registry
+        .add(
+            Owner::Local,
+            Input {
+                name: "Front".into(),
+                enabled: true,
+                external_ids: std::collections::BTreeMap::new(),
+                source: Source::Rtsp {
+                    main: format!("rtsp://{}/main", cam.addr()),
+                    sub: Some(format!("rtsp://{}/sub", cam.addr())),
+                },
+                recording: Recording {
+                    mode: Mode::Continuous,
+                    streams: vec![Stream::Main, Stream::Sub],
+                    pre_roll: 2,
+                },
+            },
+            Some(Credentials::new(user.into(), password.into())),
+        )
+        .unwrap();
+    drop(registry);
+
+    let mut daemon = Daemon::start(
+        &[
+            "--socket",
+            socket.to_str().unwrap(),
+            "--webrtc-udp-listen",
+            "127.0.0.1:0",
+            "--webrtc-tcp-listen",
+            "off",
+        ],
+        &[("CA_DATA_DIR", dir.to_str().unwrap())],
+    );
+    daemon.wait_for("core demand reconciled");
+    let mut control = Control::connect(&socket).await;
+    let mut logs = daemon.startup_logs().to_vec();
+    let mut workers = std::collections::BTreeSet::new();
+    for role in ["main", "sub"] {
+        let stream = control
+            .wait_window(&format!("{}.{role}", camera.id()), 500)
+            .await;
+        workers.insert(
+            stream["sources"][0]["connection"]["worker"]["pid"]
+                .as_u64()
+                .unwrap(),
+        );
+        logs.push(stream.to_string());
+    }
+    assert_eq!(workers.len(), 1);
+    let stats = cam.stats();
+    assert_eq!(Stats::get(&stats.playing), 2);
+    assert_eq!(Stats::get(&stats.udp_setups), 0);
+    for role in ["main", "sub"] {
+        assert!(stats.connection_log().iter().any(|c| {
+            c.played
+                && c.setups == ["track0", "track1"]
+                && c.describe_uris
+                    .iter()
+                    .any(|uri| uri.ends_with(&format!("/{role}")))
+        }));
+    }
+    let (exit_code, rest) = daemon.terminate();
+    assert_eq!(exit_code, Some(0));
+    logs.extend(rest);
+    assert_eq!(Stats::get(&stats.teardowns), 2);
+    assert!(
+        logs.iter()
+            .all(|line| !line.contains(user) && !line.contains("sentinel38"))
+    );
+    cam.stop().await;
+}
+
 /// Supply only the test registry's input. The real core process opens
 /// its own socket and sends the complete snapshot.
 #[cfg(feature = "source-fake")]
