@@ -11,8 +11,7 @@ fixed keyframe setting and RTSPS support remain unconfirmed.
 **A · Direct Reolink substream (contributor identification).** The saved
 host was unreachable. With the corrected host and the same credentials, port
 and path, TCP authentication succeeded. The 180-second observation received
-370 H.264 frames at 640×480 and 188 AAC-LC frames. The separate 30-second
-UDP attempt returned `source_timeout`.
+370 H.264 frames at 640×480 and 188 AAC-LC frames.
 
 The first TCP run reported 78.933 seconds without video and 120.711 seconds
 without an IDR. **These figures cannot establish a live stall.** The original
@@ -34,6 +33,23 @@ for a 110-second observation. Neither client showed a gap over one second
 after startup. No host suspension was detected. The original interruption
 remains unexplained and gives no basis for changing the 60-second limit or
 adding a bridge.
+
+**Reolink UDP.** The initial attempt returned `source_timeout`. That code
+alone cannot distinguish a control request timeout from a 10-second wait
+for the first RTP packet after PLAY. Two 30-second diagnostic runs on the
+same substream and network completed without TCP media fallback.
+
+| Run | PLAY to first RTP | RTP / RTCP datagrams before filtering | Rejected | Video / audio frames | IDRs |
+|---|---:|---:|---:|---:|---:|
+| 1 | 195 ms | 1,306 / 14 | 0 | 300 / 468 | 8 |
+| 2 | 850 ms | 1,301 / 14 | 0 | 300 / 469 | 8 |
+
+Both runs completed DESCRIBE, SETUP for both tracks and PLAY. The camera
+supplied server ports for both tracks and the expected source address.
+All four initial UDP sends succeeded in each run. The receiver observed
+no sequence loss, reordering or duplicates. An independent UDP-only FFmpeg
+run received 701 demuxed packets in 30 seconds. These results rule out a
+persistent block during testing. The original timeout remains unexplained.
 
 **B · Separate RTSP endpoint.** The main stream the contributor supplied
 earlier matched this entry's host, port and path. Its server identifies
