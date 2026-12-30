@@ -21,7 +21,6 @@ static BUFFER: OnceLock<Mutex<VecDeque<Line>>> = OnceLock::new();
 
 static POLICY: OnceLock<File> = OnceLock::new();
 static FORWARD: OnceLock<UnixDatagram> = OnceLock::new();
-static CAMERA: OnceLock<String> = OnceLock::new();
 
 pub struct Logs;
 
@@ -37,15 +36,12 @@ impl Logs {
             .is_some_and(|file| matches!(file.write_at(&[policy], 0), Ok(1)))
     }
 
-    pub fn forward(socket: UnixDatagram, camera: Option<String>) {
-        if let Some(id) = camera {
-            let _ = CAMERA.set(id);
-        }
+    pub fn forward(socket: UnixDatagram) {
         let _ = FORWARD.set(socket);
     }
 
-    /// Treat every forwarded datagram as untrusted. Only static messages,
-    /// Rust targets and registry-generated camera ids may enter the ring.
+    /// Only the supervisor writes this socket. It supplies the worker target
+    /// and camera identity. Validate message content and field shapes here.
     pub async fn collect(socket: tokio::net::UnixDatagram) {
         let mut bytes = [0; 1025];
         while let Ok(n) = socket.recv(&mut bytes).await {
@@ -201,7 +197,7 @@ impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'
             level: meta.level().to_string(),
             target: meta.target().into(),
             message: meta.name().into(),
-            camera_id: CAMERA.get().filter(|id| camera_id(id)).cloned(),
+            camera_id: None,
         };
         event.record(&mut line);
         if line.camera_id.is_none()

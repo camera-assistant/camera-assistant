@@ -68,7 +68,7 @@ pub(crate) fn connect(
         ca_public::Logs::configure(link.policy.try_clone()?);
         Some(link.events)
     } else {
-        ca_public::Logs::forward(link.events, camera.clone());
+        ca_public::Logs::forward(link.events);
         None
     };
     RUNTIME

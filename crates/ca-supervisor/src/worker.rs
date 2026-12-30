@@ -318,7 +318,7 @@ impl WorkerManager {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        let logs = crate::tree::worker_logs()
+        let logs = crate::tree::worker_logs(camera)
             .map_err(SpawnError::Channel)?
             .map(|link| {
                 command

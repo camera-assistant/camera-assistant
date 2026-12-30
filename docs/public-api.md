@@ -129,7 +129,9 @@ inherit the setting until the server restarts.
 outside the API buffer. Supervisor and worker events reach core over a
 nonblocking socket and may be dropped under load.
 Log entries retain level, target, a safe message or call site, and an optional
-camera ID. The buffer omits arbitrary fields, formatted user input and third-party
+camera ID. The supervisor attaches each worker’s assigned camera ID and
+uses `ca_worker` for targets outside the known worker modules.
+The buffer omits arbitrary fields, formatted user input and third-party
 events. It resets when core restarts.
 
 Subscribers receive `camera_added`, `camera_updated` and `camera_removed`

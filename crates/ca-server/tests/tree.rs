@@ -596,7 +596,13 @@ mod health {
                         .iter()
                         .any(|line| line["message"] == msg && line["camera_id"] == id)
                 };
-                if has("camera worker started") && has("log level changed") {
+                if has("camera worker started")
+                    && lines.as_array().unwrap().iter().any(|line| {
+                        line["target"] == "ca_worker"
+                            && line["message"] == "log level changed"
+                            && line["camera_id"] == id
+                    })
+                {
                     break;
                 }
                 SystemClock.sleep(Duration::from_millis(100)).await;

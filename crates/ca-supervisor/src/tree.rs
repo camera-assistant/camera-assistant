@@ -279,9 +279,48 @@ pub(crate) struct WorkerLogs {
     pub(crate) relay: tokio_util::task::AbortOnDropHandle<()>,
 }
 
+/// Only these fields cross the worker boundary. Core independently checks
+/// the level and message vocabulary before admitting a line to the ring.
+#[derive(serde::Deserialize)]
+struct WorkerRecord {
+    /// Severity reported by the worker.
+    level: String,
+    /// Only known worker modules may retain a more specific target.
+    target: String,
+    /// Static message or numeric call site.
+    message: String,
+}
+
+/// Rebuild the envelope so a worker cannot set its identity, pass arbitrary
+/// target text through to the API, or smuggle extra fields into the ring.
+fn worker_record(bytes: &[u8], camera_id: Option<&str>) -> Option<Vec<u8>> {
+    let record = serde_json::from_slice::<WorkerRecord>(bytes).ok()?;
+    let target = match record.target.as_str() {
+        module @ ("ca_worker::derived"
+        | "ca_worker::ice_tcp"
+        | "ca_worker::live"
+        | "ca_worker::recording"
+        | "ca_worker::sessions"
+        | "ca_worker::signaling"
+        | "ca_worker::talkback") => module,
+        _ => "ca_worker",
+    };
+    serde_json::to_vec(&serde_json::json!({
+        "level": record.level, "message": record.message, "target": target, "camera_id": camera_id,
+    }))
+    .ok()
+    .filter(|encoded| encoded.len() <= 1024)
+}
+
 impl LogLink {
     /// Never pass the supervisor's endpoint to a sandboxed worker.
-    fn isolate(&self) -> io::Result<WorkerLogs> {
+    fn isolate(&self, camera: Option<&str>) -> io::Result<WorkerLogs> {
+        // Private control clients may use arbitrary stream groups. Only
+        // registry-format ids belong in public logs, without their revision.
+        let camera_id = camera
+            .map(crate::worker::log_camera)
+            .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned);
         let (reader, sender) = UnixDatagram::pair()?;
         reader.set_nonblocking(true)?;
         sender.set_nonblocking(true)?;
@@ -292,8 +331,11 @@ impl LogLink {
             // Reject truncated datagrams instead of forwarding a valid prefix.
             let mut bytes = [0; 1025];
             while let Ok(n) = reader.recv(&mut bytes).await {
-                if let Some(record) = bytes.get(..n).filter(|record| record.len() <= 1024) {
-                    let _sent = upstream.send(record);
+                if n <= 1024
+                    && let Some(payload) = bytes.get(..n)
+                    && let Some(record) = worker_record(payload, camera_id.as_deref())
+                {
+                    let _sent = upstream.send(&record);
                 }
             }
         });
@@ -305,8 +347,11 @@ impl LogLink {
 }
 
 /// No launch socket in standalone worker-manager tests.
-pub(crate) fn worker_logs() -> io::Result<Option<WorkerLogs>> {
-    WORKER_LOGS.get().map(LogLink::isolate).transpose()
+pub(crate) fn worker_logs(camera: Option<&str>) -> io::Result<Option<WorkerLogs>> {
+    WORKER_LOGS
+        .get()
+        .map(|link| link.isolate(camera))
+        .transpose()
 }
 
 /// Restore the sealed configuration on stdin before parsing it. Only core
@@ -477,8 +522,9 @@ mod tests {
             )
             .unwrap()
         };
-        let first = supervisor.isolate().unwrap();
-        let second = supervisor.isolate().unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let first = supervisor.isolate(None).unwrap();
+        let second = supervisor.isolate(Some(&format!("{id}.{id}"))).unwrap();
         child(&first)
             .events
             .shutdown(std::net::Shutdown::Write)
@@ -486,12 +532,26 @@ mod tests {
         supervisor.events.send(b"supervisor").unwrap();
         let sibling = child(&second);
         sibling.events.send(&[1; 1100]).unwrap();
-        sibling.events.send(b"sibling").unwrap();
-        let mut buf = [0; 32];
-        for expected in [b"supervisor".as_slice(), b"sibling"] {
-            let n = reader.recv(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], expected);
-        }
+        let forged = br#"{"level":"INFO","target":"ca_camera_password_sentinel","message":"worker ready","camera_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","other":"sentinel"}"#;
+        sibling.events.send(forged).unwrap();
+        let mut buf = [0; 1024];
+        let n = reader.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"supervisor");
+        let n = reader.recv(&mut buf).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&buf[..n]).unwrap(),
+            serde_json::json!({"level":"INFO","message":"worker ready","target":"ca_worker","camera_id":id})
+        );
+    }
+
+    #[test]
+    fn an_ungrouped_worker_cannot_claim_a_camera() {
+        let bytes = br#"{"level":"WARN","target":"ca_worker::live","message":"event at line 42","camera_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        let record = worker_record(bytes, None).unwrap();
+        let line: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert!(line["camera_id"].is_null());
+        assert_eq!(line["target"], "ca_worker::live");
+        assert!(worker_record(b"invalid", None).is_none());
     }
 
     #[test]
