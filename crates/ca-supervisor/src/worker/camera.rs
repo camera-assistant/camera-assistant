@@ -118,10 +118,12 @@ impl WorkerManager {
                             Arc::clone(shared),
                             id.to_owned(),
                         )
-                        .instrument(tracing::error_span!(
-                            "camera",
-                            camera_id = super::log_camera(id)
-                        )),
+                        .instrument(
+                            tracing::error_span!(target: "ca_camera_context",
+                                "camera",
+                                camera_id = super::log_camera(id)
+                            ),
+                        ),
                     ),
                 );
                 camera

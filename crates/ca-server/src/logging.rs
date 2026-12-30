@@ -112,6 +112,12 @@ fn level(byte: u8, part: Part) -> Option<&'static str> {
         .copied()
 }
 
+/// Preserve camera context across reloads, including spans created while
+/// output is off. This target is reserved for spans and emits no events.
+fn service_filter(level: &str) -> Result<EnvFilter, tracing_subscriber::filter::ParseError> {
+    Ok(EnvFilter::try_new(level)?.add_directive("ca_camera_context=error".parse()?))
+}
+
 /// Poll the shared byte off the media path. Start only after credentials
 /// and sandbox installation, so the watcher inherits every restriction.
 pub(crate) fn watch() -> std::io::Result<()> {
@@ -130,7 +136,10 @@ pub(crate) fn watch() -> std::io::Result<()> {
                     && let Some(next) = level(byte, runtime.part)
                 {
                     if level(applied, runtime.part) != Some(next) {
-                        if handle.reload(EnvFilter::new(next)).is_err() {
+                        let Ok(filter) = service_filter(next) else {
+                            break;
+                        };
+                        if handle.reload(filter).is_err() {
                             break;
                         }
                         log::set_max_level(tracing::level_filters::LevelFilter::current().as_log());
@@ -343,7 +352,7 @@ pub(crate) fn init(
         .get()
         .and_then(|runtime| self::level(initial, runtime.part))
         .unwrap_or(level);
-    let filter = EnvFilter::try_new(level).map_err(|source| LoggingError::Level {
+    let filter = service_filter(level).map_err(|source| LoggingError::Level {
         level: level.to_owned(),
         source,
     })?;
@@ -453,6 +462,34 @@ mod tests {
                 assert_eq!(level(LogOverrides::default().encode(core), part), Some(c));
             }
         }
+    }
+
+    #[test]
+    fn spans_created_while_off_retain_their_camera_after_reload() {
+        use std::io::Read as _;
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let (filter, handle) =
+            tracing_subscriber::reload::Layer::new(service_filter("off").unwrap());
+        let sub = subscriber(
+            LogFormat::Json,
+            filter,
+            move || writer.try_clone().unwrap(),
+            clock(),
+        );
+        tracing::subscriber::with_default(sub, || {
+            let span = tracing::error_span!(target:"ca_camera_context","camera", camera_id="front");
+            let _entered = span.enter();
+            tracing::error!("hidden");
+            handle.reload(service_filter("info").unwrap()).unwrap();
+            tracing::info!("visible");
+        });
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+        assert!(!output.contains("hidden"));
+        assert!(
+            output.contains("visible") && output.contains("front"),
+            "{output}"
+        );
     }
 
     /// A fake clock, shared with the bridge that counts on it.

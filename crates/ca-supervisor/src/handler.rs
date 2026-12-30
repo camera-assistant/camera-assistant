@@ -831,7 +831,7 @@ impl Supervisor {
             ..ConnectionConfig::default()
         };
         let camera_id = source.key.camera.as_deref().map(crate::worker::log_camera);
-        let span = tracing::error_span!("connection", camera_id, connection.id = %id, source = %source.target);
+        let span = tracing::error_span!(target: "ca_camera_context", "connection", camera_id, connection.id = %id, source = %source.target);
         let run = Driver::new(
             (spec, prerecord_ms),
             Arc::clone(&self.shared),

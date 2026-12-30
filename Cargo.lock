@@ -515,6 +515,7 @@ dependencies = [
  "hmac",
  "hyper",
  "hyper-util",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

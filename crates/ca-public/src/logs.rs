@@ -124,6 +124,12 @@ fn camera_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// A duplicate descriptor can change O_NONBLOCK for every sender. Set the
+// flag on each syscall so logging never waits for space in core's queue.
+fn forward_record(socket: &UnixDatagram, bytes: &[u8]) -> rustix::io::Result<usize> {
+    rustix::net::send(socket, bytes, rustix::net::SendFlags::DONTWAIT)
+}
+
 impl Line {
     fn valid(&self) -> bool {
         matches!(
@@ -136,7 +142,11 @@ impl Line {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':'))
             && self.camera_id.as_deref().is_none_or(camera_id)
-            && (safe_message(&self.message) || self.message == "tracing event")
+            && (safe_message(&self.message)
+                || self
+                    .message
+                    .strip_prefix("event at line ")
+                    .is_some_and(|line| line.parse::<u32>().is_ok_and(|n| n.to_string() == line)))
     }
 }
 
@@ -202,12 +212,14 @@ impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'
         }
         if let Some(socket) = FORWARD.get() {
             if !safe_message(&line.message) {
-                line.message = "tracing event".into();
+                // The module target plus a static source line identifies this
+                // call site without sending a path or formatted arguments.
+                line.message = format!("event at line {}", meta.line().unwrap_or_default());
             }
             if let Ok(bytes) = serde_json::to_vec(&line)
                 && bytes.len() <= 1024
             {
-                let _ = socket.send(&bytes);
+                let _ = forward_record(socket, &bytes);
             }
         } else {
             Logs::push(line);
@@ -220,6 +232,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_full_log_queue_never_blocks_after_a_sibling_changes_flags() {
+        let (sender, _reader) = UnixDatagram::pair().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        let bytes = [0; 1024];
+        while sender.send(&bytes).is_ok() {}
+        sender.try_clone().unwrap().set_nonblocking(false).unwrap();
+        // A blocking regression must fail the test rather than hang it.
+        sender
+            .set_write_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            forward_record(&sender, &bytes),
+            Err(rustix::io::Errno::AGAIN)
+        );
+        assert!(start.elapsed() < std::time::Duration::from_millis(80));
+    }
+
+    #[test]
     fn forwarded_records_reject_secret_bearing_fields() {
         let line = Line {
             level: "INFO".into(),
@@ -228,6 +259,22 @@ mod tests {
             camera_id: Some("0123456789abcdef0123456789abcdef".into()),
         };
         assert!(line.valid());
+        for message in ["event at line 17", "event at line 42"] {
+            assert!(
+                Line {
+                    message: message.into(),
+                    ..line.clone()
+                }
+                .valid()
+            );
+        }
+        assert!(
+            !Line {
+                message: "event at line 17 sentinel".into(),
+                ..line.clone()
+            }
+            .valid()
+        );
         for field in ["level", "target", "message", "camera_id"] {
             let mut record = serde_json::to_value(&line).unwrap();
             record[field] = "ca_test://reader:sentinel@host".into();
