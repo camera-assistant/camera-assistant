@@ -135,9 +135,9 @@ TCP then UDP. Windows lasted 9 seconds, or 23 seconds for the long GOP.
 
 Both resize sessions carried four SPS changes between 160×96 and 320×192.
 The PPS stayed constant. Every sample's source flags agreed with IDR/IRAP inspection.
-The H.264 and H.265 codec tests for recovery points demonstrate a known
-exception. The existing source marks a recovery point alone as a keyframe.
-Decision 12 excludes it, and step 3 covers that change.
+The baseline source also flagged recovery-only pictures as keyframes.
+Under decision 12, the H.264 and H.265 assemblers now require an IDR or
+joinable IRAP picture respectively.
 
 The [RTSPS suite](../crates/ca-rtsp/tests/rtsps.rs) passed with a simulated
 camera, including pinned playback, wrong-pin rejection and rejection of an
@@ -175,8 +175,9 @@ UDP. They exercise the source without changing a contributor's camera.
   two readers on the same path, one over TCP and one over UDP. Each
   16-second session received 80 frames with two IDRs 30 frames apart
   and 15 recovery-only pictures. Counts depend on when observation
-  starts. The observer reported 15 keyframe flag disagreements and
-  excluded recovery-only pictures under decision 12. This checks signaling only.
+  starts. The baseline observer reported 15 keyframe flag disagreements.
+  After the step 3 keyframe change, TCP and UDP each delivered two IDRs
+  and 15 recovery-only pictures with zero disagreements. This checks signaling only.
   Actual periodic intra refresh still needs testing on a camera that uses it.
 
 ### Replay the recovery-point clip

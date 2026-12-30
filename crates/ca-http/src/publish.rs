@@ -182,7 +182,7 @@ enum Video {
 /// One access unit out of the side branch's layer.
 #[derive(Debug)]
 struct Frame {
-    /// An IDR or IRAP picture, or a recovery point.
+    /// An IDR or joinable IRAP picture.
     keyframe: bool,
     /// Annex B, parameter sets in-band before a keyframe.
     payload: Bytes,

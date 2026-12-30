@@ -1,6 +1,6 @@
 //! The frame layer of H.264 normalization, on the side branch: RTP packets
 //! in, complete access units out as Annex B with the parameter sets
-//! in-band before every IDR, keyframes recognized (IDR or recovery point),
+//! in-band before every IDR, keyframes recognized (IDR),
 //! lost or oversize units dropped and counted, and the camera's habits
 //! (marker bit, B-frames) observed.
 //! It never holds more than `max_frame_bytes` for the open unit: a unit
@@ -23,7 +23,7 @@ use super::sps::{self, SpsInfo};
 pub struct AccessUnit {
     /// The RTP timestamp, as sent.
     pub ts: u32,
-    /// An IDR picture, or a recovery point on intra-refresh cameras.
+    /// An IDR picture.
     pub keyframe: bool,
     /// Annex B, parameter sets in-band before an IDR.
     pub payload: Bytes,
@@ -73,7 +73,7 @@ pub struct Depacketizer {
     au: Vec<u8>,
     /// Its timestamp.
     au_ts: Option<u32>,
-    /// It holds an IDR or a recovery point.
+    /// It holds an IDR.
     au_keyframe: bool,
     /// It already holds both parameter sets.
     au_has_sets: (bool, bool),
@@ -293,7 +293,6 @@ impl Depacketizer {
                 }
                 self.au_keyframe = true;
             }
-            nal::NAL_SEI if sps::has_recovery_point(unit) => self.au_keyframe = true,
             _ => {}
         }
         if nal::is_vcl(unit_type) {
@@ -557,11 +556,25 @@ mod tests {
     }
 
     #[test]
-    fn recovery_points_count_as_keyframes_and_b_frames_are_noticed() {
+    fn recovery_point_alone_is_not_a_keyframe_h264_d_2_7() {
+        // recovery_frame_cnt = 4. The picture carrying the SEI is not a safe join point.
+        let sei = [0x06, 6, 2, 0x2c, 0x40, 0x80];
+        assert!(sps::has_recovery_point(&sei));
+        let mut f = Feed::new();
+        f.push(1000, false, &sei);
+        f.push(1000, true, &slice(3));
+        assert!(!f.take()[0].keyframe);
+        f.push(4000, false, &sei);
+        f.push(4000, true, &idr(3));
+        assert!(f.take()[0].keyframe);
+    }
+
+    #[test]
+    fn zero_count_recovery_is_not_a_keyframe_and_b_frames_are_noticed() {
         let mut f = Feed::new();
         f.push(1000, false, &recovery_point_sei());
         f.push(1000, true, &slice(3));
-        assert!(f.take()[0].keyframe);
+        assert!(!f.take()[0].keyframe);
         f.push(7000, true, &slice(3));
         f.push(4000, true, &slice(3));
         f.take();
