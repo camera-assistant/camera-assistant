@@ -148,13 +148,14 @@ numbers, raw logs, captures and footage out of reports.
 | Refresh | Mode, recovery-only count and flag disagreements. An SEI alone cannot prove the camera uses periodic refresh |
 | Keyframes | Fixed interval option, observed spacing in frames, IDR/IRAP count and maximum key gap. Flag gaps ≥60,000 ms even if other frames arrived |
 | Stalls | Maximum video arrival gap. Flag gaps ≥5,000 ms |
-| Memory | Largest complete video GOP in bytes. Compare with the default 8 MiB (8,388,608 bytes) fragment limit |
+| Memory | Largest complete video GOP and bytes in the unfinished final GOP. Compare with the default 8 MiB (8,388,608 bytes) fragment limit |
 | Fallback | Direct playback result, reproducible failure and any separately verified bridge result. Leave the bridge decision pending without evidence |
 
 Gaps use arrival time and include the wait at both ends of the observation.
 The harness measures silence without the runner's reconnect policy. With no
 keys, the whole window counts as a key gap. With fewer than two keys, GOP
-size is unknown. The observer sums Annex B video payloads from an IDR or
+size is unknown. With at least one key, `trailing_gop_video_bytes` is a lower
+bound on the last group, which may already exceed the limit. The observer sums Annex B video payloads from an IDR or
 IRAP up to the next one, excluding that next picture. This screens video
 against the [default bound](../crates/ca-core/src/recording.rs). The
 [current muxer](../crates/ca-mux/src/lib.rs) also counts audio and can cut a

@@ -107,14 +107,19 @@ def validate_source(file, report):
     names = {"hevc": "h265", "aac": "aac_lc", "pcm_mulaw": "pcmu"}
     expected = [names.get(codec, codec) for codec in SAMPLES[file]]
     actual = [report["video"]] + ([report["audio"]] if report["audio"] else [])
-    if actual != expected or (len(expected) == 2 and not report["audio_frames"]):
+    # Nine seconds yield over 400 audio frames. Allow for startup and scheduling.
+    if actual != expected or (len(expected) == 2 and report["audio_frames"] < 300):
         raise RuntimeError(f"{file}: missing or unexpected tracks")
-    if report["frames"] < 20 or report["keys"] < 2 or report["flag_disagreements"]:
+    # Recordings run at 5 fps for 9 or 23 seconds. Allow two seconds of slack.
+    minimum = 105 if file == "long-gop.mkv" else 35
+    if report["frames"] < minimum or report["keys"] < 2 or report["flag_disagreements"]:
         raise RuntimeError(f"{file}: insufficient frames or wrong keyframe flags")
-    if report["max_video_gap_ms"] >= 5000 or report["max_gop_video_bytes"] > 8 * 1024 * 1024:
+    largest = max(report["max_gop_video_bytes"], report["trailing_gop_video_bytes"])
+    if report["max_video_gap_ms"] >= 5000 or largest > 8 * 1024 * 1024:
         raise RuntimeError(f"{file}: stall or oversized video GOP")
-    if file == "long-gop.mkv" and report["spacing_frames"] != [50]:
-        raise RuntimeError("expected 50 frames per GOP")
+    spacing = {"long-gop.mkv": 50, "opus.mkv": 1}.get(file, 5)
+    if report["spacing_frames"] != [spacing] or report["max_key_gap_ms"] > spacing * 200 + 1000:
+        raise RuntimeError(f"{file}: unexpected keyframe interval")
     if file == "opus.mkv" and report["keys"] != report["frames"]:
         raise RuntimeError("expected all IRAP pictures")
     if file == "resize.mpegts" and (

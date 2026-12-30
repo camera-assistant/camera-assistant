@@ -12,15 +12,15 @@ use ca_codec::{
 };
 use ca_core::clock::{Clock as _, SystemClock};
 use ca_core::codec::{CodecFamily, Kind};
-use ca_core::source::{ResolvedPeer, SourceFactory as _};
+use ca_core::source::{ResolvedPeer, SourceError, SourceFactory as _};
 use ca_core::source_url::SourceUrl;
 use ca_rtsp::RtspFactory;
 use ca_testing::Harness;
 use serde_json::json;
 
 /// Observe video in arrival order. Ignore the partial first GOP and report
-/// only completed groups. Include both edges of the window in silence limits.
-async fn observe(harness: &mut Harness, seconds: u64) -> Result<(), &'static str> {
+/// the unfinished final group separately. Include both edges in silence limits.
+async fn observe(harness: &mut Harness, seconds: u64) -> Result<serde_json::Value, &'static str> {
     let tracks = harness.tracks.tracks();
     let video = tracks
         .iter()
@@ -93,6 +93,7 @@ async fn observe(harness: &mut Harness, seconds: u64) -> Result<(), &'static str
         "video": family.name(), "frames": frames,
         "audio": audio.map(|t| t.codec().family().name()), "audio_frames": audio_frames,
         "keys": keys, "spacing_frames": spacing,
+        "trailing_gop_video_bytes": (keys > 0).then_some(group),
         "max_gop_video_bytes": (keys >= 2).then_some(largest),
         "max_video_gap_ms": gap.max(end.duration_since(last)).as_millis(),
         "max_key_gap_ms": key_gap.max(end.duration_since(key)).as_millis(),
@@ -100,7 +101,7 @@ async fn observe(harness: &mut Harness, seconds: u64) -> Result<(), &'static str
         "sizes": sets.sizes, "recovery_only": sets.recovery_only,
         "flag_disagreements": sets.disagreements,
     });
-    writeln!(io::stdout(), "{report}").map_err(|_| "report write failed")
+    Ok(report)
 }
 
 /// H.264 and H.265 parameter sets and recovery evidence from the actual Annex B frames.
@@ -174,6 +175,21 @@ impl ParameterSets {
     }
 }
 
+/// Resolve the host and port together so bracketed IPv6 literals parse as
+/// socket addresses. Keep the original host for the RTSP session.
+async fn resolve(url: &SourceUrl, default: u16) -> Result<ResolvedPeer, &'static str> {
+    let host = url.host();
+    let port = url.port().unwrap_or(default);
+    let addrs = tokio::net::lookup_host(format!("{host}:{port}"))
+        .await
+        .map_err(|_| "resolution failed")?
+        .collect();
+    Ok(ResolvedPeer {
+        host: host.to_owned(),
+        addrs,
+    })
+}
+
 /// Run a single bounded observation with normal certificate verification.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), &'static str> {
@@ -200,14 +216,7 @@ async fn main() -> Result<(), &'static str> {
     let source = RtspFactory
         .validate(&url, &options)
         .map_err(|_| "invalid source")?;
-    let addrs = tokio::net::lookup_host((url.host(), url.port().unwrap_or(default)))
-        .await
-        .map_err(|_| "resolution failed")?
-        .collect();
-    let peer = ResolvedPeer {
-        host: url.host().to_owned(),
-        addrs,
-    };
+    let peer = resolve(&url, default).await?;
     let mut harness = Harness::start(source.as_ref(), peer, Arc::new(SystemClock));
     if !harness.wait_ready().await {
         return Err(harness.finish().await.code());
@@ -215,7 +224,19 @@ async fn main() -> Result<(), &'static str> {
     let result = observe(&mut harness, seconds).await;
     harness.cancel();
     let exit = harness.finish().await;
-    if !matches!(exit, ca_core::source::SourceError::Ended(_)) {
+    let report = completed(&url, result, &exit)?;
+    writeln!(io::stdout(), "{report}").map_err(|_| "report write failed")
+}
+
+/// A disconnect may still be tearing down when the timer expires. Publish
+/// only if the RTSP source confirms our cancellation, applying the same
+/// URL scrubbing as the source (even a short query can match the reason).
+fn completed(
+    url: &SourceUrl,
+    result: Result<serde_json::Value, &'static str>,
+    exit: &SourceError,
+) -> Result<serde_json::Value, &'static str> {
+    if *exit != SourceError::Ended("cancelled".into()).scrubbed(url) {
         return Err(exit.code());
     }
     result
@@ -230,6 +251,34 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn camera_exit_during_teardown_invalidates_a_finished_report() {
+        let url = SourceUrl::parse("rtsp://localhost/example?c").unwrap();
+        let closed = SourceError::Ended("the camera closed the session".into()).scrubbed(&url);
+        assert_eq!(completed(&url, Ok(json!({})), &closed), Err("source_ended"));
+        let cancel = SourceError::Ended("cancelled".into()).scrubbed(&url);
+        assert_eq!(completed(&url, Ok(json!({})), &cancel), Ok(json!({})));
+    }
+
+    #[tokio::test]
+    async fn ipv6_literal_resolves_with_explicit_or_default_port_rfc3986_3_2_2() {
+        for (input, port) in [
+            ("rtsp://[::1]/stream", 554),
+            ("rtsp://[::1]:8554/stream", 8554),
+        ] {
+            let url = SourceUrl::parse(input).unwrap();
+            let peer = resolve(&url, 554).await.unwrap();
+            assert_eq!(peer.host, "[::1]");
+            assert_eq!(
+                peer.addrs,
+                [std::net::SocketAddr::from((
+                    std::net::Ipv6Addr::LOCALHOST,
+                    port
+                ))]
+            );
+        }
+    }
 
     #[tokio::test]
     async fn camera_hangup_does_not_count_as_silence_after_play() {
