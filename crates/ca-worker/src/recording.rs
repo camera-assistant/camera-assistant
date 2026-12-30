@@ -526,7 +526,7 @@ async fn run(
         transcode,
     } = start;
     let mut recording = Recording::new(
-        &spec, pipe, factory, settings, clock, timeline, transcode, started, reports,
+        &spec, pipe, factory, settings, clock, &timeline, transcode, started, reports,
     );
     tracing::debug!(
         recording.id = %recording.id,
@@ -790,9 +790,7 @@ fn transcoder(
 /// One recording's state.
 struct Recording {
     /// The camera's clock boundaries, shared across recording tasks.
-    timeline: Arc<CameraTimeline>,
-    /// High-water mark so reordered pictures cannot repeat a correction.
-    last_video_capture: Option<Instant>,
+    corrections: ca_core::clock_map::CorrectionReader,
     /// Its id.
     id: String,
     /// How far before its start it asked to begin.
@@ -913,7 +911,7 @@ impl Recording {
         factory: Arc<dyn RecordingMuxerFactory>,
         settings: RecordingSettings,
         clock: Arc<dyn Clock>,
-        timeline: Arc<CameraTimeline>,
+        timeline: &Arc<CameraTimeline>,
         transcode: BuildTranscode,
         started: Instant,
         reports: mpsc::Sender<(String, RecordingReport)>,
@@ -923,8 +921,7 @@ impl Recording {
         let after = Duration::from_millis(u64::from(spec.duration_ms)).min(settings.max_duration);
         let end_at = started.checked_add(after).unwrap_or(started);
         Self {
-            timeline,
-            last_video_capture: None,
+            corrections: timeline.reader(),
             id: spec.recording_id.clone(),
             before: Duration::from_millis(u64::from(spec.prerecord_ms)),
             audio: spec.audio,
@@ -1469,13 +1466,8 @@ impl Recording {
             (None, Seen::Follows | Seen::Undecodable) => {}
         }
         if track == Kind::Video {
-            let previous = self.last_video_capture.get_or_insert(capture);
-            if capture > *previous {
-                let count = self.timeline.adjustments(*previous, capture);
-                *previous = capture;
-                for _ in 0..count {
-                    self.gap("clock_adjustment", to, to);
-                }
+            for _ in 0..self.corrections.advance(capture) {
+                self.gap("clock_adjustment", to, to);
             }
         }
         self.queue(bytes);
@@ -2850,9 +2842,9 @@ mod tests {
         assert_eq!(reports, vec![closed("stopped", bytes.len(), 200, 1)]);
     }
 
-    /// The server steps forward at 200 ms, then back at 400 ms.
+    /// The server steps forward for the specified millisecond interval.
     #[derive(Debug)]
-    struct SteppingWall(Arc<FakeClock>, Instant);
+    struct SteppingWall(Arc<FakeClock>, Instant, std::ops::Range<u128>);
 
     impl Clock for SteppingWall {
         fn now(&self) -> Instant {
@@ -2860,7 +2852,9 @@ mod tests {
         }
 
         fn wall_now(&self) -> std::time::SystemTime {
-            let shifted = (200..400).contains(&self.now().duration_since(self.1).as_millis());
+            let shifted = self
+                .2
+                .contains(&self.now().duration_since(self.1).as_millis());
             self.0.wall_now() + Duration::from_secs(5 * u64::from(shifted))
         }
 
@@ -2870,9 +2864,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thirty_second_ring_replays_both_corrections_in_a_ten_minute_gop() {
+        let mut rig = Rig::new(None);
+        rig.timeline = Arc::new(CameraTimeline::new(Arc::new(SteppingWall(
+            rig.clock.clone(),
+            rig.t0,
+            10_000..600_000,
+        ))));
+        rig.timeline.track_ring(&rig.set);
+        rig.video_frame(0, 0, true, 16);
+        for (ms, index) in [(10_000, 3), (600_000, 6)] {
+            rig.advance_to(ms);
+            rig.timeline.sample_wall();
+            rig.video_frame(ms, index, false, 16);
+        }
+        rig.advance_to(610_000);
+        let reader = rig.start(spec(30_000, LONG, false));
+        settle().await;
+        assert_eq!(rig.report().await, started(610_000, None));
+        assert_eq!(rig.report().await, gap("clock_adjustment", 10_000, 10_000));
+        assert_eq!(
+            rig.report().await,
+            gap("clock_adjustment", 600_000, 600_000)
+        );
+        rig.recordings.stop("k1", EndReason::Stopped);
+        let reports = rig.until_closed().await;
+        let bytes = reader.rest().await;
+        assert_eq!(reports, vec![closed("stopped", bytes.len(), 600_000, 2)]);
+    }
+
+    #[tokio::test]
     async fn clock_adjustments_mark_pre_roll_and_live_video_once_without_stretching_media() {
         let mut rig = Rig::new(None);
-        let wall = Arc::new(SteppingWall(rig.clock.clone(), rig.t0));
+        let wall = Arc::new(SteppingWall(rig.clock.clone(), rig.t0, 200..400));
         rig.timeline = Arc::new(CameraTimeline::new(wall.clone()));
         let first_step = wall.sleep(Duration::from_millis(200));
         rig.video_frame(0, 0, true, 16);
@@ -6528,7 +6552,7 @@ mod tests {
             Arc::new(FakeRecordingMuxerFactory::default()),
             RecordingSettings::default(),
             rig.clock.clone(),
-            rig.timeline.clone(),
+            &rig.timeline,
             ToOpus::new,
             rig.at(150),
             reports,

@@ -457,12 +457,38 @@ struct Drift {
     streak: i8,
     /// Ordered recording boundaries protected from sample time through publication.
     corrections: VecDeque<Instant>,
-    /// Longest window ever enabled on a stream of this camera. A shorter
-    /// request must not discard another stream's or a snapshot's history.
-    pre_roll: Duration,
+    /// Native rings can retain a whole GOP regardless of its age.
+    rings: Vec<std::sync::Weak<crate::source::TrackSet>>,
+    /// A snapshot can outlive its ring. Each recording pins its own position.
+    readers: Vec<std::sync::Weak<Mutex<Option<Instant>>>>,
 }
 
 impl Drift {
+    /// Discard only boundaries no ring or recording can still cross.
+    fn prune(&mut self, now: Instant) {
+        let mut floor = self
+            .rings
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(|set| set.recording_floor())
+            .min()
+            .unwrap_or(now);
+        for reader in self.readers.iter().filter_map(std::sync::Weak::upgrade) {
+            let Some(at) = *reader.lock().unwrap_or_else(PoisonError::into_inner) else {
+                // Registered before taking the snapshot, awaiting its first frame.
+                return;
+            };
+            floor = floor.min(at);
+        }
+        while self
+            .corrections
+            .front()
+            .is_some_and(|first| *first <= floor)
+        {
+            self.corrections.pop_front();
+        }
+    }
+
     /// Three one-second observations beyond one second, or a step of
     /// five seconds in either direction, open a new wall-time segment.
     fn correction(&mut self, anchor: WallAnchor, sample: WallAnchor) -> bool {
@@ -485,10 +511,34 @@ impl Drift {
     }
 }
 
-/// Extra history for the GOP preceding the window and queued frames.
-/// The worker samples once per second. Even at the largest u32 millisecond
-/// window the deque grows only on corrections, without preallocation.
-const CORRECTION_MARGIN: Duration = Duration::from_secs(512);
+/// A recording's progress through camera clock corrections. Dropping the
+/// reader releases its position even on cancellation or a failed start.
+#[derive(Debug)]
+pub struct CorrectionReader {
+    /// Holds the timeline through source changes.
+    timeline: Arc<CameraTimeline>,
+    /// Highest video capture consumed. Never locked before the sampler lock.
+    position: Arc<Mutex<Option<Instant>>>,
+}
+
+impl CorrectionReader {
+    /// Count boundaries in (previous, capture] once, even with reordered video.
+    pub fn advance(&self, capture: Instant) -> usize {
+        let drift = self
+            .timeline
+            .drift
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = position.unwrap_or(capture);
+        *position = Some(previous.max(capture));
+        drop(position);
+        let end = drift.corrections.partition_point(|at| *at <= capture);
+        let start = drift.corrections.partition_point(|at| *at <= previous);
+        drop(drift);
+        end.saturating_sub(start)
+    }
+}
 
 /// One camera's active RTSP connections. Only the worker changes membership.
 /// Weak entries keep neither a retired source nor the camera alive.
@@ -524,10 +574,24 @@ impl CameraTimeline {
         **self.anchor.load()
     }
 
-    /// Extend retention before a connection starts buffering a longer window.
-    pub fn retain_pre_roll(&self, ms: u32) {
+    /// Register native tracks before their pre-record window is enabled.
+    pub fn track_ring(&self, tracks: &Arc<crate::source::TrackSet>) {
         let mut drift = self.drift.lock().unwrap_or_else(PoisonError::into_inner);
-        drift.pre_roll = drift.pre_roll.max(Duration::from_millis(u64::from(ms)));
+        drift.rings.retain(|ring| ring.strong_count() > 0);
+        drift.rings.push(Arc::downgrade(tracks));
+    }
+
+    /// Pin history before taking a snapshot. The ring may trim immediately afterwards.
+    pub fn reader(self: &Arc<Self>) -> CorrectionReader {
+        let position = Arc::new(Mutex::new(None));
+        let mut drift = self.drift.lock().unwrap_or_else(PoisonError::into_inner);
+        drift.readers.retain(|reader| reader.strong_count() > 0);
+        drift.readers.push(Arc::downgrade(&position));
+        drop(drift);
+        CorrectionReader {
+            timeline: self.clone(),
+            position,
+        }
     }
 
     /// Called once per worker stats interval, irrespective of stream count.
@@ -538,14 +602,7 @@ impl CameraTimeline {
             wall: self.clock.wall_now(),
         };
         if drift.correction(self.anchor(), sample) {
-            let horizon = drift.pre_roll.saturating_add(CORRECTION_MARGIN);
-            while drift
-                .corrections
-                .front()
-                .is_some_and(|first| sample.start.saturating_duration_since(*first) > horizon)
-            {
-                drift.corrections.pop_front();
-            }
+            drift.prune(sample.start);
             drift.corrections.push_back(sample.start);
             self.anchor.store(Arc::new(sample));
             drop(drift);
@@ -554,17 +611,6 @@ impl CameraTimeline {
                 "server wall clock moved; camera timeline re-anchored"
             );
         }
-    }
-
-    /// Count corrections in (previous, capture], including during pre-roll.
-    pub fn adjustments(&self, previous: Instant, capture: Instant) -> usize {
-        // Wait for a sample already in progress before the recording
-        // advances its capture high-water mark past that boundary.
-        let drift = self.drift.lock().unwrap_or_else(PoisonError::into_inner);
-        let end = drift.corrections.partition_point(|at| *at <= capture);
-        let start = drift.corrections.partition_point(|at| *at <= previous);
-        drop(drift);
-        end.saturating_sub(start)
     }
 
     /// Join the active set. A standby joins only when it takes over.
@@ -1749,8 +1795,9 @@ mod tests {
             sampled,
             resume: Mutex::new(paused),
         });
-        let camera = CameraTimeline::new(clock.clone());
-        let previous = clock.now();
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let reader = camera.reader();
+        assert_eq!(reader.advance(clock.now()), 0);
         let tick = clock.sleep(ms(1000));
         clock.clock.advance(ms(1000));
         tick.await;
@@ -1761,49 +1808,99 @@ mod tests {
             let capture = clock.now();
             let (ready, started) = mpsc::sync_channel(0);
             let (send, result) = mpsc::channel();
-            let timeline = &camera;
+            let cursor = &reader;
             scope.spawn(move || {
                 ready.send(()).unwrap();
-                send.send(timeline.adjustments(previous, capture)).unwrap();
+                send.send(cursor.advance(capture)).unwrap();
             });
             started.recv().unwrap();
             let early = result.recv_timeout(ms(50));
             resume.send(()).unwrap();
             assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
             assert_eq!(result.recv().unwrap(), 1);
-            assert_eq!(camera.adjustments(capture, capture + ms(10)), 0);
+            assert_eq!(reader.advance(capture + ms(10)), 0);
         });
     }
 
     #[test]
-    fn adjustment_history_bounds_storage_and_counts_only_crossed_boundaries() {
+    fn only_live_rings_pin_the_oldest_replayable_keyframe() {
+        use crate::source::TrackSet;
         let clock = Arc::new(FakeClock::default());
-        let camera = CameraTimeline::new(clock.clone());
+        let at = clock.now();
+        let camera = CameraTimeline::new(clock);
+        let set = TrackSet::new(crate::track::TrackLimits::default(), at);
+        let mut publisher = set.publisher();
+        let video = publisher.declare(
+            Kind::Video,
+            crate::codec::Codec::H264 {
+                profile_level_id: None,
+                sps: None,
+                pps: None,
+            },
+            90_000,
+        );
+        video.set_prerecord(Some(ms(30_000)));
+        camera.track_ring(&set);
+        assert!(video.publish_frame(crate::media::MediaFrame {
+            ts: crate::media::MediaTime::ZERO,
+            wallclock: at,
+            arrival: at,
+            keyframe: true,
+            discontinuity: false,
+            epoch: 0,
+            payload: bytes::Bytes::from_static(&[1]),
+        }));
+        camera.track_ring(&TrackSet::new(crate::track::TrackLimits::default(), at));
+        let peer = TrackSet::new(crate::track::TrackLimits::default(), at);
+        camera.track_ring(&peer);
+        let mut drift = camera.drift.lock().unwrap();
+        assert_eq!(drift.rings.len(), 2);
+        drift.corrections.push_back(at + ms(10_000));
+        drift.prune(at + ms(600_000));
+        assert_eq!(drift.corrections.len(), 1);
+        drop(drift);
+        video.set_prerecord(None);
+        let mut drift = camera.drift.lock().unwrap();
+        drift.prune(at + ms(600_000));
+        assert!(drift.corrections.is_empty());
+        drop(drift);
+    }
+
+    #[test]
+    fn snapshots_pin_history_until_consumed_or_dropped() {
+        let clock = Arc::new(FakeClock::default());
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
         let start = clock.now();
-        let old = WallAnchor {
-            start,
-            wall: clock.wall_now() - ms(5000),
-        };
-        // One stream buffers ten minutes. Another disables pre-roll.
-        camera.retain_pre_roll(600_000);
-        camera.retain_pre_roll(0);
-        for _ in 0..600 {
-            camera.anchor.store(Arc::new(old));
+        let reader = camera.reader();
+        let slow = camera.reader();
+        assert_eq!(camera.drift.lock().unwrap().readers.len(), 2);
+        let step = || {
+            camera.anchor.store(Arc::new(WallAnchor {
+                start: clock.now(),
+                wall: clock.wall_now() - ms(5000),
+            }));
             clock.advance(ms(1000));
             camera.sample_wall();
+        };
+        for _ in 0..600 {
+            step();
         }
-        assert_eq!(camera.adjustments(start, clock.now()), 600);
-        assert_eq!(camera.adjustments(start, start + ms(1000)), 1);
-        assert_eq!(camera.adjustments(start + ms(2000), start + ms(4000)), 2);
-        assert_eq!(camera.adjustments(clock.now(), start), 0);
-        // Retain the inclusive horizon. The next sample evicts only
-        // the first boundary, even after a long quiet interval.
-        for (elapsed, remaining) in [(CORRECTION_MARGIN + ms(1000), 1), (ms(1), 0)] {
-            camera.anchor.store(Arc::new(old));
-            clock.advance(elapsed);
-            camera.sample_wall();
-            assert_eq!(camera.adjustments(start, start + ms(1000)), remaining);
-            assert_eq!(camera.adjustments(start + ms(1000), start + ms(2000)), 1);
-        }
+        assert_eq!(reader.advance(start), 0);
+        assert_eq!(reader.advance(clock.now()), 600);
+        assert_eq!(reader.advance(start), 0);
+        assert_eq!(slow.advance(start), 0);
+        step();
+        assert_eq!(slow.advance(start + ms(2000)), 2);
+        step();
+        assert_eq!(camera.drift.lock().unwrap().corrections.len(), 600);
+        drop(slow);
+        step();
+        assert_eq!(camera.drift.lock().unwrap().corrections.len(), 3);
+        assert_eq!(reader.advance(clock.now()), 3);
+        drop(reader);
+        step();
+        assert_eq!(camera.drift.lock().unwrap().corrections.len(), 1);
+        let _fresh = camera.reader();
+        assert_eq!(camera.drift.lock().unwrap().readers.len(), 1);
     }
 }

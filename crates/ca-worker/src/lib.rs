@@ -1094,6 +1094,7 @@ impl Serving<'_> {
         if is_rtsp(spec) {
             self.timeline.attach(&source.mapper);
         }
+        self.timeline.track_ring(source.tracks.tracks());
         self.running = Some(source);
         self.connection = Some(spec.connection_id.clone());
         self.on_prerecord(spec.prerecord_ms);
@@ -1103,7 +1104,6 @@ impl Serving<'_> {
     /// `Prerecord`: the connection's window is `ms` now, on its tracks at
     /// once; nothing reconnects.
     fn on_prerecord(&mut self, ms: u32) {
-        self.timeline.retain_pre_roll(ms);
         self.prerecord = prerecord_window(ms);
         self.share.set_enabled(self.prerecord.is_some());
         tracing::debug!(window_ms = ms, "pre-record window received");

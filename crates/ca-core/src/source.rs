@@ -922,6 +922,11 @@ pub struct TrackSet {
 }
 
 impl TrackSet {
+    /// Earliest capture still eligible to start a video recording.
+    pub(crate) fn recording_floor(&self) -> Option<Instant> {
+        self.prerecord_shared.floor()
+    }
+
     /// An empty set whose tracks will enforce `limits` and time their
     /// activity from `origin` (the clock's reading at creation).
     pub fn new(limits: TrackLimits, origin: Instant) -> Arc<Self> {

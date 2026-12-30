@@ -18,8 +18,6 @@ exclude_globs = [
 exclude_re = [
     # Equal arrival instants have zero distance. Negating zero leaves the offset unchanged.
     "ca-core/src/clock_map.rs:.*replace < with <= in CameraTimeline::offset$",
-    # Equal captures cross no boundary in (previous, capture] and leave the high-water mark unchanged.
-    "ca-worker/src/recording.rs:.*replace > with >= in Recording::sample$",
     # Vec::resize to the current length changes neither contents nor capacity.
     "ca-ipc/src/channel.rs:.*replace < with <= in Receiver::recv$",
     # The LLVM profile path exists only under cfg(coverage). Neither replacement is
