@@ -164,12 +164,17 @@ UDP. They exercise the source without changing a contributor's camera.
   and end of the observation window, so it cannot tell us the exact time
   between the two IDRs. The observer only measures gaps. This test neither
   enforced the proposed 60-second limit nor exercised the reconnect policy.
-- **Recovery points.** Insert a recovery-point SEI with a recovery count
-  of four before every fifth non-IDR slice in a synthetic Annex B stream
-  with a 30-frame GOP. Each 16-second run saw six IDRs and 33 recovery-only
-  pictures. The source marked all 33 as keyframes. The observer excluded
-  them under decision 12. This checks signaling only. Actual periodic
-  intra refresh still needs testing on a camera that uses it.
+- **Recovery points.** Encode 12 seconds of Annex B video at 5 fps with
+  a 30-frame GOP. Insert a recovery-point SEI with a recovery count of four
+  before every fifth non-IDR slice. When remuxing to Matroska, use
+  `-bsf:v 'setts=pts=N/(5*TB):dts=N/(5*TB):duration=1/(5*TB)'` with stream
+  copy. FFprobe confirmed 60 packet timestamps spaced 200 ms apart.
+  Loop the file at real time and start observing about one second into
+  playback. Each 16-second run received 80 frames with two IDRs 30 frames
+  apart and 15 recovery-only pictures. Counts depend on when observation
+  starts. The source marked all 15 recovery-only pictures as keyframes.
+  The observer excluded them under decision 12. This checks signaling only.
+  Actual periodic intra refresh still needs testing on a camera that uses it.
 
 ## Contribute a camera result
 
