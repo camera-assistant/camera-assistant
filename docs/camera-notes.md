@@ -175,8 +175,8 @@ UDP. They exercise the source without changing a contributor's camera.
   two readers on the same path, one over TCP and one over UDP. Each
   16-second session received 80 frames with two IDRs 30 frames apart
   and 15 recovery-only pictures. Counts depend on when observation
-  starts. The source marked all 15 recovery-only pictures as keyframes.
-  The observer excluded them under decision 12. This checks signaling only.
+  starts. The observer reported 15 keyframe flag disagreements and
+  excluded recovery-only pictures under decision 12. This checks signaling only.
   Actual periodic intra refresh still needs testing on a camera that uses it.
 
 ### Replay the recovery-point clip
@@ -250,8 +250,20 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
 PY
 ```
 
-Check both JSON reports for `spacing_frames` of `[30]` and matching
-positive `recovery_only` and `flag_disagreements` counts in each session.
+The replay builds the current checkout. Record `git rev-parse HEAD` with
+each run. To reproduce the baseline, run this block at server commit
+`83ccdd60c44d85ecaf72914f37efecf07447c7a9` with its pinned tools.
+
+For each transport, first check that `keys` is at least two, `spacing_frames`
+is `[30]` and `recovery_only` is positive. Otherwise the run lacks the
+expected input. Then compare `flag_disagreements` with `recovery_only`.
+
+- At the baseline the counts match. The [H.264 assembler](https://github.com/camera-assistant/camera-assistant/blob/83ccdd60c44d85ecaf72914f37efecf07447c7a9/crates/ca-codec/src/h264/frame.rs#L296)
+  marks recovery points as keyframes, while the observer counts only IDRs.
+- A source implementing decision 12 should report zero disagreements on
+  this clip even though recovery points are present. The totals alone
+  cannot identify which pictures disagreed. Investigate unexpected counts
+  against the assembler and observer at the tested revision.
 
 ## Contribute a camera result
 
