@@ -641,7 +641,14 @@ impl CameraTimeline {
     fn offset(&self, own: &ClockMapper, state: &State, at: Instant) -> Option<i64> {
         let (ntp, local) = state.base?;
         let active = self.active.load();
-        if active.len() <= 1 {
+        // A dropped connection can leave a weak entry until the next attach.
+        // Only compare windows when a live peer actually participates.
+        let mut peers = active
+            .iter()
+            .filter(|entry| !std::ptr::eq(entry.as_ptr(), own))
+            .filter_map(std::sync::Weak::upgrade)
+            .peekable();
+        if peers.peek().is_none() {
             return state.offset;
         }
         let mut low = state.minimum(at)?;
@@ -650,13 +657,7 @@ impl CameraTimeline {
         // the earliest so a rise still costs at most MAX_SLEW per report.
         // Expiration alone must never move the shared capture time.
         let mut applied = state.offset?;
-        for entry in active.iter() {
-            if std::ptr::eq(entry.as_ptr(), own) {
-                continue;
-            }
-            let Some(peer) = entry.upgrade() else {
-                continue;
-            };
+        for peer in peers {
             let other = peer.state.load();
             let (sender, arrival) = other.base?;
             let distance = arrival.max(local).duration_since(arrival.min(local));
@@ -745,20 +746,18 @@ impl ClockMapper {
     /// otherwise the arrival itself, on the connection's shared base.
     pub fn map(&self, track: TrackId, rtp_ts: u32, arrival: Instant) -> Instant {
         let state = self.state.load();
-        self.offset(&state, track, arrival)
+        self.offset(&state, arrival)
             .and_then(|offset| state.capture_time(track, rtp_ts, offset))
             .unwrap_or(arrival)
     }
 
     /// Both frame mapping and reported health use the same eligibility test.
-    fn offset(&self, state: &State, track: TrackId, at: Instant) -> Option<i64> {
+    /// A track keeps its fit until reset. The comparison window applies
+    /// to connections so sparse video stays aligned with reporting audio.
+    fn offset(&self, state: &State, at: Instant) -> Option<i64> {
         let Some(camera) = self.camera.get() else {
             return state.offset;
         };
-        let latest = state.tracks.get(&track)?.reports.last()?;
-        if at.saturating_duration_since(latest.arrival) > FIT_WINDOW {
-            return None;
-        }
         camera.offset(self, state, at)
     }
 
@@ -772,7 +771,7 @@ impl ClockMapper {
             && self
                 .camera
                 .get()
-                .is_none_or(|camera| self.offset(&state, track, camera.clock.now()).is_some());
+                .is_none_or(|camera| self.offset(&state, camera.clock.now()).is_some());
         if synced {
             SyncMode::SenderReports
         } else {
@@ -1574,6 +1573,36 @@ mod tests {
         }
         let withdrawn_at = withdrawn_at.expect("audio withdrawn");
         assert!((20..40).contains(&withdrawn_at), "after {withdrawn_at} s");
+    }
+
+    #[test]
+    fn rfc3550_6_4_1_sparse_video_keeps_its_fit_across_comparison_windows() {
+        let clock = Arc::new(FakeClock::default());
+        let at = clock.now();
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let main = Arc::new(ClockMapper::new());
+        camera.attach(&main);
+        main.ingest(sr(V0, 90_000, 0, 0, at));
+        clock.advance(ms(31_000));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        assert_eq!(main.map(V0, 2_700_000, clock.now()), at + ms(30_000));
+        assert_eq!(main.mode(A0), SyncMode::Arrival);
+        camera.attach(&Arc::new(ClockMapper::new()));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+
+        // Both connections report, but the main's recent report is audio.
+        let sub = Arc::new(ClockMapper::new());
+        camera.attach(&sub);
+        main.ingest(sr(A0, 48_000, 31_000, 0, clock.now()));
+        sub.ingest(sr(V0, 90_000, 31_000, 0, clock.now()));
+        clock.advance(ms(100));
+        for (track, timestamp) in [(V0, 2_790_000), (A0, 0)] {
+            assert_eq!(main.mode(track), SyncMode::SenderReports);
+            assert_eq!(main.map(track, timestamp, clock.now()), at + ms(31_000));
+        }
+        main.reset();
+        assert_eq!(main.mode(V0), SyncMode::Arrival);
+        assert_eq!(main.mode(A0), SyncMode::Arrival);
     }
 
     #[test]

@@ -151,9 +151,10 @@ RTSP connection, using a 30-second window. When the spread is at most
 100 ms it uses the earliest of the connections’ applied offsets. Each
 offset drops immediately and rises by at most 5 ms per accepted report.
 Expiring a minimum alone does not advance capture times while the streams
-remain synchronized. Missing, stale or disagreeing connection
-reports cause arrival timing. A track also needs its own fresh report to
-use sender timing. Check `tracks[].sync` for `arrival` or `sender_reports`.
+remain synchronized. When comparing multiple connections, missing, stale
+or disagreeing connection reports cause arrival timing. A track keeps its
+fit until reset, even when only the other track reports during the
+comparison window. Check `tracks[].sync` for `arrival` or `sender_reports`.
 
 The camera keeps one server wall-clock anchor across reconnects. The
 worker samples it once per second and resets it on a step of at least
@@ -162,8 +163,19 @@ direction. Recordings report a zero-duration `clock_adjustment` gap when
 video crosses the change, including during pre-roll. Media duration stays
 on the monotonic timeline. The worker retains corrections while a ring can
 replay an earlier keyframe or a recording can still cross them, even if
-the GOP outlasts the configured window. The recording API sends at most 256 individual gap
-events and counts later gaps in the closing report.
+the GOP outlasts the configured window.
+
+The recording API reports the first 256 gaps individually. Both missing
+media and clock corrections count toward that limit and `closed.gaps`.
+A nonzero count alone does not establish footage loss. Check the reason
+even for equal endpoints. The event carries neither the size nor the
+direction of a correction, so consumers cannot reconstruct wall time
+from these events alone.
+
+If frames keep arriving but recording ends with `source_not_live`, check
+whether a usable keyframe arrived before the start timeout. A camera
+sending only recovery points cannot start a recording. In the observer
+output compare `frames`, `keys` and `recovery_only` over the same window.
 
 ## Sample results
 
