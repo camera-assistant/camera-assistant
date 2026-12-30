@@ -20,7 +20,7 @@ use serde_json::json;
 
 /// Observe video in arrival order. Ignore the partial first GOP and report
 /// only completed groups. Include both edges of the window in silence limits.
-async fn observe(harness: &Harness, seconds: u64) -> Result<(), &'static str> {
+async fn observe(harness: &mut Harness, seconds: u64) -> Result<(), &'static str> {
     let tracks = harness.tracks.tracks();
     let video = tracks
         .iter()
@@ -50,6 +50,14 @@ async fn observe(harness: &Harness, seconds: u64) -> Result<(), &'static str> {
     tokio::pin!(window);
     loop {
         tokio::select! {
+            // The harness holds tracks across source exit. Only the source
+            // owns the clock sender, so draining reports also detects its
+            // exit, even for a camera that never sends a sender report.
+            report = harness.reports.recv() => {
+                if report.is_none() {
+                    return Err("source_ended");
+                }
+            }
             () = &mut window => break,
             frame = pictures.recv() => {
                 let frame = frame.map_err(|_| "video closed or lagged")?;
@@ -204,7 +212,7 @@ async fn main() -> Result<(), &'static str> {
     if !harness.wait_ready().await {
         return Err(harness.finish().await.code());
     }
-    let result = observe(&harness, seconds).await;
+    let result = observe(&mut harness, seconds).await;
     harness.cancel();
     let exit = harness.finish().await;
     if !matches!(exit, ca_core::source::SourceError::Ended(_)) {
@@ -222,6 +230,30 @@ mod tests {
     )]
 
     use super::*;
+
+    #[tokio::test]
+    async fn camera_hangup_does_not_count_as_silence_after_play() {
+        let camera = ca_testing::FakeCamera::start(
+            ca_testing::CameraConfig {
+                packets_before_close: Some(8),
+                ..Default::default()
+            },
+            Arc::new(SystemClock),
+        )
+        .await
+        .unwrap();
+        let url = SourceUrl::parse(&camera.url()).unwrap();
+        let source = RtspFactory.validate(&url, &json!({})).unwrap();
+        let peer = ResolvedPeer {
+            host: url.host().to_owned(),
+            addrs: vec![camera.addr()],
+        };
+        let mut harness = Harness::start(source.as_ref(), peer, Arc::new(SystemClock));
+        assert!(harness.wait_ready().await);
+        assert_eq!(observe(&mut harness, 4).await, Err("source_ended"));
+        assert_eq!(harness.finish().await.code(), "source_ended");
+        camera.stop().await;
+    }
 
     #[test]
     fn recovery_without_idr_is_not_a_cut_h264_d_2_7() {
