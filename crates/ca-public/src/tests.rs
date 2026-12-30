@@ -858,6 +858,32 @@ fn configured_services() -> Services {
 }
 
 #[tokio::test]
+async fn reference_session_matches_the_public_socket() {
+    let mut frames: [Value; 8] =
+        serde_json::from_str(include_str!("../tests/session.json")).unwrap();
+    let s = configured_services();
+    frames[0]["server_id"] = s.info.server_id.clone().into();
+    assert_eq!(frames[1]["args"]["password"], "<your password>");
+    frames[1]["args"]["password"] = "test-password".into();
+    let mut ws = connect(s.clone()).await;
+    assert_eq!(read(&mut ws).await, frames[0]);
+    for [request, reply] in frames[1..7].as_chunks::<2>().0 {
+        ws.send(Frame::text(request.to_string())).await.unwrap();
+        assert_eq!(&read(&mut ws).await, reply);
+    }
+    s.health.publish(
+        vec![HealthItem {
+            key: "server.version".into(),
+            state: HealthState::Ok,
+            message: s.info.server_version,
+            numbers: Default::default(),
+        }],
+        None,
+    );
+    assert_eq!(read(&mut ws).await, frames[7]);
+}
+
+#[tokio::test]
 async fn empty_accounts_allow_setup_and_skip_the_password_queue() {
     for users in [Value::Null, json!({})] {
         let (dir, store) = account_store(users);
