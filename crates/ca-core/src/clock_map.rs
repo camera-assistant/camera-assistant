@@ -455,6 +455,8 @@ impl WallAnchor {
 struct Drift {
     /// Sign and length of the current run, reset by a good sample.
     streak: i8,
+    /// Ordered recording boundaries protected from sample time through publication.
+    corrections: Vec<Instant>,
 }
 
 impl Drift {
@@ -490,8 +492,6 @@ const CORRECTION_HISTORY: usize = 512;
 pub struct CameraTimeline {
     /// Shared across all source resets.
     anchor: ArcSwap<WallAnchor>,
-    /// Monotonic boundaries for recordings reading buffered frames.
-    corrections: ArcSwap<Vec<Instant>>,
     /// Only the main channel samples drift, never the attached sources.
     drift: Mutex<Drift>,
     /// Clock used to expire reports even when no new reports arrive.
@@ -511,7 +511,6 @@ impl CameraTimeline {
             clock,
             active: ArcSwap::default(),
             anchor: ArcSwap::from_pointee(anchor),
-            corrections: ArcSwap::default(),
             drift: Mutex::default(),
         }
     }
@@ -529,26 +528,28 @@ impl CameraTimeline {
             wall: self.clock.wall_now(),
         };
         if drift.correction(self.anchor(), sample) {
+            if drift.corrections.len() == CORRECTION_HISTORY {
+                drift.corrections.remove(0);
+            }
+            drift.corrections.push(sample.start);
+            self.anchor.store(Arc::new(sample));
+            drop(drift);
             tracing::warn!(
                 reason = "clock_adjustment",
                 "server wall clock moved; camera timeline re-anchored"
             );
-            let mut changes = self.corrections.load().as_ref().clone();
-            if changes.len() == CORRECTION_HISTORY {
-                changes.remove(0);
-            }
-            changes.push(sample.start);
-            self.corrections.store(Arc::new(changes));
-            self.anchor.store(Arc::new(sample));
         }
     }
 
     /// Count corrections in (previous, capture], including during pre-roll.
     pub fn adjustments(&self, previous: Instant, capture: Instant) -> usize {
-        let changes = self.corrections.load();
-        changes
-            .partition_point(|at| *at <= capture)
-            .saturating_sub(changes.partition_point(|at| *at <= previous))
+        // Wait for a sample already in progress before the recording
+        // advances its capture high-water mark past that boundary.
+        let drift = self.drift.lock().unwrap_or_else(PoisonError::into_inner);
+        let end = drift.corrections.partition_point(|at| *at <= capture);
+        let start = drift.corrections.partition_point(|at| *at <= previous);
+        drop(drift);
+        end.saturating_sub(start)
     }
 
     /// Join the active set. A standby joins only when it takes over.
@@ -1653,6 +1654,71 @@ mod tests {
         assert_eq!(camera.anchor().start, clock.now());
         assert_eq!(camera.anchor().project(clock.now()), Some(clock.wall_now()));
         assert_eq!(old.project(clock.now()), Some(clock.wall_now() - ms(5000)));
+    }
+
+    #[tokio::test]
+    async fn recording_waits_for_a_sample_taken_before_its_capture() {
+        use std::sync::{Barrier, mpsc};
+
+        #[derive(Debug)]
+        struct PausedClock {
+            clock: FakeClock,
+            start: Instant,
+            sampled: Barrier,
+            resume: Barrier,
+        }
+
+        impl crate::clock::Clock for PausedClock {
+            fn now(&self) -> Instant {
+                self.clock.now()
+            }
+
+            fn wall_now(&self) -> std::time::SystemTime {
+                let wall = self.clock.wall_now();
+                if self.now() == self.start {
+                    return wall;
+                }
+                self.sampled.wait();
+                self.resume.wait();
+                wall + ms(5000)
+            }
+
+            fn sleep(&self, duration: Duration) -> crate::task::BoxFuture<'static, ()> {
+                self.clock.sleep(duration)
+            }
+        }
+
+        let clock = FakeClock::default();
+        let clock = Arc::new(PausedClock {
+            start: clock.now(),
+            clock,
+            sampled: Barrier::new(2),
+            resume: Barrier::new(2),
+        });
+        let camera = CameraTimeline::new(clock.clone());
+        let previous = clock.now();
+        let tick = clock.sleep(ms(1000));
+        clock.clock.advance(ms(1000));
+        tick.await;
+        std::thread::scope(|scope| {
+            scope.spawn(|| camera.sample_wall());
+            clock.sampled.wait();
+            clock.clock.advance(ms(10));
+            let capture = clock.now();
+            let (ready, started) = mpsc::sync_channel(0);
+            let (send, result) = mpsc::channel();
+            let timeline = &camera;
+            scope.spawn(move || {
+                ready.send(()).unwrap();
+                send.send(timeline.adjustments(previous, capture)).unwrap();
+            });
+            started.recv().unwrap();
+            let early = result.recv_timeout(ms(50));
+            clock.resume.wait();
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(result.recv().unwrap(), 1);
+            assert_eq!(camera.adjustments(capture, capture + ms(10)), 0);
+        });
     }
 
     #[test]
