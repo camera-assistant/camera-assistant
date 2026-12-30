@@ -2,7 +2,36 @@
 
 [RTSP ingest and the ring, step 2](https://github.com/camera-assistant/backlog/blob/main/docs/plans/rtsp-ingest-and-ring.md#steps)
 tracks compatibility in [issue 37](https://github.com/camera-assistant/backlog/issues/37).
-**Real cameras are pending.** No contributor device was available for this run.
+Two cameras were tested on 2026-12-30 with the observer at `fe5d862`.
+Model, firmware and the availability of a fixed keyframe setting remain
+unconfirmed for both. Neither camera was tested over RTSPS.
+
+## Real cameras
+
+**A · Reolink.** The configured RTSP substream returned `source_unreachable`
+over TCP. UDP also needs the RTSP control connection, so it was left untested.
+The configured main stream uses another protocol. No frames were available
+to assess the limits, refresh mode or need for a bridge. Confirm reachability
+before drawing a compatibility conclusion.
+
+**B · EvoStream server.** The camera manufacturer is unconfirmed. Both streams
+delivered H.264 and AAC-LC directly. Each row is one independent session.
+The main stream was 1920×1080 and the substream was 1024×576.
+
+| Role | Transport | Seconds | Video / audio frames | IDRs | Frames per GOP | Largest video GOP (bytes) | Longest video gap (ms) | Longest IDR gap (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Main | TCP | 180 | 5,474 / 8,436 | 36 | 152 | 544,532 | 134 | 5,020 |
+| Main | UDP | 30 | 914 / 1,408 | 6 | 152 | 526,076 | 116 | 5,002 |
+| Sub | TCP | 180 | 2,774 / 8,436 | 36 | 77 | 759,807 | 161 | 5,018 |
+| Sub | UDP | 30 | 461 / 1,408 | 6 | 77 | 457,127 | 131 | 5,016 |
+
+Camera B needed no bridge. All four runs stayed below the 5-second video
+stall limit and 8 MiB video GOP threshold. The longest wait between IDRs
+was 5.020 seconds. The TCP windows exceeded the proposed 60-second timeout
+without triggering that condition. The UDP windows were shorter than the
+timeout. No run showed an SPS or PPS change, a recovery-only picture or a
+keyframe flag disagreement. Cameras that change PPS or use periodic intra
+refresh still need testing.
 
 ## Sample results
 
@@ -22,8 +51,7 @@ TCP then UDP. Windows lasted 9 seconds, or 23 seconds for the long GOP.
 | resize | H.264 / none | 45 / 45 | 0 / 0 | 5 | 28,139 | 241 / 242 | 1,041 / 1,042 |
 
 Both resize sessions carried four SPS changes between 160×96 and 320×192.
-The PPS stayed constant. Changed PPS and periodic intra refresh still need
-camera evidence. Every sample's source flags agreed with IDR/IRAP inspection.
+The PPS stayed constant. Every sample's source flags agreed with IDR/IRAP inspection.
 The H.264 and H.265 codec tests for recovery points demonstrate a known
 exception. The existing source marks a recovery point alone as a keyframe.
 Decision 12 excludes it, and step 3 covers that change.
