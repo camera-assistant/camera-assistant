@@ -184,7 +184,13 @@ async fn own(
         .map_or(shared.shutdown_budget, |deadline| {
             deadline.saturating_duration_since(worker.clock.now())
         });
-    let _status = worker.stop(budget).await;
+    let (status, killed) = worker.stop_with_cause(budget).await;
+    // Private sockets can report EOF before the process control socket.
+    // Losing every lease then looks like ordinary idle shutdown until reap.
+    if !failed && !killed && !status.success() && shutdown.borrow().is_none() {
+        tracing::warn!(%status, "camera worker failed after its last stream disconnected");
+        shared.count_crash(Some(&id));
+    }
 }
 
 /// Run the inherited channel until demand ends or the process fails.

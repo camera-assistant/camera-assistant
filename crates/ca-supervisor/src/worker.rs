@@ -1108,7 +1108,14 @@ impl Worker {
     /// write's own deadline ([`CONTROL_WRITE_DEADLINE`]) runs out,
     /// whichever comes first, and one whose channel was given up on gets no
     /// message at all.
-    pub async fn stop(mut self, budget: Duration) -> ExitStatus {
+    pub async fn stop(self, budget: Duration) -> ExitStatus {
+        self.stop_with_cause(budget).await.0
+    }
+
+    /// Return the exit status and whether supervision initiated a kill.
+    /// Stream leases can disappear before the process exit becomes observable.
+    async fn stop_with_cause(mut self, budget: Duration) -> (ExitStatus, bool) {
+        use std::os::unix::process::ExitStatusExt as _;
         let deadline_ms = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
         let pid = self.pid;
         let over = self.clock.sleep(budget);
@@ -1126,6 +1133,7 @@ impl Worker {
             () = over => {
                 if let Lifetime::Process(child) = &mut self.child {
                     tracing::warn!(pid = self.pid, budget_ms = deadline_ms, "worker missed the shutdown budget; killing");
+                    self.killed = true;
                     let _already_gone = child.start_kill();
                     child.wait().await
                 } else {
@@ -1135,11 +1143,16 @@ impl Worker {
             }
         };
         self.reader.abort();
-        match status {
+        let exit = match status {
             Ok(status) => {
                 match self.child {
                     Lifetime::Process(_) => {
-                        tracing::info!(pid = self.pid, code = status.code(), "worker exited");
+                        tracing::info!(
+                            pid = self.pid,
+                            code = status.code(),
+                            signal = status.signal(),
+                            "worker exited"
+                        );
                     }
                     Lifetime::Stream(_) => tracing::info!(pid, "camera source channel retired"),
                 }
@@ -1149,7 +1162,8 @@ impl Worker {
                 tracing::error!(pid = self.pid, error = %err, "worker exit could not be observed");
                 ExitStatus::default()
             }
-        }
+        };
+        (exit, self.killed)
     }
 }
 
