@@ -8,7 +8,25 @@ fixed keyframe setting and RTSPS support remain unconfirmed.
 
 ## Real cameras
 
-**A · Direct Reolink substream (contributor identification).** The saved
+### A · Reolink (identified by the contributor)
+
+**Main stream.** The observer at `be58348` received 2560×1920 H.264 video
+and AAC-LC audio directly over both transports. A separate TCP client
+decoded a frame at the same resolution. Each row covers one session.
+
+| Transport | Seconds | Video / audio frames | IDRs | Largest complete GOP (bytes) | Unfinished GOP (bytes) | Longest video gap (ms) | Longest IDR gap (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TCP | 180 | 3,584 / 2,798 | 90 | 1,085,376 | 696,346 | 893 | 2,266 |
+| UDP | 30 | 600 / 469 | 15 | 1,069,131 | 1,045,388 | 234 | 2,095 |
+
+Both sessions delivered about 20 fps with 40 frames between IDRs (about
+2 seconds). Neither reached the 5-second stall limit. The 180-second TCP
+run stayed below the proposed 60-second keyframe timeout. The UDP run
+was shorter than that timeout. All observed video groups stayed below
+8 MiB. Neither run showed an SPS or PPS change, recovery-only picture,
+keyframe flag disagreement or playback error. No bridge was needed.
+
+**Substream over TCP.** The saved
 host was unreachable. With the corrected host and the same credentials, port
 and path, TCP authentication succeeded. The 180-second observation received
 370 H.264 frames at 640×480 and 188 AAC-LC frames.
@@ -34,7 +52,7 @@ after startup. No host suspension was detected. The original interruption
 remains unexplained and gives no basis for changing the 60-second limit or
 adding a bridge.
 
-**Reolink UDP.** The initial attempt returned `source_timeout`. That code
+**Substream over UDP.** The initial attempt returned `source_timeout`. That code
 alone cannot distinguish a control request timeout from a 10-second wait
 for the first RTP packet after PLAY. Two 30-second diagnostic runs on the
 same substream and network completed without TCP media fallback.
@@ -51,7 +69,9 @@ no sequence loss, reordering or duplicates. An independent UDP-only FFmpeg
 run received 701 demuxed packets in 30 seconds. These results rule out a
 persistent block during testing. The original timeout remains unexplained.
 
-**B · Separate RTSP endpoint.** The main stream the contributor supplied
+### B · Separate RTSP endpoint
+
+The main stream the contributor supplied
 earlier matched this entry's host, port and path. Its server identifies
 itself as EvoStream. The two endpoints have different hosts. Whether they
 serve the same physical camera is unverified. The following results apply
