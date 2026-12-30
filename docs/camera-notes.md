@@ -2,21 +2,28 @@
 
 [RTSP ingest and the ring, step 2](https://github.com/camera-assistant/backlog/blob/main/docs/plans/rtsp-ingest-and-ring.md#steps)
 tracks compatibility in [issue 37](https://github.com/camera-assistant/backlog/issues/37).
-Two cameras were tested on 2026-12-30 with the observer at `fe5d862`.
-Model, firmware and the availability of a fixed keyframe setting remain
-unconfirmed for both. Neither camera was tested over RTSPS.
+The observer at `fe5d862` tested two saved configurations on 2026-12-30.
+Only one endpoint delivered media. Model, firmware, the availability of a
+fixed keyframe setting and RTSPS support remain unconfirmed.
 
 ## Real cameras
 
-**A · Reolink.** The configured RTSP substream returned `source_unreachable`
-over TCP. UDP also needs the RTSP control connection, so it was left untested.
-The configured main stream uses another protocol. No frames were available
-to assess the limits, refresh mode or need for a bridge. Confirm reachability
-before drawing a compatibility conclusion.
+**A · Unreachable configuration.** The configured RTSP substream returned
+`source_unreachable` over TCP. Both the substream and the HTTP-FLV main
+stream failed with `EHOSTUNREACH` before negotiation. This entry points to a
+different host from the contributor's confirmed main stream. Its device
+identity is unknown. No compatibility conclusion is possible.
 
-**B · EvoStream server.** The camera manufacturer is unconfirmed. Both streams
-delivered H.264 and AAC-LC directly. Each row is one independent session.
-The main stream was 1920×1080 and the substream was 1024×576.
+**B · Reolink (contributor identification).** The supplied main stream matched
+this entry's host, port and path. Its distinct substream on the same endpoint
+also returned RTSP 200 with video in the session description. The server
+identifies itself as EvoStream. Both streams delivered H.264 and AAC-LC
+directly. Each row is one independent session.
+The main stream was 1920×1080 and the direct substream was 1024×576.
+The substream rows cover only the direct camera feed. The contributor uses
+a separate Frigate relay for the low-quality stream. Both test containers
+resolved the relay host but timed out connecting to its RTSP port. Playback
+through the relay remains unverified.
 
 | Role | Transport | Seconds | Video / audio frames | IDRs | Frames per GOP | Largest video GOP (bytes) | Longest video gap (ms) | Longest IDR gap (ms) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -25,7 +32,7 @@ The main stream was 1920×1080 and the substream was 1024×576.
 | Sub | TCP | 180 | 2,774 / 8,436 | 36 | 77 | 759,807 | 161 | 5,018 |
 | Sub | UDP | 30 | 461 / 1,408 | 6 | 77 | 457,127 | 131 | 5,016 |
 
-Camera B needed no bridge. All four runs stayed below the 5-second video
+Camera B needed no bridge for direct playback. All four runs stayed below the 5-second video
 stall limit and 8 MiB video GOP threshold. The longest wait between IDRs
 was 5.020 seconds. The TCP windows exceeded the proposed 60-second timeout
 without triggering that condition. The UDP windows were shorter than the
