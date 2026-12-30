@@ -8,17 +8,18 @@ fixed keyframe setting and RTSPS support remain unconfirmed.
 
 ## Real cameras
 
-**A · Unreachable configuration.** The configured RTSP substream returned
-`source_unreachable` over TCP. Both the substream and the HTTP-FLV main
-stream failed with `EHOSTUNREACH` before negotiation. This entry points to a
-different host from the contributor's confirmed main stream. Its device
-identity is unknown. No compatibility conclusion is possible.
+**A · Direct Reolink substream (contributor identification).** The supplied
+host, port and path matched the saved substream. The observer returned
+`source_unreachable`. Both test containers reproduced `EHOSTUNREACH` on TCP
+before RTSP negotiation. The saved HTTP-FLV main stream on this host also
+failed to connect. No frames were available to assess compatibility.
 
-**B · Reolink (contributor identification).** The supplied main stream matched
-this entry's host, port and path. Its distinct substream on the same endpoint
-also returned RTSP 200 with video in the session description. The server
-identifies itself as EvoStream. Both streams delivered H.264 and AAC-LC
-directly. Each row is one independent session.
+**B · Separate RTSP endpoint.** The main stream the contributor supplied
+earlier matched this entry's host, port and path. Its server identifies
+itself as EvoStream. The two endpoints have different hosts. Whether they
+serve the same physical camera is unverified. The following results apply
+only to B's main stream and its own substream. Both delivered H.264 and
+AAC-LC directly. Each row is one independent session.
 The main stream was 1920×1080 and the direct substream was 1024×576.
 The substream rows cover only the direct camera feed. The contributor uses
 a separate Frigate relay for the low-quality stream. Both test containers
@@ -32,7 +33,7 @@ through the relay remains unverified.
 | Sub | TCP | 180 | 2,774 / 8,436 | 36 | 77 | 759,807 | 161 | 5,018 |
 | Sub | UDP | 30 | 461 / 1,408 | 6 | 77 | 457,127 | 131 | 5,016 |
 
-Camera B needed no bridge for direct playback. All four runs stayed below the 5-second video
+Endpoint B needed no bridge for direct playback. All four runs stayed below the 5-second video
 stall limit and 8 MiB video GOP threshold. The longest wait between IDRs
 was 5.020 seconds. The TCP windows exceeded the proposed 60-second timeout
 without triggering that condition. The UDP windows were shorter than the
