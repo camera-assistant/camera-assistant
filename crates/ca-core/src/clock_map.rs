@@ -1695,14 +1695,14 @@ mod tests {
 
     #[tokio::test]
     async fn recording_waits_for_a_sample_taken_before_its_capture() {
-        use std::sync::{Barrier, mpsc};
+        use std::sync::mpsc;
 
         #[derive(Debug)]
         struct PausedClock {
             clock: FakeClock,
             start: Instant,
-            sampled: Barrier,
-            resume: Barrier,
+            sampled: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
         }
 
         impl crate::clock::Clock for PausedClock {
@@ -1715,8 +1715,8 @@ mod tests {
                 if self.now() == self.start {
                     return wall;
                 }
-                self.sampled.wait();
-                self.resume.wait();
+                self.sampled.send(()).unwrap();
+                self.resume.lock().unwrap().recv_timeout(ms(5000)).unwrap();
                 wall + ms(5000)
             }
 
@@ -1726,11 +1726,13 @@ mod tests {
         }
 
         let clock = FakeClock::default();
+        let (sampled, boundary) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
         let clock = Arc::new(PausedClock {
             start: clock.now(),
             clock,
-            sampled: Barrier::new(2),
-            resume: Barrier::new(2),
+            sampled,
+            resume: Mutex::new(paused),
         });
         let camera = CameraTimeline::new(clock.clone());
         let previous = clock.now();
@@ -1739,7 +1741,7 @@ mod tests {
         tick.await;
         std::thread::scope(|scope| {
             scope.spawn(|| camera.sample_wall());
-            clock.sampled.wait();
+            boundary.recv_timeout(ms(2000)).unwrap();
             clock.clock.advance(ms(10));
             let capture = clock.now();
             let (ready, started) = mpsc::sync_channel(0);
@@ -1751,7 +1753,7 @@ mod tests {
             });
             started.recv().unwrap();
             let early = result.recv_timeout(ms(50));
-            clock.resume.wait();
+            resume.send(()).unwrap();
             assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
             assert_eq!(result.recv().unwrap(), 1);
             assert_eq!(camera.adjustments(capture, capture + ms(10)), 0);
