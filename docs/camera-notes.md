@@ -189,14 +189,14 @@ The one-second offset after readiness sets the approximate join time.
 
 ```bash
 mise exec -- python3 -B - <<'PY'
-import itertools, re, socket, subprocess, sys, tempfile, time
-from concurrent.futures import ThreadPoolExecutor
+import itertools, re, signal, socket, subprocess, sys, tempfile, time
 from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, "tests/rtsp")
 from serve import BIN, CONFIG, build_observer, stop, url, wait_ready
 
+signal.signal(signal.SIGTERM, signal.default_int_handler)
 observer = build_observer()
 ffmpeg = [BIN / "ffmpeg", "-nostdin", "-v", "error"]
 with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -235,13 +235,18 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
     wait_ready([server, publisher], {clip.stem})
     time.sleep(1)
 
-    def read(transport):
-        return subprocess.check_output([observer, transport, "16"],
-                                       input=url(clip), text=True, timeout=41)
-
-    with ThreadPoolExecutor(2) as pool:
-        for transport, report in zip(("tcp", "udp"), pool.map(read, ("tcp", "udp"))):
-            print(transport, report.strip())
+    readers = {}
+    for transport in ("tcp", "udp"):
+        reader = subprocess.Popen([observer, transport, "16"], text=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        stack.callback(stop, reader)
+        reader.stdin.write(url(clip))
+        reader.stdin.close()
+        readers[transport] = reader
+    for transport, reader in readers.items():
+        if reader.wait(timeout=41):
+            raise RuntimeError(f"{transport} observer failed")
+        print(transport, reader.stdout.read().strip())
 PY
 ```
 
