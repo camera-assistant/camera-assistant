@@ -143,13 +143,23 @@ async fn anonymous_clients_only_get_server_info() {
         "subscribe_events",
         "health/get",
         "logs/get",
+        "logs/set_level",
         "auth/tokens_list",
         "auth/login",
     ] {
         let mut client = connect(services(None)).await;
         read(&mut client).await;
         assert_eq!(
-            call(&mut client, command, json!({})).await["error_code"],
+            call(
+                &mut client,
+                command,
+                if command == "logs/set_level" {
+                    json!({"level":"debug"})
+                } else {
+                    json!({})
+                }
+            )
+            .await["error_code"],
             "unauthorized"
         );
     }
@@ -249,10 +259,13 @@ fn log_buffer_limits_and_redacts_dynamic_text_and_fields() {
         for _ in 0..300 {
             tracing::info!(password = "sentinel", "rtsp://reader:sentinel@cam/");
         }
-        tracing::warn!(
+        let _camera = tracing::info_span!(
+            "camera",
             camera_id = "0123456789abcdef0123456789abcdef",
-            "camera registry changed"
-        );
+            password = "sentinel"
+        )
+        .entered();
+        tracing::warn!("camera registry changed");
     });
     tracing::subscriber::with_default(
         tracing_subscriber::registry().with(Logs).with(operator),
@@ -1079,4 +1092,23 @@ async fn queued_camera_events_get_a_turn_before_pending_health() {
         .unwrap();
     assert_eq!(read(&mut ws).await["event"], "camera_added");
     assert_eq!(read(&mut ws).await["event"], "health_changed");
+}
+
+#[test]
+fn log_policy_rejects_unknown_parts_and_free_form_filters() {
+    for args in [
+        json!({"level":"ca_server=trace"}),
+        json!({"level":"warn","overrides":{"main":"info"}}),
+    ] {
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"command":"logs/set_level","message_id":"1","args":args})
+            )
+            .is_err()
+        );
+    }
+    let args: LogOverrides =
+        serde_json::from_value(json!({"worker":"trace","core":"error"})).unwrap();
+    assert_eq!(args.encode(LogLevel::Warn), 194);
+    assert_eq!(LogOverrides::default().encode(LogLevel::Info), 130);
 }

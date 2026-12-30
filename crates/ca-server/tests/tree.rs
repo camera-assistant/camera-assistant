@@ -510,6 +510,106 @@ mod health {
         response
     }
 
+    async fn login(address: &str) -> Client {
+        let mut upgrade = format!("ws://{address}/ws").into_client_request().unwrap();
+        upgrade
+            .headers_mut()
+            .insert("origin", "https://ha.example".parse().unwrap());
+        upgrade
+            .headers_mut()
+            .insert("x-remote-user-id", "test-user".parse().unwrap());
+        let (mut ws, _) =
+            tokio_tungstenite::client_async(upgrade, TcpStream::connect(address).await.unwrap())
+                .await
+                .unwrap();
+        ws.next().await.unwrap().unwrap();
+        call(&mut ws, "auth/login", json!({})).await;
+        ws
+    }
+
+    #[cfg(feature = "source-fake")]
+    #[tokio::test]
+    async fn camera_logs_follow_the_runtime_policy_across_core_restarts() {
+        let dir = socket_dir("log-control");
+        let socket = dir.join("control.sock");
+        let mut daemon = Daemon::start(
+            &[
+                "--socket",
+                socket.to_str().unwrap(),
+                "--api-listen",
+                "127.0.0.1:0",
+                "--ingress-peer",
+                "127.0.0.1",
+                "--ingress-origin",
+                "https://ha.example",
+                "--webrtc-udp-listen",
+                "127.0.0.1:0",
+                "--webrtc-tcp-listen",
+                "off",
+            ],
+            &[],
+        );
+        let address = json(&daemon.first("public API listening"))["address"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let core = super::tests::child_pid(&daemon.first("core services ready"));
+        daemon.first("supervisor ready");
+        let mut ws = login(&address).await;
+        call(
+            &mut ws,
+            "logs/set_level",
+            json!({"level":"debug","overrides":{"worker":"off"}}),
+        )
+        .await;
+        daemon.wait_for("log level changed");
+        kill_process(core, Signal::KILL).unwrap();
+        let address = json(&daemon.wait_for("public API listening"))["address"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut ws = login(&address).await;
+        let id = "0123456789abcdef0123456789abcdef";
+        let put = json!({"type":"stream/put","stream_id":"main","camera_id":format!("{id}.{id}"),"preload":true,"sources":[{"protocol":"fake","url":"fake://127.0.0.1/main"}]});
+        let output = super::common::ca_server()
+            .args(["ctl", "--socket"])
+            .arg(socket)
+            .args(["--compact", "raw", &put.to_string()])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        daemon.wait_for("worker ready");
+        assert!(
+            !daemon
+                .startup_logs()
+                .iter()
+                .any(|line| line.contains("worker starting"))
+        );
+        call(&mut ws, "logs/set_level", json!({"level":"info"})).await;
+        let check = async {
+            loop {
+                let lines = call(&mut ws, "logs/get", json!({})).await;
+                let has = |msg: &str| {
+                    lines
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|line| line["message"] == msg && line["camera_id"] == id)
+                };
+                if has("camera worker started") && has("log level changed") {
+                    break;
+                }
+                SystemClock.sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            () = check => {},
+            () = SystemClock.sleep(Duration::from_secs(6)) => panic!("camera logs did not reach core"),
+        }
+        drop(ws);
+        assert_eq!(daemon.terminate().0, Some(0));
+    }
+
     async fn supervisor(ws: &mut Client, state: &str) -> Value {
         loop {
             let items = call(ws, "health/get", json!({})).await;
@@ -561,21 +661,7 @@ mod health {
             .to_owned();
         let media = super::tests::child_pid(&daemon.first("ca-server starting"));
         let check = async {
-            let mut upgrade = format!("ws://{address}/ws").into_client_request().unwrap();
-            upgrade
-                .headers_mut()
-                .insert("origin", "https://ha.example".parse().unwrap());
-            upgrade
-                .headers_mut()
-                .insert("x-remote-user-id", "test-user".parse().unwrap());
-            let (mut ws, _) = tokio_tungstenite::client_async(
-                upgrade,
-                TcpStream::connect(&address).await.unwrap(),
-            )
-            .await
-            .unwrap();
-            ws.next().await.unwrap().unwrap();
-            call(&mut ws, "auth/login", json!({})).await;
+            let mut ws = login(&address).await;
             let issued = call(&mut ws, "auth/token_create", json!({"name":"scrape"})).await;
             let token = issued["token"].as_str().unwrap();
             let old = media.as_raw_pid();

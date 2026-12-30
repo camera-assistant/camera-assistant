@@ -770,6 +770,7 @@ impl State {
             return;
         };
         let connection = entry.connection.clone();
+        let _camera = self.camera_span(&connection).entered();
         self.refresh_connection(&connection);
         let reported = matches!(end, RecordingEnd::Reported { .. });
         let (reason, bytes, duration_ms, gaps) = match end {

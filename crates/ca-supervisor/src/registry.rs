@@ -439,6 +439,16 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Keep only the public id in the span, even after the source is removed.
+    pub(crate) fn camera_span(&self, connection: &str) -> tracing::Span {
+        self.connections
+            .get(connection)
+            .and_then(|entry| entry.key.camera.as_deref())
+            .map_or_else(tracing::Span::none, |group| {
+                tracing::error_span!("camera", camera_id = crate::worker::log_camera(group))
+            })
+    }
+
     /// The sandbox may connect to all configured ports of this camera,
     /// including idle sources, and no ports belonging only to other cameras.
     pub(crate) fn camera_ports(&self, connection: &str) -> Option<(String, Vec<u16>)> {
@@ -496,6 +506,7 @@ impl State {
             .is_err()
         {
             tracing::warn!(
+                camera_id = entry.key.camera.as_deref().map(crate::worker::log_camera),
                 connection.id = id,
                 "driver queue full; the connection keeps its source until the next put"
             );
@@ -537,6 +548,7 @@ impl State {
             "probe off: the probe's result dropped and its talker released, no restart"
         };
         tracing::info!(
+            camera_id = entry.key.camera.as_deref().map(crate::worker::log_camera),
             connection.id = id,
             stream.id = stream_id,
             backchannel.before = before,
@@ -557,6 +569,7 @@ impl State {
             entry.backchannel = after;
         } else {
             tracing::warn!(
+                camera_id = entry.key.camera.as_deref().map(crate::worker::log_camera),
                 connection.id = id,
                 "driver queue full; the connection asks for the backchannel as before until the next put"
             );
@@ -588,6 +601,7 @@ impl State {
             .is_err()
         {
             tracing::warn!(
+                camera_id = entry.key.camera.as_deref().map(crate::worker::log_camera),
                 connection.id = id,
                 "driver queue full; the connection keeps its pre-record window until the next put"
             );
@@ -595,6 +609,7 @@ impl State {
         }
         entry.prerecord_ms = window;
         tracing::info!(
+            camera_id = entry.key.camera.as_deref().map(crate::worker::log_camera),
             connection.id = id,
             stream.id = stream_id,
             prerecord.before_ms = before,
@@ -663,7 +678,11 @@ impl State {
                 .is_some_and(|s| s.sources.iter().any(|source| source.connection == id))
         });
         if entry.streams.is_empty() {
-            tracing::info!(connection.id = id, "connection released");
+            tracing::info!(
+                camera_id = entry.key.camera.as_deref().map(crate::worker::log_camera),
+                connection.id = id,
+                "connection released"
+            );
             if let Some(camera) = self
                 .connections
                 .remove(id)
@@ -718,6 +737,7 @@ impl State {
         };
         if *entry.demand.borrow() != demand {
             tracing::info!(
+                camera_id = entry.key.camera.as_deref().map(crate::worker::log_camera),
                 connection.id = id,
                 demand = demand.total(),
                 preloads = demand.preloads,
@@ -783,7 +803,7 @@ impl State {
         for (id, session) in &mut self.sessions {
             if session.owned_by_connection(connection) {
                 let epoch = session.orphan();
-                tracing::info!(event = "session_orphaned", session.id = %id, epoch, "session orphaned; media keeps flowing");
+                tracing::info!(camera_id = self.connections.get(&session.connection).and_then(|entry| entry.key.camera.as_deref()).map(crate::worker::log_camera), event = "session_orphaned", session.id = %id, epoch, "session orphaned; media keeps flowing");
                 orphans.push((id.clone(), session.serial, epoch));
             }
         }
@@ -813,6 +833,7 @@ impl State {
         by: CloseBy,
     ) -> Option<Event> {
         let mut entry = self.finish_session(session_id)?;
+        let _camera = self.camera_span(&entry.connection).entered();
         if !matches!(by, CloseBy::WorkerGone | CloseBy::Offer) {
             let close = DriverCommand::CloseSession {
                 session_id: session_id.to_owned(),

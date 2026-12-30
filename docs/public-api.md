@@ -90,7 +90,8 @@ the fixed error codes. Clients should branch on the code and treat details as te
 | `cameras/add` | `camera`, optional `credentials` | New camera with assigned ID and owner |
 | `cameras/update` | `id` and either a replacement `camera` with optional `credentials`, a `recording` policy, or `clear_credentials: "yes"` | Updated camera on replacement, otherwise an empty object |
 | `cameras/remove` | `id` | Empty object |
-| `logs/get` | Empty object | Up to 256 recent core log entries, oldest first |
+| `logs/get` | Empty object | Up to 256 recent service log entries, oldest first |
+| `logs/set_level` | Required `level` and optional `overrides` object | Empty object |
 
 For the Home Assistant integration, create a token manually with
 `home_assistant: true` so its cameras have Home Assistant ownership. Copy
@@ -115,6 +116,18 @@ the string intact when editing a camera, since JavaScript numbers lose
 precision for large IDs. Stored records still use unsigned integers.
 
 The authenticated identity supplies the actor for registry ownership checks.
+
+### Logging
+
+For example, `{"level":"info","overrides":{"worker":"debug"}}` enables debug
+output for all workers. Levels are `off`, `error`, `warn`, `info`, `debug` and
+`trace`. Each command replaces all overrides for `core`, `supervisor` and
+`worker`. Children check for changes every 200 ms. Replacement processes
+inherit the setting until the server restarts.
+
+`ca-server serve` writes to stdout. Main keeps its startup filter and stays
+outside the API buffer. Supervisor and worker events reach core over a
+nonblocking socket and may be dropped under load.
 Log entries retain level, target, a safe message or call site, and an optional
 camera ID. The buffer omits arbitrary fields, formatted user input and third-party
 events. It resets when core restarts.

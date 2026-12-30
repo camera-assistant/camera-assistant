@@ -12,6 +12,7 @@ use ca_ipc::{Channel, SourceSpec, ToWorker};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::{SpawnError, Worker, WorkerEvent, WorkerManager};
+use tracing::Instrument as _;
 
 /// Weak entries never keep an idle process alive.
 #[derive(Debug, Default)]
@@ -81,13 +82,16 @@ impl WorkerManager {
             {
                 if !ports.iter().all(|port| camera.ports.contains(port)) {
                     // A sandbox cannot widen its port set. Restart this camera only.
-                    tracing::info!(camera.id = id, "camera ports changed, replacing worker");
+                    tracing::info!(
+                        camera_id = super::log_camera(id),
+                        "camera ports changed, replacing worker"
+                    );
                     camera.kill.notify_one();
                     return Err(SpawnError::Gone);
                 }
                 camera
             } else {
-                let worker = self.spawn(&ports)?;
+                let worker = self.spawn_for(&ports, Some(id))?;
                 let (requests, rx) = mpsc::channel(16);
                 let camera = Arc::new(Camera {
                     requests,
@@ -98,17 +102,27 @@ impl WorkerManager {
                 });
                 pool.insert(id.to_owned(), Arc::downgrade(&camera));
                 drop(pool);
-                tracing::info!(camera.id = id, pid = worker.pid, "camera worker started");
+                tracing::info!(
+                    camera_id = super::log_camera(id),
+                    pid = worker.pid,
+                    "camera worker started"
+                );
                 let _task = spawn_named(
                     "camera.owner",
-                    shared.tracker.track_future(own(
-                        worker,
-                        rx,
-                        Arc::clone(&camera.kill),
-                        Arc::clone(&camera.idle),
-                        Arc::clone(shared),
-                        id.to_owned(),
-                    )),
+                    shared.tracker.track_future(
+                        own(
+                            worker,
+                            rx,
+                            Arc::clone(&camera.kill),
+                            Arc::clone(&camera.idle),
+                            Arc::clone(shared),
+                            id.to_owned(),
+                        )
+                        .instrument(tracing::error_span!(
+                            "camera",
+                            camera_id = super::log_camera(id)
+                        )),
+                    ),
                 );
                 camera
             }

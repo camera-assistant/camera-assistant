@@ -444,6 +444,13 @@ async fn dispatch(
                 |items| success(Output::Health(items)),
             );
     }
+    if let Command::SetLevel { level, overrides } = request.command {
+        return match s.authorized_read(|| Logs::set_level(overrides.encode(level))) {
+            None => failure(Code::Unauthorized),
+            Some(false) => failure(Code::InternalError),
+            Some(true) => success(Output::Done {}),
+        };
+    }
     if matches!(request.command, Command::Logs {}) {
         return s.authorized_read(Logs::recent).map_or_else(
             || failure(Code::Unauthorized),

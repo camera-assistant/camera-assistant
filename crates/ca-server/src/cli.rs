@@ -45,6 +45,12 @@ pub(crate) enum Command {
 /// file: the worker starts with an empty environment.
 #[derive(Debug, Args)]
 pub(crate) struct WorkerArgs {
+    /// Receive the server's runtime logging handles.
+    #[arg(long, hide = true)]
+    pub(crate) log_link: bool,
+    /// The process-wide camera identity, including during startup.
+    #[arg(long, hide = true)]
+    pub(crate) camera_id: Option<String>,
     /// Log lines as `json` or `text`.
     #[arg(long, value_name = "json|text", default_value = "json")]
     pub(crate) log_format: LogFormat,

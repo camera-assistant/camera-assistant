@@ -5,7 +5,8 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -178,28 +179,28 @@ impl Slot {
         clippy::disallowed_methods,
         reason = "main launches its two supervised roles"
     )]
-    fn poll(&mut self, args: &[OsString], launch: Launch<'_>) -> io::Result<()> {
-        use std::os::fd::AsRawFd as _;
+    fn poll(&mut self, args: &[OsString], launch: Launch<'_>, logs: &LogLink) -> io::Result<()> {
         let change = self.watch.poll(&SystemClock, &mut |writer| {
             let mut cmd = Command::new("/proc/self/exe");
             cmd.args(args)
                 .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(writer);
-            if let Launch::Supervisor(Some(file)) = launch {
-                // Duplicating the file would share the offset across concurrent boots.
-                cmd.stdin(File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?);
-            }
-            if let Launch::Core(config, environment) = launch {
-                let input = match config {
-                    Some(file) => File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
-                    None => File::open("/dev/null")?,
-                };
-                let memory = File::open(crate::memory::OWN).ok();
-                let descriptors = std::iter::once(input.as_fd())
-                    .chain(memory.iter().map(AsFd::as_fd))
-                    .collect::<Vec<_>>();
-                cmd.stdin(ca_ipc::channel::bootstrap(&descriptors)?);
+            let config = match launch {
+                Launch::Supervisor(config) | Launch::Core(config, _) => config,
+            };
+            // Independent file offsets for concurrent boots.
+            let input = match config {
+                Some(file) => File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
+                None => File::open("/dev/null")?,
+            };
+            let memory = matches!(launch, Launch::Core(..))
+                .then(|| File::open(crate::memory::OWN).ok())
+                .flatten();
+            let mut descriptors = vec![input.as_fd(), logs.policy.as_fd(), logs.events.as_fd()];
+            descriptors.extend(memory.iter().map(AsFd::as_fd));
+            cmd.stdin(ca_ipc::channel::bootstrap(&descriptors)?);
+            if let Launch::Core(_, environment) = launch {
                 cmd.env_clear()
                     .envs(environment.iter().map(|(name, value)| (name, value)));
             }
@@ -241,13 +242,61 @@ fn test_profile(launch: Launch<'_>) -> Option<OsString> {
     })
 }
 
-/// Restore the sealed configuration on stdin and retain main's read-only
-/// memory probe across the core UID change.
-pub fn core_input() -> io::Result<Option<crate::memory::MemoryProbe>> {
+/// The core owns the writable level policy and the log reader. Supervisor
+/// and workers get read-only policy handles and nonblocking event senders.
+#[derive(Debug)]
+pub struct LogLink {
+    /// One byte for all service levels.
+    pub policy: File,
+    /// Best-effort redacted events. Never used for commands or heartbeats.
+    pub events: UnixDatagram,
+}
+
+/// Supervisor-only copies forwarded at worker exec.
+static WORKER_LOGS: std::sync::OnceLock<LogLink> = std::sync::OnceLock::new();
+
+impl LogLink {
+    /// Consume the two handles in launch order.
+    fn take(fds: &mut impl Iterator<Item = OwnedFd>) -> io::Result<Self> {
+        let policy = fds.next().ok_or(io::ErrorKind::InvalidData)?.into();
+        let events = fds.next().ok_or(io::ErrorKind::InvalidData)?.into();
+        Ok(Self { policy, events })
+    }
+
+    /// A worker has its control socket on stdin. Use its otherwise unused
+    /// stdout for a one-shot launch socket, leaving stderr for tracing.
+    pub fn worker() -> io::Result<Self> {
+        Self::take(&mut ca_ipc::channel::take_bootstrap(io::stdout().as_fd())?.into_iter())
+    }
+}
+
+/// No launch socket in standalone worker-manager tests.
+pub(crate) fn worker_logs() -> io::Result<Option<OwnedFd>> {
+    WORKER_LOGS
+        .get()
+        .map(|logs| ca_ipc::channel::bootstrap(&[logs.policy.as_fd(), logs.events.as_fd()]))
+        .transpose()
+}
+
+/// Restore the sealed configuration on stdin before parsing it. Only core
+/// receives main's optional read-only memory probe.
+pub fn child_input(core: bool) -> io::Result<(LogLink, Option<crate::memory::MemoryProbe>)> {
     let mut descriptors = ca_ipc::channel::take_bootstrap(io::stdin().as_fd())?.into_iter();
     let input = descriptors.next().ok_or(io::ErrorKind::InvalidData)?;
     rustix::stdio::dup2_stdin(input)?;
-    Ok(descriptors.next().map(crate::memory::MemoryProbe::from_fd))
+    let logs = LogLink::take(&mut descriptors)?;
+    if !core {
+        WORKER_LOGS
+            .set(LogLink {
+                policy: logs.policy.try_clone()?,
+                events: logs.events.try_clone()?,
+            })
+            .map_err(|_| io::Error::other("duplicate supervisor log handles"))?;
+    }
+    Ok((
+        logs,
+        descriptors.next().map(crate::memory::MemoryProbe::from_fd),
+    ))
 }
 
 /// Run on the original thread, before any runtime. Both children read
@@ -257,7 +306,19 @@ pub fn run(
     core: &[OsString],
     environment: &[(OsString, OsString)],
     config: Option<&File>,
+    policy: File,
 ) -> io::Result<()> {
+    let (reader, writer) = UnixDatagram::pair()?;
+    reader.set_nonblocking(true)?;
+    writer.set_nonblocking(true)?;
+    let media_logs = LogLink {
+        policy: File::open(format!("/proc/self/fd/{}", policy.as_raw_fd()))?,
+        events: writer,
+    };
+    let core_logs = LogLink {
+        policy,
+        events: reader,
+    };
     let requested = Arc::new(AtomicUsize::new(0));
     signal_hook::flag::register_usize(SIGTERM, requested.clone(), 1)?;
     signal_hook::flag::register_usize(SIGINT, requested.clone(), 2)?;
@@ -270,8 +331,8 @@ pub fn run(
             2 => break Signal::INT,
             _ => break Signal::TERM,
         }
-        media.poll(supervisor, Launch::Supervisor(config))?;
-        services.poll(core, Launch::Core(config, environment))?;
+        media.poll(supervisor, Launch::Supervisor(config), &media_logs)?;
+        services.poll(core, Launch::Core(config, environment), &core_logs)?;
         reap([media.pid, services.pid])?;
         std::thread::park_timeout(TICK);
     };

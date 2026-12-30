@@ -22,6 +22,15 @@
 
 mod camera;
 
+/// Registry groups append a private credential revision to the camera id.
+pub(crate) fn log_camera(group: &str) -> &str {
+    let valid = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    match group.split_once('.') {
+        Some((id, revision)) if valid(id) && valid(revision) => id,
+        _ => group,
+    }
+}
+
 use std::io;
 use std::net::UdpSocket;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -243,11 +252,16 @@ impl WorkerManager {
 
     /// Starts a worker that may connect to `connect_ports` on its camera.
     /// Must run inside the runtime.
+    pub fn spawn(&self, connect_ports: &[u16]) -> Result<Worker, SpawnError> {
+        self.spawn_for(connect_ports, None)
+    }
+
+    /// The explicit camera id stays with the worker across every source task.
     #[expect(
         clippy::disallowed_methods,
         reason = "the one place that spawns a process"
     )]
-    pub fn spawn(&self, connect_ports: &[u16]) -> Result<Worker, SpawnError> {
+    fn spawn_for(&self, connect_ports: &[u16], camera: Option<&str>) -> Result<Worker, SpawnError> {
         let (channel, theirs) = Channel::pair().map_err(SpawnError::Channel)?;
         let (datagrams_ours, datagrams_theirs) =
             ca_ipc::datagram::datagram_pair().map_err(SpawnError::Datagrams)?;
@@ -304,6 +318,12 @@ impl WorkerManager {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        if let Some(logs) = crate::tree::worker_logs().map_err(SpawnError::Channel)? {
+            command.stdout(Stdio::from(logs)).arg("--log-link");
+        }
+        if let Some(id) = camera {
+            command.arg(format!("--camera-id={}", log_camera(id)));
+        }
         let child = command.spawn().map_err(|source| SpawnError::Spawn {
             binary: self.config.binary.clone(),
             source,
@@ -319,7 +339,7 @@ impl WorkerManager {
                 uplink(turn, ours, relay_owner),
             ))
         });
-        tracing::info!(pid, connect_ports = ?connect_ports, "worker spawned");
+        tracing::info!(camera_id = camera.map(log_camera), pid, connect_ports = ?connect_ports, "worker spawned");
         Ok(Worker {
             pid,
             child: Lifetime::Process(child),

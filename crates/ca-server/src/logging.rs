@@ -1,4 +1,4 @@
-//! The log subscriber and the panic hook: JSON or text lines on stderr,
+//! The log subscriber and panic hook. Serve routes inherited stderr to stdout,
 //! filtered by the effective level the configuration resolved (`RUST_LOG`
 //! when valid, else `log.level`; workers get it as `--log-level`).
 //!
@@ -26,6 +26,163 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::config::LogFormat;
+
+/// Service-specific digit in the shared policy. Main has no runtime role.
+#[derive(Clone, Copy)]
+pub(crate) enum Part {
+    /// Public API and registry.
+    Core,
+    /// Camera manager.
+    Supervisor,
+    /// One camera and all its sources.
+    Worker,
+}
+
+/// Set once before installing the subscriber.
+struct Runtime {
+    /// The policy is never interpreted as a free-form filter.
+    policy: std::fs::File,
+    /// Which level applies to this process.
+    part: Part,
+    /// Only core holds the event reader.
+    reader: Option<std::os::unix::net::UnixDatagram>,
+    /// One camera for the worker's entire lifetime.
+    camera: Option<String>,
+}
+
+/// Child-only logging state.
+static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
+/// Subscriber handle and the policy byte applied at startup.
+static RELOAD: std::sync::OnceLock<(
+    tracing_subscriber::reload::Handle<EnvFilter, tracing_subscriber::Registry>,
+    u8,
+)> = std::sync::OnceLock::new();
+
+/// Install inherited handles before the first log line.
+pub(crate) fn connect(
+    link: ca_supervisor::tree::LogLink,
+    part: Part,
+    camera: Option<String>,
+) -> std::io::Result<()> {
+    let reader = if matches!(part, Part::Core) {
+        ca_public::Logs::configure(link.policy.try_clone()?);
+        Some(link.events)
+    } else {
+        ca_public::Logs::forward(link.events, camera.clone());
+        None
+    };
+    RUNTIME
+        .set(Runtime {
+            policy: link.policy,
+            part,
+            reader,
+            camera,
+        })
+        .map_err(|_| std::io::Error::other("logging already connected"))
+}
+
+/// Register the nonblocking event reader on core's runtime.
+pub(crate) fn collect() -> std::io::Result<()> {
+    if let Some(reader) = RUNTIME.get().and_then(|runtime| runtime.reader.as_ref()) {
+        let socket = tokio::net::UnixDatagram::from_std(reader.try_clone()?)?;
+        ca_core::task::spawn_named("logs.collect", ca_public::Logs::collect(socket));
+    }
+    Ok(())
+}
+
+/// Read all overrides in one positional read without sharing file offsets.
+fn current(runtime: &Runtime) -> Option<u8> {
+    use std::os::unix::fs::FileExt as _;
+    let mut value = [0];
+    runtime.policy.read_exact_at(&mut value, 0).ok()?;
+    let [byte] = value;
+    Some(byte)
+}
+
+/// Decode the three base-six digits emitted by the public command.
+fn level(byte: u8, part: Part) -> Option<&'static str> {
+    let value = byte.checked_sub(1)?;
+    let digit = match part {
+        Part::Core => value % 6,
+        Part::Supervisor => (value / 6) % 6,
+        Part::Worker => value / 36,
+    };
+    ["off", "error", "warn", "info", "debug", "trace"]
+        .get(usize::from(digit))
+        .copied()
+}
+
+/// Poll the shared byte off the media path. Start only after credentials
+/// and sandbox installation, so the watcher inherits every restriction.
+pub(crate) fn watch() -> std::io::Result<()> {
+    let (Some(runtime), Some((handle, initial))) = (RUNTIME.get(), RELOAD.get()) else {
+        return Ok(());
+    };
+    std::thread::Builder::new()
+        .name("log-level".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut applied = *initial;
+            loop {
+                std::thread::park_timeout(std::time::Duration::from_millis(200));
+                if let Some(byte) = current(runtime)
+                    && byte != applied
+                    && let Some(next) = level(byte, runtime.part)
+                {
+                    if level(applied, runtime.part) != Some(next) {
+                        if handle.reload(EnvFilter::new(next)).is_err() {
+                            break;
+                        }
+                        log::set_max_level(tracing::level_filters::LevelFilter::current().as_log());
+                        tracing::info!(level = next, "log level changed");
+                    }
+                    applied = byte;
+                }
+            }
+        })?;
+    Ok(())
+}
+
+/// The worker's identity also applies to events emitted outside a task span.
+struct Writer(LogFormat);
+/// A complete line is emitted in a single write to the inherited log sink.
+struct Record(LogFormat);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Writer {
+    type Writer = Record;
+    fn make_writer(&'a self) -> Record {
+        Record(self.0)
+    }
+}
+impl std::io::Write for Record {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut sink = std::io::stderr().lock();
+        if let Some(id) = RUNTIME.get().and_then(|r| r.camera.as_ref()) {
+            let mut line = Vec::new();
+            match self.0 {
+                LogFormat::Json => {
+                    if let Some(rest) = bytes.strip_prefix(b"{") {
+                        write!(line, "{{\"camera_id\":{},", serde_json::to_string(id)?)?;
+                        line.extend_from_slice(rest);
+                    } else {
+                        line.extend_from_slice(bytes);
+                    }
+                }
+                LogFormat::Text => {
+                    write!(line, "camera_id={id:?} ")?;
+                    line.extend_from_slice(bytes);
+                }
+            }
+            sink.write_all(&line)?;
+        } else {
+            sink.write_all(bytes)?;
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
 
 /// Why logging could not start.
 #[derive(Debug, thiserror::Error)]
@@ -126,7 +283,7 @@ impl log::Log for Bridge {
 /// later, so a filtered-out `log` record would still count.
 fn subscriber<W>(
     format: LogFormat,
-    filter: EnvFilter,
+    filter: impl tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
     writer: W,
     clock: Arc<dyn Clock>,
 ) -> Box<dyn tracing::Subscriber + Send + Sync>
@@ -181,13 +338,20 @@ pub(crate) fn init(
     level: &str,
     clock: Arc<dyn Clock>,
 ) -> Result<(), LoggingError> {
+    let initial = RUNTIME.get().and_then(current).unwrap_or_default();
+    let level = RUNTIME
+        .get()
+        .and_then(|runtime| self::level(initial, runtime.part))
+        .unwrap_or(level);
     let filter = EnvFilter::try_new(level).map_err(|source| LoggingError::Level {
         level: level.to_owned(),
         source,
     })?;
-    subscriber(format, filter, std::io::stderr, Arc::clone(&clock))
+    let (filter, handle) = tracing_subscriber::reload::Layer::new(filter);
+    subscriber(format, filter, Writer(format), Arc::clone(&clock))
         .try_init()
         .map_err(|_already| LoggingError::AlreadySet)?;
+    let _installed = RELOAD.set((handle, initial));
     log::set_boxed_logger(Box::new(Bridge::new(clock)))
         .map_err(|_already| LoggingError::LogAlreadySet)?;
     // `log` skips a record above this before asking the bridge, as cheap
@@ -258,6 +422,38 @@ mod tests {
     use log::{Level, Log as _};
 
     use super::*;
+
+    #[test]
+    fn each_part_reads_its_own_digit_and_zero_preserves_startup_filters() {
+        use ca_public::{LogLevel::*, LogOverrides};
+        let levels = [
+            (Off, "off"),
+            (Error, "error"),
+            (Warn, "warn"),
+            (Info, "info"),
+            (Debug, "debug"),
+            (Trace, "trace"),
+        ];
+        for (core, c) in levels {
+            for (supervisor, s) in levels {
+                for (worker, w) in levels {
+                    let byte = LogOverrides {
+                        core: Some(core),
+                        supervisor: Some(supervisor),
+                        worker: Some(worker),
+                    }
+                    .encode(Off);
+                    assert_eq!(level(byte, Part::Core), Some(c));
+                    assert_eq!(level(byte, Part::Supervisor), Some(s));
+                    assert_eq!(level(byte, Part::Worker), Some(w));
+                }
+            }
+            for part in [Part::Core, Part::Supervisor, Part::Worker] {
+                assert_eq!(level(0, part), None);
+                assert_eq!(level(LogOverrides::default().encode(core), part), Some(c));
+            }
+        }
+    }
 
     /// A fake clock, shared with the bridge that counts on it.
     fn clock() -> Arc<FakeClock> {

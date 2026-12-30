@@ -200,8 +200,8 @@ def ca_server(settings: Settings, out: Path, audio: str = "pcmu") -> Iterator[Ru
                 "info",
             ],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=log,
+            stdout=log,
+            stderr=subprocess.STDOUT,
         )
     try:
         deadline = time.monotonic() + START_TIMEOUT_S

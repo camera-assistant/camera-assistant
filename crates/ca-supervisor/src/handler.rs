@@ -624,7 +624,7 @@ impl Supervisor {
             for connection in &connections {
                 state.follow_prerecord(connection, stream_id.as_str());
             }
-            tracing::debug!(stream.id = %stream_id, "stream/put: unchanged");
+            tracing::debug!(camera_id = put.camera_id.as_deref().map(crate::worker::log_camera), stream.id = %stream_id, "stream/put: unchanged");
             return None;
         }
         let reoriented = existing.is_some_and(|entry| entry.orientation != put.orientation);
@@ -661,6 +661,7 @@ impl Supervisor {
         );
         tracing::info!(
             event = "stream_put",
+            camera_id = put.camera_id.as_deref().map(crate::worker::log_camera),
             stream.id = %stream_id,
             created,
             preload = put.preload,
@@ -755,6 +756,7 @@ impl Supervisor {
                         tracing::info!(
                             stream.id = %stream_id,
                             connection.id = %id,
+                            camera_id = source.key.camera.as_deref().map(crate::worker::log_camera),
                             source = %source.target,
                             "stream/put: the connection switches to the new source in place"
                         );
@@ -828,7 +830,8 @@ impl Supervisor {
             },
             ..ConnectionConfig::default()
         };
-        let span = tracing::info_span!("connection", connection.id = %id, source = %source.target);
+        let camera_id = source.key.camera.as_deref().map(crate::worker::log_camera);
+        let span = tracing::error_span!("connection", camera_id, connection.id = %id, source = %source.target);
         let run = Driver::new(
             (spec, prerecord_ms),
             Arc::clone(&self.shared),
@@ -839,7 +842,7 @@ impl Supervisor {
         .run()
         .instrument(span);
         let _handle = spawn_named("connection.driver", self.shared.tracker.track_future(run));
-        tracing::info!(connection.id = %id, source = %source.target, options = %source.described, "connection created");
+        tracing::info!(camera_id, connection.id = %id, source = %source.target, options = %source.described, "connection created");
         id
     }
 
@@ -1909,6 +1912,36 @@ impl Supervisor {
         RecordingTimer(timer.abort_handle())
     }
 
+    /// Keep the camera context across awaits without holding the registry lock.
+    fn command_span(&self, command: &Command) -> tracing::Span {
+        let state = self.shared.lock();
+        let stream = |id: &str| {
+            state
+                .streams
+                .get(id)?
+                .sources
+                .first()
+                .map(|source| &source.connection)
+        };
+        let session = |id: &str| state.sessions.get(id).map(|entry| &entry.connection);
+        let connection = match command {
+            Command::StreamDelete(v) => stream(&v.stream_id),
+            Command::WebrtcOffer(v) => stream(&v.stream_id),
+            Command::WebrtcCandidate(v) => session(&v.session_id),
+            Command::WebrtcReoffer(v) => session(&v.session_id),
+            Command::SessionAdopt(v) => session(&v.session_id),
+            Command::BackchannelRelease(v) => stream(&v.stream_id),
+            Command::RecordingCreate(v) => stream(&v.stream_id),
+            Command::LiveCreate(v) => stream(&v.stream_id),
+            Command::LiveClose(v) => state.lives.get(&v.live_id).map(|entry| &entry.connection),
+            Command::HlsCreate(v) => stream(&v.stream_id),
+            _ => None,
+        };
+        let span = connection.map_or_else(tracing::Span::none, |id| state.camera_span(id));
+        drop(state);
+        span
+    }
+
     /// Answers one command.
     async fn dispatch(&self, connection: ConnectionId, command: Command) -> Outcome {
         match command {
@@ -2021,7 +2054,8 @@ impl Handler for Supervisor {
         connection: ConnectionId,
         command: Command,
     ) -> impl Future<Output = Outcome> + Send {
-        self.dispatch(connection, command)
+        let span = self.command_span(&command);
+        self.dispatch(connection, command).instrument(span)
     }
 
     /// A session's ends with its `closed`; a recording's is stopped, and its

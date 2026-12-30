@@ -35,7 +35,7 @@ field() {
 
 start() {
   "$CA_SERVER" serve --socket "$SOCKET" --user 65534 --group 65534 \
-    --linger-ms 200 --log-format json --log-level debug 2>"$DIR/ca-server.log" &
+    --linger-ms 200 --log-format json --log-level debug >"$DIR/ca-server.log" 2>&1 &
   DAEMON=$!
   i=0
   until [ -S "$SOCKET" ] && grep -q 'core services ready' "$DIR/ca-server.log" && ctl info >/dev/null 2>&1; do
