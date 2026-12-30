@@ -66,6 +66,12 @@ pub enum Command {
     Update(Edit),
     #[serde(rename = "cameras/remove")]
     Remove { id: String },
+    #[serde(rename = "logs/set_level")]
+    SetLevel {
+        level: LogLevel,
+        #[serde(default)]
+        overrides: LogOverrides,
+    },
     #[serde(rename = "logs/get")]
     Logs {},
 }
@@ -184,4 +190,34 @@ pub struct HealthItem {
     pub message: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub numbers: std::collections::BTreeMap<String, f64>,
+}
+
+/// Fixed vocabulary keeps arbitrary filter expressions out of the service.
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LogOverrides {
+    pub core: Option<LogLevel>,
+    pub supervisor: Option<LogLevel>,
+    pub worker: Option<LogLevel>,
+}
+
+impl LogOverrides {
+    /// A single byte replaces the complete policy atomically. Zero means
+    /// the startup filter, and three base-six digits encode the overrides.
+    pub fn encode(self, default: LogLevel) -> u8 {
+        1 + self.core.unwrap_or(default) as u8
+            + 6 * self.supervisor.unwrap_or(default) as u8
+            + 36 * self.worker.unwrap_or(default) as u8
+    }
 }

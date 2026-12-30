@@ -15,7 +15,8 @@ use tracing::Instrument as _;
 /// stay object-safe (`Source::run`), since `async fn` in traits is not.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Spawns `future` on the current runtime under the name `name`.
+/// Spawns `future` under `name`, keeping the caller's context even when
+/// debug-level task spans are disabled.
 ///
 /// The caller keeps the [`JoinHandle`] as the task's cancellation path, or
 /// gives the future its own (a `CancellationToken`, a channel closing).
@@ -28,7 +29,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    tokio::spawn(future.instrument(tracing::debug_span!("task", task = name)))
+    tokio::spawn(future.instrument(tracing::debug_span!("task", task = name).or_current()))
 }
 
 /// Runs `f` on the blocking thread pool under the name `name`.
@@ -44,7 +45,7 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let span = tracing::debug_span!("task", task = name);
+    let span = tracing::debug_span!("task", task = name).or_current();
     tokio::task::spawn_blocking(move || span.in_scope(f))
 }
 

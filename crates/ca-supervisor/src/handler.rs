@@ -624,7 +624,7 @@ impl Supervisor {
             for connection in &connections {
                 state.follow_prerecord(connection, stream_id.as_str());
             }
-            tracing::debug!(stream.id = %stream_id, "stream/put: unchanged");
+            tracing::debug!(camera_id = put.camera_id.as_deref().map(crate::worker::log_camera), stream.id = %stream_id, "stream/put: unchanged");
             return None;
         }
         let reoriented = existing.is_some_and(|entry| entry.orientation != put.orientation);
@@ -661,6 +661,7 @@ impl Supervisor {
         );
         tracing::info!(
             event = "stream_put",
+            camera_id = put.camera_id.as_deref().map(crate::worker::log_camera),
             stream.id = %stream_id,
             created,
             preload = put.preload,
@@ -755,6 +756,7 @@ impl Supervisor {
                         tracing::info!(
                             stream.id = %stream_id,
                             connection.id = %id,
+                            camera_id = source.key.camera.as_deref().map(crate::worker::log_camera),
                             source = %source.target,
                             "stream/put: the connection switches to the new source in place"
                         );
@@ -828,7 +830,8 @@ impl Supervisor {
             },
             ..ConnectionConfig::default()
         };
-        let span = tracing::info_span!("connection", connection.id = %id, source = %source.target);
+        let camera_id = source.key.camera.as_deref().map(crate::worker::log_camera);
+        let span = tracing::error_span!(target: "ca_camera_context", "connection", camera_id, connection.id = %id, source = %source.target);
         let run = Driver::new(
             (spec, prerecord_ms),
             Arc::clone(&self.shared),
@@ -839,7 +842,7 @@ impl Supervisor {
         .run()
         .instrument(span);
         let _handle = spawn_named("connection.driver", self.shared.tracker.track_future(run));
-        tracing::info!(connection.id = %id, source = %source.target, options = %source.described, "connection created");
+        tracing::info!(camera_id, connection.id = %id, source = %source.target, options = %source.described, "connection created");
         id
     }
 
@@ -1909,6 +1912,40 @@ impl Supervisor {
         RecordingTimer(timer.abort_handle())
     }
 
+    /// Keep the camera context across awaits without holding the registry lock.
+    fn command_span(&self, command: &Command) -> tracing::Span {
+        let state = self.shared.lock();
+        let stream = |id: &str| {
+            state
+                .streams
+                .get(id)?
+                .sources
+                .first()
+                .map(|source| &source.connection)
+        };
+        let session = |id: &str| state.sessions.get(id).map(|entry| &entry.connection);
+        let connection = match command {
+            Command::StreamDelete(v) => stream(&v.stream_id),
+            Command::WebrtcOffer(v) => stream(&v.stream_id),
+            Command::WebrtcCandidate(v) => session(&v.session_id),
+            Command::WebrtcReoffer(v) => session(&v.session_id),
+            Command::SessionAdopt(v) => session(&v.session_id),
+            Command::BackchannelRelease(v) => stream(&v.stream_id),
+            Command::RecordingCreate(v) => stream(&v.stream_id),
+            Command::LiveCreate(v) => stream(&v.stream_id),
+            Command::LiveClose(v) => state.lives.get(&v.live_id).map(|entry| &entry.connection),
+            Command::HlsCreate(v) => stream(&v.stream_id),
+            Command::SignalingSubscribe(v) => v.stream_id.as_deref().and_then(stream),
+            Command::SignalingAnswer(v) => state.signaling.connection_for_signal(&v.signal_id),
+            Command::SignalingCandidate(v) => state.signaling.connection_for_signal(&v.signal_id),
+            Command::SignalingError(v) => state.signaling.connection_for_signal(&v.signal_id),
+            _ => None,
+        };
+        let span = connection.map_or_else(tracing::Span::none, |id| state.camera_span(id));
+        drop(state);
+        span
+    }
+
     /// Answers one command.
     async fn dispatch(&self, connection: ConnectionId, command: Command) -> Outcome {
         match command {
@@ -2021,7 +2058,8 @@ impl Handler for Supervisor {
         connection: ConnectionId,
         command: Command,
     ) -> impl Future<Output = Outcome> + Send {
-        self.dispatch(connection, command)
+        let span = self.command_span(&command);
+        self.dispatch(connection, command).instrument(span)
     }
 
     /// A session's ends with its `closed`; a recording's is stopped, and its
@@ -2215,6 +2253,7 @@ fn source_in_use(
         tracing::info!(
             stream.id = %stream_id,
             other.id = %other,
+            camera_id = source.key.camera.as_deref().map(crate::worker::log_camera),
             url = %url,
             "stream/put refused: the source is another stream's"
         );
@@ -5039,6 +5078,59 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn signaling_tracks_the_camera_from_subscription_through_disconnect() {
+        let dir = private_dir("signal-camera");
+        let s = Supervisor::new(
+            settings(PathBuf::from("/nonexistent/ca-server.sock")),
+            environment(&blocking_worker(&dir)),
+            Arc::new(SystemClock),
+        );
+        let mut put: Value =
+            serde_json::from_str(&put_signaled("door", "fake-signaled", &json!({}))).unwrap();
+        put["camera_id"] = json!("door-camera");
+        result(call(&s, &put.to_string()).await);
+        let captured = Captured::default();
+        let _logs = captured.install();
+        let mut events = subscription(
+            call_on(
+                &s,
+                1,
+                &json!({"id":2,"type":"signaling/subscribe","stream_id":"door"}),
+            )
+            .await,
+        );
+        let id = offered_signal(&s, 1);
+        assert_eq!(next(&mut events).await["signal_id"], id);
+        for request in [
+            json!({"id":3,"type":"signaling/answer","signal_id":id,"sdp":"v=0\r\n"}),
+            json!({"id":4,"type":"signaling/candidate","signal_id":id,"candidate":""}),
+            json!({"id":5,"type":"signaling/error","signal_id":id,"code":"offline","message":"offline"}),
+        ] {
+            result(call_on(&s, 1, &request).await);
+        }
+        assert!(s.unsubscribed(ConnectionId(1), 2).is_none());
+        for message in [
+            "signaling subscription opened",
+            "signal opened;",
+            "signaling offer relayed",
+            "signaling answer relayed",
+            "signaling candidate relayed",
+            "the client failed the signal",
+            "signal ended with its subscription",
+        ] {
+            assert!(
+                captured
+                    .lines(message)
+                    .iter()
+                    .any(|line| line.contains("door-camera")),
+                "{message}"
+            );
+        }
+        s.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn signaling_commands_reach_the_owner_s_signals_and_end_with_its_subscription() {
         let dir = private_dir("signaling-commands");
         let mut environment = environment(&blocking_worker(&dir));
@@ -7692,7 +7784,10 @@ pub(crate) mod tests {
         let s = with_recordings(&blocking_worker(&dir), Arc::new(SystemClock));
         let captured = Captured::default();
         let _logs = captured.install();
-        result(call(&s, &put("front", "fake://127.0.0.1:1/", false)).await);
+        let mut command: Value =
+            serde_json::from_str(&put("front", "fake://127.0.0.1:1/", false)).unwrap();
+        command["camera_id"] = json!("front-camera");
+        result(call(&s, &command.to_string()).await);
         let mut commands = intercept(&s, 16);
         let (_r1, mut k1) = started(call_on(&s, 1, &recording(1, "front", Some("k1"))).await);
         let (_r2, mut k2) = started(call_on(&s, 1, &recording(2, "front", Some("k2"))).await);
@@ -7717,6 +7812,7 @@ pub(crate) mod tests {
             .stop_recording("nope", RecordingCloseReason::NotFetched);
         assert!(commands.try_recv().is_err(), "one stop");
         let asked = captured.lines("recording stop asked of its worker");
+        assert!(asked[0].contains("front-camera"), "{asked:?}");
         assert!(asked[0].contains("reason=\"session_closed\""), "{asked:?}");
         let again = captured.lines("recording already being stopped");
         assert!(again[0].contains("ending=\"session_closed\""), "{again:?}");
@@ -8256,9 +8352,21 @@ pub(crate) mod tests {
     /// unsubscribe itself.
     #[tokio::test]
     async fn unsubscribing_a_live_output_ends_it_session_closed() {
-        let dir = private_dir("live-unsubscribe");
+        check_live_stop("live-unsubscribe", false).await;
+    }
+
+    #[tokio::test]
+    async fn disconnecting_stops_the_live_output_with_camera_context() {
+        check_live_stop("live-disconnect", true).await;
+    }
+
+    async fn check_live_stop(name: &str, disconnect: bool) {
+        let dir = private_dir(name);
         let s = Arc::new(with_live(&blocking_worker(&dir), Arc::new(SystemClock)));
-        result(call(&s, &put("front", "fake://127.0.0.1:1/", false)).await);
+        let mut put: Value =
+            serde_json::from_str(&put("front", "fake://127.0.0.1:1/", false)).unwrap();
+        put["camera_id"] = json!("front-camera");
+        result(call(&s, &put.to_string()).await);
         let mut commands = intercept(&s, 16);
         let create = spawn_named("test.live_create", {
             let s = Arc::clone(&s);
@@ -8267,7 +8375,13 @@ pub(crate) mod tests {
         let live_id = live_start(&mut commands).await;
         live_report(&s, &live_id, live_started());
         let (_answer, _events) = started(within(create).await.unwrap());
-        assert!(s.unsubscribed(ConnectionId(1), 2).is_none());
+        let captured = Captured::default();
+        let _logs = captured.install();
+        if disconnect {
+            s.connection_closed(ConnectionId(1));
+        } else {
+            assert!(s.unsubscribed(ConnectionId(1), 2).is_none());
+        }
         let_assert!(
             Some(DriverCommand::StopLive { live_id: stopped }) = within(commands.recv()).await
         );
@@ -8276,6 +8390,16 @@ pub(crate) mod tests {
             s.shared.lock().lives[&live_id].ending,
             Some(LiveCloseReason::SessionClosed)
         );
+        live_report(&s, &live_id, live_closed(ca_ipc::STOPPED_AS_ASKED));
+        for message in ["live output stop asked of its worker", "live output closed"] {
+            assert!(
+                captured
+                    .lines(message)
+                    .iter()
+                    .any(|line| line.contains("front-camera")),
+                "{message}"
+            );
+        }
         s.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();
     }

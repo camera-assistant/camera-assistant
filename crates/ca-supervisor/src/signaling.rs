@@ -384,6 +384,11 @@ enum Line {
 }
 
 impl Signaling {
+    /// Resolve a client command to the source that owns its signal.
+    pub(crate) fn connection_for_signal(&self, id: &str) -> Option<&String> {
+        self.signals.get(id).map(|signal| &signal.connection)
+    }
+
     /// The subscription that takes a signal of a connection with
     /// `streams`, with the stream it takes it for: the subscription of the
     /// first of them that has its own, else the one for every stream, for
@@ -497,6 +502,7 @@ impl State {
         wall: SystemTime,
     ) {
         let connection = from.connection;
+        let _camera = self.camera_span(connection).entered();
         match report {
             SignalReport::Open { request } => self.signal_open(from, request, now, wall),
             SignalReport::Cancel { request } => {
@@ -800,6 +806,8 @@ impl State {
         else {
             return false;
         };
+        // An all-stream subscription can accept opens for different cameras.
+        let _camera = self.camera_span(&open.connection).entered();
         let (owner, events) = (subscriber.owner, subscriber.events.clone());
         self.signaling.opened = self.signaling.opened.wrapping_add(1);
         let opened = self.signaling.opened;
@@ -853,6 +861,7 @@ impl State {
         request: u64,
         now: Instant,
     ) -> bool {
+        let _camera = self.camera_span(from.connection).entered();
         let open = WaitingOpen {
             connection: from.connection.to_owned(),
             worker: from.worker,
@@ -906,6 +915,7 @@ impl State {
             .partition(|(_, signal)| signal.connection == connection);
         self.signaling.signals = open;
         for (signal_id, signal) in ended {
+            let _camera = self.camera_span(&signal.connection).entered();
             tracing::info!(
                 signal.id = %signal_id,
                 connection.id = connection,
@@ -999,6 +1009,7 @@ impl State {
             });
         self.signaling.signals = open;
         for (signal_id, signal) in ended {
+            let _camera = self.camera_span(&signal.connection).entered();
             tracing::info!(
                 signal.id = %signal_id,
                 connection.id = connection,
@@ -1034,6 +1045,7 @@ impl State {
             .partition(|(_, signal)| signal.owner == owner);
         self.signaling.signals = open;
         for (signal_id, signal) in ended {
+            let _camera = self.camera_span(&signal.connection).entered();
             tracing::info!(
                 signal.id = %signal_id,
                 connection.id = %signal.connection,
@@ -1062,6 +1074,7 @@ impl State {
             "signaling ends: the daemon is shutting down"
         );
         for (signal_id, signal) in signals {
+            let _camera = self.camera_span(&signal.connection).entered();
             self.close_signal(
                 signal_id,
                 &signal,

@@ -18,6 +18,7 @@ unsafe_code = "forbid"
 disallowed_methods = "allow"
 
 [dependencies]
+rustix = { workspace = true, features = ["net"] } # per-send nonblocking log datagrams
 argon2 = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }

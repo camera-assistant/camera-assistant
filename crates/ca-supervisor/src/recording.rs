@@ -730,6 +730,11 @@ impl State {
     /// Idempotent: an unknown recording, or one already being stopped, changes
     /// nothing.
     pub(crate) fn stop_recording(&mut self, recording_id: &str, reason: RecordingCloseReason) {
+        // Unsubscribe and control disconnect can stop several cameras at once.
+        let _camera = self
+            .recordings
+            .get(recording_id)
+            .map(|entry| self.camera_span(&entry.connection).entered());
         let Some(entry) = self.recordings.get_mut(recording_id) else {
             tracing::debug!(
                 recording.id = recording_id,
@@ -770,6 +775,7 @@ impl State {
             return;
         };
         let connection = entry.connection.clone();
+        let _camera = self.camera_span(&connection).entered();
         self.refresh_connection(&connection);
         let reported = matches!(end, RecordingEnd::Reported { .. });
         let (reason, bytes, duration_ms, gaps) = match end {

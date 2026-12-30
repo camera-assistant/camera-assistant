@@ -199,6 +199,13 @@ fn registered(what: &str, outcome: Result<(), ca_core::registry::RegistryError>)
 /// The worker process: logging from its flags, the panic hook, the worker
 /// sandbox, then the runtime on the channel it inherited as stdin.
 fn worker(args: &WorkerArgs) -> anyhow::Result<()> {
+    if args.log_link {
+        logging::connect(
+            ca_supervisor::tree::LogLink::worker()?,
+            logging::Part::Worker,
+            args.camera_id.clone(),
+        )?;
+    }
     logging::init(args.log_format, &args.log_level, Arc::new(SystemClock)).context("logging")?;
     let _process =
         tracing::info_span!("process", kind = "worker", pid = std::process::id()).entered();
@@ -223,6 +230,7 @@ fn worker(args: &WorkerArgs) -> anyhow::Result<()> {
         .map(std::os::fd::OwnedFd::from);
     let profile = Profile::Worker { connect_ports };
     let report = ca_sandbox::apply(&profile, &sandbox).context("sandbox")?;
+    logging::watch()?;
     let settings = ca_worker::Settings {
         sandbox: Some(serde_json::to_string(&sandbox_info(&report))?),
         live: live_settings(args),
@@ -414,6 +422,22 @@ fn core_uses_variable(serve: &clap::Command, key: &std::ffi::OsStr) -> bool {
     serve.get_arguments().any(|arg| arg.get_env() == Some(key))
 }
 
+/// Keep the original writer for core. Opening a new file description through
+/// procfs must never grant write access, even without Landlock.
+fn log_policy() -> std::io::Result<std::fs::File> {
+    let policy = std::fs::File::from(rustix::fs::memfd_create(
+        "ca-levels",
+        rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+    )?);
+    policy.set_len(1)?;
+    rustix::fs::fchmod(&policy, rustix::fs::Mode::RUSR)?;
+    rustix::fs::fcntl_add_seals(
+        &policy,
+        rustix::fs::SealFlags::GROW | rustix::fs::SealFlags::SHRINK | rustix::fs::SealFlags::SEAL,
+    )?;
+    Ok(policy)
+}
+
 /// Only main keeps the launching credentials for future privileged binds.
 /// It never opens a listener or starts a runtime.
 fn start_tree(text: Option<&str>) -> anyhow::Result<()> {
@@ -441,6 +465,7 @@ fn start_tree(text: Option<&str>) -> anyhow::Result<()> {
         &core,
         &environment,
         text.map(snapshot).transpose()?.as_ref(),
+        log_policy()?,
     )?;
     Ok(())
 }
@@ -521,9 +546,11 @@ fn run_core(
             .map_err(|_| anyhow::anyhow!("invalid test demand snapshot"))?;
         sender.send_replace(Some(snapshot));
     }
+    logging::watch()?;
     ca_supervisor::tree::run_services(
         ca_supervisor::helpers::Commands::new(),
         move |health| {
+            logging::collect()?;
             let state = ca_public::Health::default();
             let (api, retained) = match public.zip(info) {
                 Some((listener, hello)) => (
@@ -561,12 +588,27 @@ fn serve(args: &ServeArgs, matches: &ArgMatches, core: bool) -> anyhow::Result<(
     // Protect main before it reads the snapshot. The supervisor also
     // reapplies PR_SET_DUMPABLE in its sandbox after dropping privileges.
     disable_core_dumps()?;
-    let main_memory = if core {
-        ca_supervisor::tree::core_input()?
+    let main_memory = if args.supervisor_parent.is_some() {
+        let (logs, memory) = ca_supervisor::tree::child_input(core)?;
+        logging::connect(
+            logs,
+            if core {
+                logging::Part::Core
+            } else {
+                logging::Part::Supervisor
+            },
+            None,
+        )?;
+        memory
     } else {
         None
     };
     let (settings, provenance, text) = config::load(args, matches).context("configuration")?;
+    // Each child inherits this log sink as stderr; its own stdout carries
+    // only private watchdog heartbeats. Early CLI errors still use stderr.
+    if args.supervisor_parent.is_none() {
+        rustix::stdio::dup2_stderr(std::io::stdout())?;
+    }
     logging::init(
         settings.log.format,
         &settings.log.level,
@@ -618,6 +660,7 @@ fn serve(args: &ServeArgs, matches: &ArgMatches, core: bool) -> anyhow::Result<(
     };
     let report = ca_sandbox::apply(&profile, &settings.sandbox).context("sandbox")?;
     drop(profile);
+    logging::watch()?;
     follow_parent(parent)?;
 
     let limits = &settings.supervisor.limits;
@@ -773,6 +816,35 @@ mod tests {
         check_signal_access(true, || Ok(drop_only | CapabilitySet::KILL)).unwrap();
         check_signal_access(false, || panic!("non-root keeps its uid")).unwrap();
         assert!(check_signal_access(true, || Err(rustix::io::Errno::PERM)).is_err());
+    }
+
+    #[test]
+    fn reopening_the_policy_cannot_upgrade_the_reader() {
+        use std::os::{
+            fd::AsRawFd as _,
+            unix::fs::{FileExt as _, PermissionsExt as _},
+        };
+        let writer = log_policy().unwrap();
+        assert_eq!(
+            writer.metadata().unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        let reader = std::fs::File::open(format!("/proc/self/fd/{}", writer.as_raw_fd())).unwrap();
+        writer.write_all_at(&[42], 0).unwrap();
+        let mut byte = [0];
+        reader.read_exact_at(&mut byte, 0).unwrap();
+        assert_eq!(byte, [42]);
+        if !rustix::process::geteuid().is_root() {
+            assert_eq!(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(format!("/proc/self/fd/{}", reader.as_raw_fd()))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
     }
 
     #[test]

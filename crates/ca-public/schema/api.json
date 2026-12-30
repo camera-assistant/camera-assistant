@@ -461,6 +461,54 @@
         "message"
       ]
     },
+    "LogLevel": {
+      "description": "Fixed vocabulary keeps arbitrary filter expressions out of the service.",
+      "type": "string",
+      "enum": [
+        "off",
+        "error",
+        "warn",
+        "info",
+        "debug",
+        "trace"
+      ]
+    },
+    "LogOverrides": {
+      "type": "object",
+      "properties": {
+        "core": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LogLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "supervisor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LogLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LogLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "Login": {
       "description": "Credentials are never printable or serializable.",
       "anyOf": [
@@ -892,6 +940,34 @@
             "command": {
               "type": "string",
               "const": "cameras/remove"
+            }
+          },
+          "required": [
+            "command",
+            "args"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "object",
+              "properties": {
+                "level": {
+                  "$ref": "#/$defs/LogLevel"
+                },
+                "overrides": {
+                  "$ref": "#/$defs/LogOverrides"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "level"
+              ]
+            },
+            "command": {
+              "type": "string",
+              "const": "logs/set_level"
             }
           },
           "required": [

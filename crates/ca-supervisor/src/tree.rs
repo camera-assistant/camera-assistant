@@ -5,7 +5,8 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -178,28 +179,28 @@ impl Slot {
         clippy::disallowed_methods,
         reason = "main launches its two supervised roles"
     )]
-    fn poll(&mut self, args: &[OsString], launch: Launch<'_>) -> io::Result<()> {
-        use std::os::fd::AsRawFd as _;
+    fn poll(&mut self, args: &[OsString], launch: Launch<'_>, logs: &LogLink) -> io::Result<()> {
         let change = self.watch.poll(&SystemClock, &mut |writer| {
             let mut cmd = Command::new("/proc/self/exe");
             cmd.args(args)
                 .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(writer);
-            if let Launch::Supervisor(Some(file)) = launch {
-                // Duplicating the file would share the offset across concurrent boots.
-                cmd.stdin(File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?);
-            }
-            if let Launch::Core(config, environment) = launch {
-                let input = match config {
-                    Some(file) => File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
-                    None => File::open("/dev/null")?,
-                };
-                let memory = File::open(crate::memory::OWN).ok();
-                let descriptors = std::iter::once(input.as_fd())
-                    .chain(memory.iter().map(AsFd::as_fd))
-                    .collect::<Vec<_>>();
-                cmd.stdin(ca_ipc::channel::bootstrap(&descriptors)?);
+            let config = match launch {
+                Launch::Supervisor(config) | Launch::Core(config, _) => config,
+            };
+            // Independent file offsets for concurrent boots.
+            let input = match config {
+                Some(file) => File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
+                None => File::open("/dev/null")?,
+            };
+            let memory = matches!(launch, Launch::Core(..))
+                .then(|| File::open(crate::memory::OWN).ok())
+                .flatten();
+            let mut descriptors = vec![input.as_fd(), logs.policy.as_fd(), logs.events.as_fd()];
+            descriptors.extend(memory.iter().map(AsFd::as_fd));
+            cmd.stdin(ca_ipc::channel::bootstrap(&descriptors)?);
+            if let Launch::Core(_, environment) = launch {
                 cmd.env_clear()
                     .envs(environment.iter().map(|(name, value)| (name, value)));
             }
@@ -241,13 +242,137 @@ fn test_profile(launch: Launch<'_>) -> Option<OsString> {
     })
 }
 
-/// Restore the sealed configuration on stdin and retain main's read-only
-/// memory probe across the core UID change.
-pub fn core_input() -> io::Result<Option<crate::memory::MemoryProbe>> {
+/// The core owns the writable level policy and the log reader. Supervisor
+/// and workers get read-only policy handles and nonblocking event senders.
+#[derive(Debug)]
+pub struct LogLink {
+    /// One byte for all service levels.
+    pub policy: File,
+    /// Best-effort redacted events. Never used for commands or heartbeats.
+    pub events: UnixDatagram,
+}
+
+/// Supervisor-only copies forwarded at worker exec.
+static WORKER_LOGS: std::sync::OnceLock<LogLink> = std::sync::OnceLock::new();
+
+impl LogLink {
+    /// Consume the two handles in launch order.
+    fn take(fds: &mut impl Iterator<Item = OwnedFd>) -> io::Result<Self> {
+        let policy = fds.next().ok_or(io::ErrorKind::InvalidData)?.into();
+        let events = fds.next().ok_or(io::ErrorKind::InvalidData)?.into();
+        Ok(Self { policy, events })
+    }
+
+    /// A worker has its control socket on stdin. Use its otherwise unused
+    /// stdout for a one-shot launch socket, leaving stderr for tracing.
+    pub fn worker() -> io::Result<Self> {
+        Self::take(&mut ca_ipc::channel::take_bootstrap(io::stdout().as_fd())?.into_iter())
+    }
+}
+
+/// The child receives only its own sender. Dropping the process handle
+/// aborts the relay even if the child has shut down its datagram socket.
+pub(crate) struct WorkerLogs {
+    /// One-shot bootstrap socket for the child.
+    pub(crate) bootstrap: OwnedFd,
+    /// Bounded by the lifetime of this worker process.
+    pub(crate) relay: tokio_util::task::AbortOnDropHandle<()>,
+}
+
+/// Only these fields cross the worker boundary. Core independently checks
+/// the level and message vocabulary before admitting a line to the ring.
+#[derive(serde::Deserialize)]
+struct WorkerRecord {
+    /// Severity reported by the worker.
+    level: String,
+    /// Only known worker modules may retain a more specific target.
+    target: String,
+    /// Static message or numeric call site.
+    message: String,
+}
+
+/// Rebuild the envelope so a worker cannot set its identity, pass arbitrary
+/// target text through to the API, or smuggle extra fields into the ring.
+fn worker_record(bytes: &[u8], camera_id: Option<&str>) -> Option<Vec<u8>> {
+    let record = serde_json::from_slice::<WorkerRecord>(bytes).ok()?;
+    let target = match record.target.as_str() {
+        module @ ("ca_worker::derived"
+        | "ca_worker::ice_tcp"
+        | "ca_worker::live"
+        | "ca_worker::recording"
+        | "ca_worker::sessions"
+        | "ca_worker::signaling"
+        | "ca_worker::talkback") => module,
+        _ => "ca_worker",
+    };
+    serde_json::to_vec(&serde_json::json!({
+        "level": record.level, "message": record.message, "target": target, "camera_id": camera_id,
+    }))
+    .ok()
+    .filter(|encoded| encoded.len() <= 1024)
+}
+
+impl LogLink {
+    /// Never pass the supervisor's endpoint to a sandboxed worker.
+    fn isolate(&self, camera: Option<&str>) -> io::Result<WorkerLogs> {
+        // Private control clients may use arbitrary stream groups. Only
+        // registry-format ids belong in public logs, without their revision.
+        let camera_id = camera
+            .map(crate::worker::log_camera)
+            .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned);
+        let (reader, sender) = UnixDatagram::pair()?;
+        reader.set_nonblocking(true)?;
+        sender.set_nonblocking(true)?;
+        let reader = tokio::net::UnixDatagram::from_std(reader)?;
+        let bootstrap = ca_ipc::channel::bootstrap(&[self.policy.as_fd(), sender.as_fd()])?;
+        let upstream = self.events.try_clone()?;
+        let relay = ca_core::task::spawn_named("worker.logs", async move {
+            // Reject truncated datagrams instead of forwarding a valid prefix.
+            let mut bytes = [0; 1025];
+            while let Ok(n) = reader.recv(&mut bytes).await {
+                if n <= 1024
+                    && let Some(payload) = bytes.get(..n)
+                    && let Some(record) = worker_record(payload, camera_id.as_deref())
+                {
+                    let _sent = upstream.send(&record);
+                }
+            }
+        });
+        Ok(WorkerLogs {
+            bootstrap,
+            relay: tokio_util::task::AbortOnDropHandle::new(relay),
+        })
+    }
+}
+
+/// No launch socket in standalone worker-manager tests.
+pub(crate) fn worker_logs(camera: Option<&str>) -> io::Result<Option<WorkerLogs>> {
+    WORKER_LOGS
+        .get()
+        .map(|link| link.isolate(camera))
+        .transpose()
+}
+
+/// Restore the sealed configuration on stdin before parsing it. Only core
+/// receives main's optional read-only memory probe.
+pub fn child_input(core: bool) -> io::Result<(LogLink, Option<crate::memory::MemoryProbe>)> {
     let mut descriptors = ca_ipc::channel::take_bootstrap(io::stdin().as_fd())?.into_iter();
     let input = descriptors.next().ok_or(io::ErrorKind::InvalidData)?;
     rustix::stdio::dup2_stdin(input)?;
-    Ok(descriptors.next().map(crate::memory::MemoryProbe::from_fd))
+    let logs = LogLink::take(&mut descriptors)?;
+    if !core {
+        WORKER_LOGS
+            .set(LogLink {
+                policy: logs.policy.try_clone()?,
+                events: logs.events.try_clone()?,
+            })
+            .map_err(|_| io::Error::other("duplicate supervisor log handles"))?;
+    }
+    Ok((
+        logs,
+        descriptors.next().map(crate::memory::MemoryProbe::from_fd),
+    ))
 }
 
 /// Run on the original thread, before any runtime. Both children read
@@ -257,7 +382,19 @@ pub fn run(
     core: &[OsString],
     environment: &[(OsString, OsString)],
     config: Option<&File>,
+    policy: File,
 ) -> io::Result<()> {
+    let (reader, writer) = UnixDatagram::pair()?;
+    reader.set_nonblocking(true)?;
+    writer.set_nonblocking(true)?;
+    let media_logs = LogLink {
+        policy: File::open(format!("/proc/self/fd/{}", policy.as_raw_fd()))?,
+        events: writer,
+    };
+    let core_logs = LogLink {
+        policy,
+        events: reader,
+    };
     let requested = Arc::new(AtomicUsize::new(0));
     signal_hook::flag::register_usize(SIGTERM, requested.clone(), 1)?;
     signal_hook::flag::register_usize(SIGINT, requested.clone(), 2)?;
@@ -270,8 +407,8 @@ pub fn run(
             2 => break Signal::INT,
             _ => break Signal::TERM,
         }
-        media.poll(supervisor, Launch::Supervisor(config))?;
-        services.poll(core, Launch::Core(config, environment))?;
+        media.poll(supervisor, Launch::Supervisor(config), &media_logs)?;
+        services.poll(core, Launch::Core(config, environment), &core_logs)?;
         reap([media.pid, services.pid])?;
         std::thread::park_timeout(TICK);
     };
@@ -366,6 +503,56 @@ mod tests {
 
     use super::*;
     use ca_core::clock::FakeClock;
+
+    #[tokio::test]
+    async fn shutting_down_one_worker_log_socket_preserves_other_producers() {
+        let (reader, events) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        events.set_nonblocking(true).unwrap();
+        let reader = tokio::net::UnixDatagram::from_std(reader).unwrap();
+        let supervisor = LogLink {
+            policy: File::open("/dev/null").unwrap(),
+            events,
+        };
+        let child = |link: &WorkerLogs| {
+            LogLink::take(
+                &mut ca_ipc::channel::take_bootstrap(link.bootstrap.as_fd())
+                    .unwrap()
+                    .into_iter(),
+            )
+            .unwrap()
+        };
+        let id = "0123456789abcdef0123456789abcdef";
+        let first = supervisor.isolate(None).unwrap();
+        let second = supervisor.isolate(Some(&format!("{id}.{id}"))).unwrap();
+        child(&first)
+            .events
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        supervisor.events.send(b"supervisor").unwrap();
+        let sibling = child(&second);
+        sibling.events.send(&[1; 1100]).unwrap();
+        let forged = br#"{"level":"INFO","target":"ca_camera_password_sentinel","message":"worker ready","camera_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","other":"sentinel"}"#;
+        sibling.events.send(forged).unwrap();
+        let mut buf = [0; 1024];
+        let n = reader.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"supervisor");
+        let n = reader.recv(&mut buf).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&buf[..n]).unwrap(),
+            serde_json::json!({"level":"INFO","message":"worker ready","target":"ca_worker","camera_id":id})
+        );
+    }
+
+    #[test]
+    fn an_ungrouped_worker_cannot_claim_a_camera() {
+        let bytes = br#"{"level":"WARN","target":"ca_worker::live","message":"event at line 42","camera_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        let record = worker_record(bytes, None).unwrap();
+        let line: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert!(line["camera_id"].is_null());
+        assert_eq!(line["target"], "ca_worker::live");
+        assert!(worker_record(b"invalid", None).is_none());
+    }
 
     #[test]
     fn listener_registration_failure_refuses_core_startup() {

@@ -24,7 +24,7 @@ LOG="$DIR/ca-server.log"
 
 "$CA_SERVER" serve --socket "$SOCKET" \
   --webrtc-udp-listen 127.0.0.1:0 --webrtc-tcp-listen off \
-  --log-format json --log-level warn 2>"$LOG" &
+  --log-format json --log-level warn >"$LOG" 2>&1 &
 DAEMON=$!
 
 i=0

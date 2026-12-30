@@ -185,7 +185,7 @@ impl Drop for SocketDir {
     }
 }
 
-/// A running `ca-server serve` with its stderr lines streamed to the test.
+/// A running `ca-server serve` with its stdout lines streamed to the test.
 /// Dropping it before [`Daemon::terminate`], as a panicking test does,
 /// kills the daemon: a dropped [`Child`] is never killed by `std`, and
 /// nextest does not kill a test's process group when the test fails.
@@ -207,15 +207,15 @@ impl Daemon {
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::inherit());
         for (key, value) in env {
             command.env(key, value);
         }
         let mut child = command.spawn().expect("daemon starts");
-        let stderr = child.stderr.take().expect("stderr piped");
+        let stdout = child.stdout.take().expect("stdout piped");
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
+            for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 if tx.send(line).is_err() {
                     break;

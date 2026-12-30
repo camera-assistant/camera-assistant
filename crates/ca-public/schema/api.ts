@@ -20,6 +20,10 @@ export type Input = { "enabled": boolean; "external_ids": Record<string, string>
 
 export type Line = { "camera_id"?: string | null; "level": string; "message": string; "target": string };
 
+export type LogLevel = "off" | "error" | "warn" | "info" | "debug" | "trace";
+
+export type LogOverrides = { "core"?: LogLevel | null; "supervisor"?: LogLevel | null; "worker"?: LogLevel | null };
+
 export type Login = { "password": string; "username": string; "token"?: never } | { "token": string; "password"?: never; "username"?: never } | Record<string, never>;
 
 export type Mode = "off" | "events" | "continuous";
@@ -32,7 +36,7 @@ export type Recording = { "mode": Mode; "pre_roll": number; "streams": Array<Str
 
 export type Reply = { "message_id": string; "result": Output } | { "details": string; "error_code": Code; "message_id": string };
 
-export type Request = { "message_id": string } & ({ "args": Login; "command": "auth/login" } | { "args": { "home_assistant"?: boolean; "name": string }; "command": "auth/token_create" } | { "args": Record<string, never>; "command": "auth/tokens_list" } | { "args": { "id": string }; "command": "auth/token_revoke" } | { "args": Record<string, never>; "command": "health/get" } | { "args": Record<string, never>; "command": "server/info" } | { "args": Record<string, never>; "command": "subscribe_events" } | { "args": Record<string, never>; "command": "cameras/list" } | { "args": { "id": string }; "command": "cameras/get" } | { "args": { "camera": Input; "credentials"?: Credentials | null }; "command": "cameras/add" } | { "args": Edit; "command": "cameras/update" } | { "args": { "id": string }; "command": "cameras/remove" } | { "args": Record<string, never>; "command": "logs/get" });
+export type Request = { "message_id": string } & ({ "args": Login; "command": "auth/login" } | { "args": { "home_assistant"?: boolean; "name": string }; "command": "auth/token_create" } | { "args": Record<string, never>; "command": "auth/tokens_list" } | { "args": { "id": string }; "command": "auth/token_revoke" } | { "args": Record<string, never>; "command": "health/get" } | { "args": Record<string, never>; "command": "server/info" } | { "args": Record<string, never>; "command": "subscribe_events" } | { "args": Record<string, never>; "command": "cameras/list" } | { "args": { "id": string }; "command": "cameras/get" } | { "args": { "camera": Input; "credentials"?: Credentials | null }; "command": "cameras/add" } | { "args": Edit; "command": "cameras/update" } | { "args": { "id": string }; "command": "cameras/remove" } | { "args": { "level": LogLevel; "overrides"?: LogOverrides }; "command": "logs/set_level" } | { "args": Record<string, never>; "command": "logs/get" });
 
 export type ServerInfo = { "min_supported_schema_version": number; "schema_version": number; "server_id": string; "server_version": string };
 

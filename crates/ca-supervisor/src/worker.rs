@@ -22,6 +22,15 @@
 
 mod camera;
 
+/// Registry groups append a private credential revision to the camera id.
+pub(crate) fn log_camera(group: &str) -> &str {
+    let valid = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    match group.split_once('.') {
+        Some((id, revision)) if valid(id) && valid(revision) => id,
+        _ => group,
+    }
+}
+
 use std::io;
 use std::net::UdpSocket;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -243,11 +252,16 @@ impl WorkerManager {
 
     /// Starts a worker that may connect to `connect_ports` on its camera.
     /// Must run inside the runtime.
+    pub fn spawn(&self, connect_ports: &[u16]) -> Result<Worker, SpawnError> {
+        self.spawn_for(connect_ports, None)
+    }
+
+    /// The explicit camera id stays with the worker across every source task.
     #[expect(
         clippy::disallowed_methods,
         reason = "the one place that spawns a process"
     )]
-    pub fn spawn(&self, connect_ports: &[u16]) -> Result<Worker, SpawnError> {
+    fn spawn_for(&self, connect_ports: &[u16], camera: Option<&str>) -> Result<Worker, SpawnError> {
         let (channel, theirs) = Channel::pair().map_err(SpawnError::Channel)?;
         let (datagrams_ours, datagrams_theirs) =
             ca_ipc::datagram::datagram_pair().map_err(SpawnError::Datagrams)?;
@@ -304,6 +318,17 @@ impl WorkerManager {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        let logs = crate::tree::worker_logs(camera)
+            .map_err(SpawnError::Channel)?
+            .map(|link| {
+                command
+                    .stdout(Stdio::from(link.bootstrap))
+                    .arg("--log-link");
+                link.relay
+            });
+        if let Some(id) = camera {
+            command.arg(format!("--camera-id={}", log_camera(id)));
+        }
         let child = command.spawn().map_err(|source| SpawnError::Spawn {
             binary: self.config.binary.clone(),
             source,
@@ -319,7 +344,7 @@ impl WorkerManager {
                 uplink(turn, ours, relay_owner),
             ))
         });
-        tracing::info!(pid, connect_ports = ?connect_ports, "worker spawned");
+        tracing::info!(camera_id = camera.map(log_camera), pid, connect_ports = ?connect_ports, "worker spawned");
         Ok(Worker {
             pid,
             child: Lifetime::Process(child),
@@ -328,6 +353,7 @@ impl WorkerManager {
             clock: Arc::clone(&self.clock),
             events,
             reader,
+            _logs: logs,
             _uplink: uplink,
             relay_owner,
             datagrams: Arc::new(datagrams),
@@ -617,6 +643,8 @@ pub struct Worker {
     events: mpsc::Receiver<WorkerEvent>,
     /// The relay task.
     reader: JoinHandle<()>,
+    /// Each worker has an independent, nonblocking log relay.
+    _logs: Option<AbortOnDropHandle<()>>,
     /// The task reading the datagram channel for the TCP relays, which
     /// ends with the worker.
     _uplink: Option<AbortOnDropHandle<()>>,
@@ -1088,7 +1116,14 @@ impl Worker {
     /// write's own deadline ([`CONTROL_WRITE_DEADLINE`]) runs out,
     /// whichever comes first, and one whose channel was given up on gets no
     /// message at all.
-    pub async fn stop(mut self, budget: Duration) -> ExitStatus {
+    pub async fn stop(self, budget: Duration) -> ExitStatus {
+        self.stop_with_cause(budget).await.0
+    }
+
+    /// Return the exit status and whether supervision initiated a kill.
+    /// Stream leases can disappear before the process exit becomes observable.
+    async fn stop_with_cause(mut self, budget: Duration) -> (ExitStatus, bool) {
+        use std::os::unix::process::ExitStatusExt as _;
         let deadline_ms = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
         let pid = self.pid;
         let over = self.clock.sleep(budget);
@@ -1106,6 +1141,7 @@ impl Worker {
             () = over => {
                 if let Lifetime::Process(child) = &mut self.child {
                     tracing::warn!(pid = self.pid, budget_ms = deadline_ms, "worker missed the shutdown budget; killing");
+                    self.killed = true;
                     let _already_gone = child.start_kill();
                     child.wait().await
                 } else {
@@ -1115,11 +1151,16 @@ impl Worker {
             }
         };
         self.reader.abort();
-        match status {
+        let exit = match status {
             Ok(status) => {
                 match self.child {
                     Lifetime::Process(_) => {
-                        tracing::info!(pid = self.pid, code = status.code(), "worker exited");
+                        tracing::info!(
+                            pid = self.pid,
+                            code = status.code(),
+                            signal = status.signal(),
+                            "worker exited"
+                        );
                     }
                     Lifetime::Stream(_) => tracing::info!(pid, "camera source channel retired"),
                 }
@@ -1129,7 +1170,8 @@ impl Worker {
                 tracing::error!(pid = self.pid, error = %err, "worker exit could not be observed");
                 ExitStatus::default()
             }
-        }
+        };
+        (exit, self.killed)
     }
 }
 

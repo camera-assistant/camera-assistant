@@ -3797,6 +3797,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn camera_exit_after_the_last_private_channel_still_counts_once() {
+        use rustix::process::{Pid, Signal, kill_process};
+        let dir = private_dir("exit-after-lease");
+        let shared = ready_camera(&dir);
+        let (_tx, demand) = watch::channel(PRELOAD);
+        let spec =
+            driver_on(&shared, demand)
+                .spec
+                .source_spec(vec![], BackoffPosition::default(), 0);
+        let worker = shared
+            .manager
+            .camera_stream("front", vec![], spec, &shared)
+            .await
+            .unwrap();
+        let pid = Pid::from_raw(i32::try_from(worker.pid()).unwrap()).unwrap();
+        // The owner sees the last private socket go away first. Its process
+        // is still alive and never acknowledges Shutdown.
+        drop(worker);
+        tokio::task::yield_now().await;
+        kill_process(pid, Signal::KILL).unwrap();
+        shared.tracker.close();
+        shared.tracker.wait().await;
+        assert_eq!(shared.lock().worker_restarts, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn private_channel_exit_does_not_consume_the_camera_crash() {
         let dir = private_dir("private-exit");
         let shared = ready_camera(&dir);

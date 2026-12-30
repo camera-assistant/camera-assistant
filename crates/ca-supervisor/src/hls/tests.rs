@@ -261,6 +261,29 @@ fn an_output_ended_before_its_start_refuses_its_creates_with_why() {
     assert_eq!(Start::Starting.outcome(), None);
 }
 
+async fn close_last_session(s: &Supervisor, close: &str) {
+    s.shared
+        .lock()
+        .connections
+        .values_mut()
+        .next()
+        .unwrap()
+        .key
+        .camera = Some("front-camera".into());
+    let captured = Captured::default();
+    let guard = captured.install();
+    assert_eq!(result(call(s, close).await), json!({}));
+    for message in ["LL-HLS session closed", "last session left"] {
+        assert!(
+            captured
+                .lines(message)
+                .iter()
+                .any(|line| line.contains("front-camera"))
+        );
+    }
+    drop(guard);
+}
+
 /// The whole path: `hls/create` starts a framed live output, raises
 /// demand, answers once the worker started it with the MIME type and the
 /// playlist's path, and tells the worker its reader took it; the window
@@ -335,7 +358,7 @@ async fn rfc8216bis_6_2_5_2_an_hls_session_serves_its_output_s_window_until_it_c
     let_assert!(Ok(Ok((HlsReply::Playlist(text), _))) = within(reload).await);
     assert!(text.contains("seg1.m4s"), "{text}");
     let close = json!({ "id": 3, "type": "hls/close", "hls_id": id.as_str() });
-    assert_eq!(result(call(&s, &close.to_string()).await), json!({}));
+    close_last_session(&s, &close.to_string()).await;
     assert_eq!(
         next(&mut events).await,
         json!({ "type": "closed", "hls_id": id.as_str(), "reason": "closed" })
