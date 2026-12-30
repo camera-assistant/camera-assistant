@@ -2,17 +2,29 @@
 
 [RTSP ingest and the ring, step 2](https://github.com/camera-assistant/backlog/blob/main/docs/plans/rtsp-ingest-and-ring.md#steps)
 tracks compatibility in [issue 37](https://github.com/camera-assistant/backlog/issues/37).
-The observer at `fe5d862` tested two saved configurations on 2026-12-30.
-Only one endpoint delivered media. Model, firmware, the availability of a
+The observer at `fe5d862` tested two RTSP endpoints on 2026-12-30.
+Model, firmware, the availability of a
 fixed keyframe setting and RTSPS support remain unconfirmed.
 
 ## Real cameras
 
-**A · Direct Reolink substream (contributor identification).** The supplied
-host, port and path matched the saved substream. The observer returned
-`source_unreachable`. Both test containers reproduced `EHOSTUNREACH` on TCP
-before RTSP negotiation. The saved HTTP-FLV main stream on this host also
-failed to connect. No frames were available to assess compatibility.
+**A · Direct Reolink substream (contributor identification).** The saved
+host was unreachable. With the corrected host and the same credentials, port
+and path, TCP authentication succeeded. The 180-second observation received
+370 H.264 frames at 640×480 and 188 AAC-LC frames. The separate 30-second
+UDP attempt returned `source_timeout`.
+
+TCP playback stalled. The longest observed video gap was 78.933 seconds,
+above the 5-second stall limit. The longest window without an IDR was
+120.711 seconds, above the proposed 60-second limit. These measurements
+include the observation boundaries. Video also stopped arriving, so these
+results cannot establish a 120-second keyframe interval during continuous
+playback. The observer does not run the worker's reconnect policy.
+
+The 10 observed IDRs were spaced 40 frames apart. The largest complete
+video GOP was 134,326 bytes, below 8 MiB. No SPS or PPS changes, recovery-only
+pictures or keyframe flag disagreements were observed. The cause of the
+interruption and whether a bridge would help remain open.
 
 **B · Separate RTSP endpoint.** The main stream the contributor supplied
 earlier matched this entry's host, port and path. Its server identifies
