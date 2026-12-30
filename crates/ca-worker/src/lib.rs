@@ -47,7 +47,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ca_codec::transcode::recording::ToOpus;
 use ca_core::backoff::{BackoffPosition, ReconnectBackoff};
 use ca_core::clock::{Clock, SystemClock};
-use ca_core::clock_map::ClockMapper;
+use ca_core::clock_map::{CameraTimeline, ClockMapper};
 use ca_core::prerecord::{PrerecordBudget, PrerecordShare};
 use ca_core::registry::Registries;
 use ca_core::runner::{ConnectGate, ProbeAsk, ProbeGate, RunnerConfig, RunnerEvent, SourceRunner};
@@ -244,6 +244,8 @@ struct Runner {
 /// set and takes the tracks over at its first keyframe
 /// ([`ca_core::track::Feeds`]).
 struct Standby {
+    /// Only active RTSP connections participate in sender clock agreement.
+    rtsp: bool,
     /// Its runner.
     runner: Runner,
     /// Its staging set, armed once it is live.
@@ -278,6 +280,7 @@ pub async fn serve(
     let (attach, mut requests) = mpsc::channel(1);
     let (stop, shutdown) = watch::channel(None);
     let budget = Arc::new(CameraLimits {
+        timeline: Arc::new(CameraTimeline::new(clock.clone())),
         prerecord: Arc::default(),
         recordings: Arc::new(tokio::sync::Semaphore::new(
             settings
@@ -390,6 +393,8 @@ async fn finish_attachments(
 
 /// Limits shared by the primary and every attached connection.
 struct CameraLimits {
+    /// One timeline across the camera’s connections and reconnects.
+    timeline: Arc<CameraTimeline>,
     /// All recording windows share one budget.
     prerecord: Arc<PrerecordBudget>,
     /// One permit per active recording.
@@ -592,6 +597,7 @@ async fn serve_connection(
     let (probes, probe_asks) = ProbeGate::closed();
     let (signaling, signal_rx) = WorkerSignaling::new();
     let mut serving = Serving {
+        timeline: budget.timeline.clone(),
         camera_control: false,
         share: PrerecordShare::new(Arc::clone(&budget.prerecord)),
         slots: Arc::clone(&budget.recordings),
@@ -680,6 +686,9 @@ async fn drive(
             Some(wake) = watch_running(&mut serving.running) => serving.on_running_wake(wake).await?,
             () = &mut stats_tick => {
                 stats_tick = clock.sleep(STATS_INTERVAL);
+                if matches!(role, Role::Main { .. }) {
+                    serving.timeline.sample_wall();
+                }
                 serving.push_stats().await?;
             }
         }
@@ -737,6 +746,8 @@ impl Reports {
 
 /// What `serve` keeps between control messages.
 struct Serving<'a> {
+    /// One timeline across the camera’s connections and reconnects.
+    timeline: Arc<CameraTimeline>,
     /// The inherited socket owns no source in camera mode.
     camera_control: bool,
     /// This channel's identity once its first source starts.
@@ -1069,7 +1080,7 @@ impl Serving<'_> {
         if self.running.is_some() {
             return Err(Error::SecondSource);
         }
-        self.running = Some(start_source(
+        let source = start_source(
             spec,
             &self.share,
             &self.registries,
@@ -1079,7 +1090,11 @@ impl Serving<'_> {
             &self.backchannels,
             &self.signaling,
             self.runner_tx.clone(),
-        )?);
+        )?;
+        if is_rtsp(spec) {
+            self.timeline.attach(&source.mapper);
+        }
+        self.running = Some(source);
         self.connection = Some(spec.connection_id.clone());
         self.on_prerecord(spec.prerecord_ms);
         Ok(())
@@ -1454,7 +1469,11 @@ impl Serving<'_> {
             Arc::clone(&staging),
             "standby",
         )?;
-        self.standby = Some(Standby { runner, staging });
+        self.standby = Some(Standby {
+            runner,
+            staging,
+            rtsp: is_rtsp(spec),
+        });
         Ok(())
     }
 
@@ -1493,6 +1512,10 @@ impl Serving<'_> {
             "tracks switched to the standby; stopping the old source"
         );
         running.cancel.cancel();
+        self.timeline.detach(&running.mapper);
+        if standby.rtsp {
+            self.timeline.attach(&standby.runner.mapper);
+        }
         let old = Runner {
             cancel: std::mem::replace(&mut running.cancel, standby.runner.cancel),
             mapper: std::mem::replace(&mut running.mapper, standby.runner.mapper),
@@ -1842,6 +1865,11 @@ fn start_source(
         backchannel,
         talker,
     })
+}
+
+/// Exclude unrelated protocols from RTCP agreement for this camera.
+fn is_rtsp(spec: &SourceSpec) -> bool {
+    matches!(&spec.target, SourceTarget::Url(url) if url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("rtsp") || scheme.eq_ignore_ascii_case("rtsps")))
 }
 
 /// A source a spec names, built by its factory, and how the worker wires
@@ -5899,6 +5927,7 @@ mod tests {
         let (runner_tx, runner_rx) = mpsc::channel(64);
         let (standby_tx, standby_rx) = mpsc::channel(64);
         let serving = Serving {
+            timeline: Arc::new(CameraTimeline::new(Arc::new(FakeClock::default()))),
             camera_control: false,
             share: PrerecordShare::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(
@@ -6022,7 +6051,11 @@ mod tests {
             "standby",
         )
         .unwrap();
-        serving.standby = Some(Standby { runner, staging });
+        serving.standby = Some(Standby {
+            runner,
+            staging,
+            rtsp: false,
+        });
         serving.on_switched(1).await.unwrap();
         assert!(serving.standby.is_none() && serving.running.is_none());
         assert_eq!(
@@ -7523,7 +7556,11 @@ mod tests {
             "standby",
         )
         .unwrap();
-        serving.standby = Some(Standby { runner, staging });
+        serving.standby = Some(Standby {
+            runner,
+            staging,
+            rtsp: false,
+        });
         let (_reader, writer) = recording_pipe();
         serving
             .on_start_recording(

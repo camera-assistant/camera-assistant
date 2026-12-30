@@ -267,6 +267,81 @@ fn assert_ended_whole(fetched: &Fetched, recording_id: &str, events: &[Value], r
     );
 }
 
+/// Simulate a substream switching to a different NTP source without
+/// disturbing the RTP cadence or the host wall clock.
+#[derive(Debug, Default)]
+struct SenderClock(std::sync::atomic::AtomicBool);
+
+impl Clock for SenderClock {
+    fn now(&self) -> std::time::Instant {
+        SystemClock.now()
+    }
+
+    fn wall_now(&self) -> std::time::SystemTime {
+        let shifted = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        SystemClock.wall_now() + Duration::from_secs(u64::from(shifted))
+    }
+
+    fn sleep(&self, duration: Duration) -> ca_core::task::BoxFuture<'static, ()> {
+        SystemClock.sleep(duration)
+    }
+}
+
+/// The same worker must report fallback for both tracks when only the
+/// second camera connection's sender clock changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rfc3550_6_4_1_camera_sync_follows_sender_agreement_in_stream_health() {
+    let shifted = Arc::new(SenderClock::default());
+    let config = || CameraConfig {
+        sr_every: 6,
+        ..CameraConfig::default()
+    };
+    let main = FakeCamera::start(config(), Arc::new(SystemClock))
+        .await
+        .unwrap();
+    let sub = FakeCamera::start(config(), shifted.clone()).await.unwrap();
+    let (mut server, dir) = daemon("camera-sync", &[], &[]);
+    server.first("supervisor ready");
+    let mut control = Control::connect(&dir.join("ca-server.sock")).await;
+    for (id, cam) in [("main", &main), ("sub", &sub)] {
+        control
+            .call(
+                json!({"type":"stream/put", "stream_id":id, "camera_id":"front",
+            "sources":[ca_testing::source(&cam.url(), json!({}))], "preload":true,
+            "prerecord_ms":2000}),
+            )
+            .await;
+    }
+    for (disagree, expected) in [
+        (false, "sender_reports"),
+        (true, "arrival"),
+        (false, "sender_reports"),
+    ] {
+        shifted
+            .0
+            .store(disagree, std::sync::atomic::Ordering::Relaxed);
+        within("both streams to report the expected sync mode", async {
+            loop {
+                let mut matched = true;
+                for id in ["main", "sub"] {
+                    let stream = control
+                        .call(json!({"type":"stream/get","stream_id":id}))
+                        .await;
+                    matched &= stream["tracks"][0]["sync"] == expected;
+                }
+                if matched {
+                    break;
+                }
+                SystemClock.sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+    }
+    assert_eq!(server.terminate().0, Some(0));
+    main.stop().await;
+    sub.stop().await;
+}
+
 /// Exercise the persisted registry through the real core, supervisor and
 /// sandboxed worker. Only an authenticated RTSP session can fill each ring.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

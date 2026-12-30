@@ -1,5 +1,9 @@
 //! The clock mapper: from a track's RTP timestamps to the daemon's
-//! monotonic clock, one per source connection, never per source.
+//! monotonic clock. Each connection fits its own RTP timestamps. Active
+//! RTSP connections on a camera share the earliest offset when their
+//! 30-second minima agree within 100 ms. A missing, stale or incompatible
+//! peer report puts them on arrival timing. The camera's wall anchor is
+//! independent of these fits and survives connection resets.
 //!
 //! Without Sender Reports every track of a connection maps by arrival on
 //! one shared base, so the daemon introduces no skew of its own. With them
@@ -249,8 +253,12 @@ impl State {
     /// apart, which fits.
     fn ntp_nanos(base: u64, ntp: u64) -> i64 {
         let diff = i128::from(i64::from_ne_bytes(ntp.wrapping_sub(base).to_ne_bytes()));
+        // Round to the nearest nanosecond. Truncating a fractional NTP
+        // tick down in both directions can put the two connections on
+        // opposite sides of the inclusive camera tolerance.
         let nanos = diff
             .saturating_mul(NANOS_PER_SEC)
+            .saturating_add(1_i128 << 31)
             .checked_shr(32)
             .unwrap_or(0);
         i64::try_from(nanos).unwrap_or(i64::MAX)
@@ -395,10 +403,19 @@ impl State {
             .max_by_key(|lead| lead.unsigned_abs())
     }
 
+    /// The minimum still inside the report window at frame or health time.
+    fn minimum(&self, at: Instant) -> Option<i64> {
+        self.offsets
+            .iter()
+            .filter(|(time, _)| at.saturating_duration_since(*time) <= FIT_WINDOW)
+            .map(|(_, offset)| *offset)
+            .min()
+    }
+
     /// The capture time of `rtp` on `track` from its Sender Reports.
-    fn capture_time(&self, track: TrackId, rtp: u32) -> Option<Instant> {
+    fn capture_time(&self, track: TrackId, rtp: u32, offset: i64) -> Option<Instant> {
         let ntp = self.tracks.get(&track)?.fit?.at(rtp)?;
-        let local = ntp.checked_add(self.offset?)?;
+        let local = ntp.checked_add(offset)?;
         let (_, base) = self.base?;
         let magnitude = Duration::from_nanos(local.unsigned_abs());
         if local >= 0 {
@@ -409,9 +426,179 @@ impl State {
     }
 }
 
+/// Maximum spread of the camera's recent minimum arrival-minus-NTP offsets.
+const CAMERA_TOLERANCE: Duration = Duration::from_millis(100);
+
+/// A segment of the worker's monotonic-to-UTC mapping. An anchor is
+/// immutable so a consumer can finish its old segment after a correction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WallAnchor {
+    /// First monotonic instant of this segment.
+    pub start: Instant,
+    /// Server time sampled at the start, independent of the camera's NTP.
+    wall: std::time::SystemTime,
+}
+
+impl WallAnchor {
+    /// Map a capture time, including a buffered frame before the anchor.
+    pub fn project(self, at: Instant) -> Option<std::time::SystemTime> {
+        if at >= self.start {
+            self.wall.checked_add(at.duration_since(self.start))
+        } else {
+            self.wall.checked_sub(self.start.duration_since(at))
+        }
+    }
+}
+
+/// The worker's single sampler counts consecutive errors in one direction.
+#[derive(Debug, Default)]
+struct Drift {
+    /// Sign and length of the current run, reset by a good sample.
+    streak: i8,
+}
+
+impl Drift {
+    /// Three one-second observations beyond one second, or a step of
+    /// five seconds in either direction, open a new wall-time segment.
+    fn correction(&mut self, anchor: WallAnchor, sample: WallAnchor) -> bool {
+        let expected = anchor.project(sample.start).unwrap_or(anchor.wall);
+        let (sign, error) = match sample.wall.duration_since(expected) {
+            Ok(delta) => (1, delta),
+            Err(delta) => (-1, delta.duration()),
+        };
+        if error <= Duration::from_secs(1) || self.streak.signum() != sign {
+            self.streak = 0;
+        }
+        if error > Duration::from_secs(1) {
+            self.streak = self.streak.saturating_add(sign);
+        }
+        if error >= Duration::from_secs(5) || self.streak.unsigned_abs() >= 3 {
+            self.streak = 0;
+            return true;
+        }
+        false
+    }
+}
+
+/// One camera's active RTSP connections. Only the worker changes membership.
+/// Weak entries keep neither a retired source nor the camera alive.
+#[derive(Debug)]
+pub struct CameraTimeline {
+    /// Shared across all source resets.
+    anchor: ArcSwap<WallAnchor>,
+    /// Only the main channel samples drift, never the attached sources.
+    drift: Mutex<Drift>,
+    /// Clock used to expire reports even when no new reports arrive.
+    clock: Arc<dyn crate::clock::Clock>,
+    /// Readers take a snapshot without blocking source tasks.
+    active: ArcSwap<Vec<std::sync::Weak<ClockMapper>>>,
+}
+
+impl CameraTimeline {
+    /// A worker owns this timeline across source reconnects.
+    pub fn new(clock: Arc<dyn crate::clock::Clock>) -> Self {
+        let anchor = WallAnchor {
+            start: clock.now(),
+            wall: clock.wall_now(),
+        };
+        Self {
+            clock,
+            active: ArcSwap::default(),
+            anchor: ArcSwap::from_pointee(anchor),
+            drift: Mutex::default(),
+        }
+    }
+
+    /// Latest immutable wall mapping for this camera.
+    pub fn anchor(&self) -> WallAnchor {
+        **self.anchor.load()
+    }
+
+    /// Called once per worker stats interval, irrespective of stream count.
+    pub fn sample_wall(&self) {
+        let mut drift = self.drift.lock().unwrap_or_else(PoisonError::into_inner);
+        let sample = WallAnchor {
+            start: self.clock.now(),
+            wall: self.clock.wall_now(),
+        };
+        if drift.correction(self.anchor(), sample) {
+            tracing::warn!(
+                reason = "clock_adjustment",
+                "server wall clock moved; camera timeline re-anchored"
+            );
+            self.anchor.store(Arc::new(sample));
+        }
+    }
+
+    /// Join the active set. A standby joins only when it takes over.
+    pub fn attach(self: &Arc<Self>, mapper: &Arc<ClockMapper>) {
+        let weak = Arc::downgrade(mapper);
+        if mapper.camera.set(self.clone()).is_err() {
+            return;
+        }
+        self.active.rcu(|active| {
+            let mut next = active.as_ref().clone();
+            next.retain(|entry| entry.strong_count() > 0);
+            next.push(weak.clone());
+            next
+        });
+    }
+
+    /// A retired source can still be held by an existing viewer.
+    pub fn detach(&self, mapper: &Arc<ClockMapper>) {
+        self.active.rcu(|active| {
+            let mut next = active.as_ref().clone();
+            next.retain(|entry| !std::ptr::eq(entry.as_ptr(), mapper.as_ref()));
+            next
+        });
+    }
+
+    /// Express every connection's minimum in the caller's NTP and local
+    /// coordinates. A missing or stale report on either side prevents sync.
+    fn offset(&self, own: &ClockMapper, state: &State, at: Instant) -> Option<i64> {
+        let (ntp, local) = state.base?;
+        let active = self.active.load();
+        if active.len() <= 1 {
+            return state.offset;
+        }
+        let mut low = state.minimum(at)?;
+        let mut high = low;
+        let mut paired = false;
+        for entry in active.iter() {
+            if std::ptr::eq(entry.as_ptr(), own) {
+                continue;
+            }
+            let Some(peer) = entry.upgrade() else {
+                continue;
+            };
+            let other = peer.state.load();
+            let (sender, arrival) = other.base?;
+            let distance = arrival.max(local).duration_since(arrival.min(local));
+            let nanos = i64::try_from(distance.as_nanos()).ok()?;
+            let elapsed = if arrival < local {
+                nanos.checked_neg()?
+            } else {
+                nanos
+            };
+            let offset = elapsed
+                .checked_sub(State::ntp_nanos(ntp, sender))?
+                .checked_add(other.minimum(at)?)?;
+            low = low.min(offset);
+            high = high.max(offset);
+            paired = true;
+        }
+        if !paired {
+            return state.offset;
+        }
+        (Duration::from_nanos(high.abs_diff(low)) <= CAMERA_TOLERANCE).then_some(low)
+    }
+}
+
 /// The per-connection clock mapper.
 #[derive(Debug, Default)]
 pub struct ClockMapper {
+    /// Set once when this connection becomes an active RTSP source.
+    camera: std::sync::OnceLock<Arc<CameraTimeline>>,
     /// The state.
     state: ArcSwap<State>,
     /// Serializes writers (the runner's hints, the source's resets), so
@@ -423,6 +610,11 @@ impl ClockMapper {
     /// A mapper that has seen no hints.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The camera's server-time mapping when this source belongs to a worker.
+    pub fn wall_anchor(&self) -> Option<WallAnchor> {
+        self.camera.get().map(|camera| camera.anchor())
     }
 
     /// Records a hint from the source; a Sender Report updates the track's
@@ -470,20 +662,35 @@ impl ClockMapper {
     /// `arrival`: from the track's Sender Reports when it has them,
     /// otherwise the arrival itself, on the connection's shared base.
     pub fn map(&self, track: TrackId, rtp_ts: u32, arrival: Instant) -> Instant {
-        self.state
-            .load()
-            .capture_time(track, rtp_ts)
+        let state = self.state.load();
+        self.offset(&state, track, arrival)
+            .and_then(|offset| state.capture_time(track, rtp_ts, offset))
             .unwrap_or(arrival)
+    }
+
+    /// Both frame mapping and reported health use the same eligibility test.
+    fn offset(&self, state: &State, track: TrackId, at: Instant) -> Option<i64> {
+        let Some(camera) = self.camera.get() else {
+            return state.offset;
+        };
+        let latest = state.tracks.get(&track)?.reports.last()?;
+        if at.saturating_duration_since(latest.arrival) > FIT_WINDOW {
+            return None;
+        }
+        camera.offset(self, state, at)
     }
 
     /// How `track` is mapped now.
     pub fn mode(&self, track: TrackId) -> SyncMode {
-        let synced = self
-            .state
-            .load()
+        let state = self.state.load();
+        let synced = state
             .tracks
             .get(&track)
-            .is_some_and(|clock| clock.fit.is_some());
+            .is_some_and(|clock| clock.fit.is_some())
+            && self
+                .camera
+                .get()
+                .is_none_or(|camera| self.offset(&state, track, camera.clock.now()).is_some());
         if synced {
             SyncMode::SenderReports
         } else {
@@ -1285,5 +1492,116 @@ mod tests {
         }
         let withdrawn_at = withdrawn_at.expect("audio withdrawn");
         assert!((20..40).contains(&withdrawn_at), "after {withdrawn_at} s");
+    }
+
+    #[test]
+    fn rfc3550_6_4_1_camera_shares_only_fresh_agreeing_sender_reports() {
+        let clock = Arc::new(FakeClock::default());
+        let at = clock.now();
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let main = Arc::new(ClockMapper::new());
+        let sub = Arc::new(ClockMapper::new());
+        camera.attach(&main);
+        main.ingest(sr(V0, 90_000, 0, 100, at));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        camera.attach(&sub);
+        assert_eq!(main.mode(V0), SyncMode::Arrival);
+        assert_eq!(main.map(V0, 100, at + ms(10)), at + ms(10));
+        // A different RTP origin and rate, and exactly 100 ms extra delay.
+        sub.ingest(sr(V0, 1_000, 1001, 700, at + ms(1101)));
+        clock.advance(ms(1200));
+        for (mapper, ts) in [(&main, 90_100), (&sub, 699)] {
+            assert_eq!(mapper.mode(V0), SyncMode::SenderReports);
+            assert_eq!(mapper.map(V0, ts, clock.now()), at + ms(1000));
+        }
+        // A late report cannot displace the minimum before it expires.
+        sub.ingest(sr(V0, 1_000, 2001, 1700, at + ms(2401)));
+        clock.advance(ms(28_800));
+        assert_eq!(sub.mode(V0), SyncMode::SenderReports);
+        clock.advance(ms(1));
+        assert_eq!(sub.mode(V0), SyncMode::Arrival);
+        assert_eq!(sub.map(V0, 1700, clock.now()), clock.now());
+        assert_eq!(main.mode(V0), SyncMode::Arrival);
+        let wall = main.wall_anchor().unwrap();
+        main.reset();
+        sub.reset();
+        assert_eq!(sub.wall_anchor(), Some(wall));
+        main.ingest(sr(V0, 90_000, 0, 0, clock.now()));
+        sub.ingest(sr(V0, 90_000, 0, 0, clock.now() + ms(101)));
+        clock.advance(ms(120));
+        for mapper in [&main, &sub] {
+            assert_eq!(mapper.mode(V0), SyncMode::Arrival);
+            assert_eq!(mapper.map(V0, 0, clock.now()), clock.now());
+        }
+        camera.detach(&sub);
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        let replacement = Arc::new(ClockMapper::new());
+        camera.attach(&replacement);
+        assert_eq!(main.mode(V0), SyncMode::Arrival);
+        drop(replacement);
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+    }
+
+    #[test]
+    fn camera_wall_corrections_require_sustained_drift_or_a_large_step() {
+        let at = SystemClock.now();
+        let wall = std::time::SystemTime::UNIX_EPOCH + ms(60_000);
+        let anchor = WallAnchor { start: at, wall };
+        assert_eq!(
+            anchor.project(at.checked_sub(ms(30)).unwrap()),
+            Some(wall - ms(30))
+        );
+        let mut drift = Drift::default();
+        let mut tick = 0;
+        let mut sample = |error: i64| {
+            tick += 1;
+            let start = at + ms(tick * 1000);
+            let expected = wall + ms(tick * 1000);
+            let delta = ms(error.unsigned_abs());
+            drift.correction(
+                anchor,
+                WallAnchor {
+                    start,
+                    wall: if error < 0 {
+                        expected - delta
+                    } else {
+                        expected + delta
+                    },
+                },
+            )
+        };
+        for error in [1001, 1001, 1000, 1001, 1001, -1001, -1001] {
+            assert!(!sample(error));
+        }
+        assert!(sample(-1001));
+        assert!(!sample(4999));
+        assert!(!sample(4999));
+        assert!(sample(4999));
+        assert!(sample(5000));
+        assert!(sample(-5000));
+    }
+
+    #[test]
+    fn wall_step_replaces_one_anchor_for_all_connections_without_rewriting_the_old_one() {
+        let clock = Arc::new(FakeClock::default());
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let main = Arc::new(ClockMapper::new());
+        let sub = Arc::new(ClockMapper::new());
+        camera.attach(&main);
+        camera.attach(&sub);
+        let initial = camera.anchor();
+        camera.sample_wall();
+        assert_eq!(camera.anchor(), initial);
+        let old = WallAnchor {
+            wall: initial.wall - ms(5000),
+            ..initial
+        };
+        camera.anchor.store(Arc::new(old));
+        clock.advance(ms(1000));
+        camera.sample_wall();
+        assert_eq!(main.wall_anchor(), sub.wall_anchor());
+        assert_eq!(camera.anchor().start, clock.now());
+        assert_eq!(camera.anchor().project(clock.now()), Some(clock.wall_now()));
+        assert_eq!(old.project(clock.now()), Some(clock.wall_now() - ms(5000)));
     }
 }

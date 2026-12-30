@@ -1366,7 +1366,11 @@ async fn open_session(
         claim: arbitration.claim,
         orientation: Orientation::from_code(ctx.spec.orientation).unwrap_or_default(),
         limits: ctx.limits,
-        wall: ctx.clock.wall_now(),
+        wall: ctx
+            .mapper
+            .wall_anchor()
+            .and_then(|anchor| anchor.project(now))
+            .unwrap_or_else(|| ctx.clock.wall_now()),
     };
     let (engine, answer) = match ctx.factory.open_session(request, now) {
         Ok(opened) => opened,
