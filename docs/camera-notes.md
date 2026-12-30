@@ -166,15 +166,47 @@ UDP. They exercise the source without changing a contributor's camera.
   enforced the proposed 60-second limit nor exercised the reconnect policy.
 - **Recovery points.** Encode 12 seconds of Annex B video at 5 fps with
   a 30-frame GOP. Insert a recovery-point SEI with a recovery count of four
-  before every fifth non-IDR slice. When remuxing to Matroska, use
+  before every fifth non-IDR slice (NAL type 1). Count across both GOPs.
+  The bytes including the start code are `00 00 00 01 06 06 02 2c 40 80`.
+  When remuxing to Matroska, use
   `-bsf:v 'setts=pts=N/(5*TB):dts=N/(5*TB):duration=1/(5*TB)'` with stream
   copy. FFprobe confirmed 60 packet timestamps spaced 200 ms apart.
-  Loop the file at real time and start observing about one second into
-  playback. Each 16-second run received 80 frames with two IDRs 30 frames
-  apart and 15 recovery-only pictures. Counts depend on when observation
+  Publish the loop to MediaMTX over TCP. About one second later start
+  two readers on the same path, one over TCP and one over UDP. Each
+  16-second session received 80 frames with two IDRs 30 frames apart
+  and 15 recovery-only pictures. Counts depend on when observation
   starts. The source marked all 15 recovery-only pictures as keyframes.
   The observer excluded them under decision 12. This checks signaling only.
   Actual periodic intra refresh still needs testing on a camera that uses it.
+
+### Replay the recovery-point clip
+
+Run `mise exec -- mediamtx crates/ca-testing/mediamtx.yml` in one terminal
+with the [sample ports](../tests/rtsp/README.md) free. In another Bash
+terminal at the repository root, set `clip` to the Matroska file above.
+The publisher uses TCP for both readers. Their arguments select the
+transport from MediaMTX to the observer.
+
+```bash
+(
+  set -eu
+  mise exec -- cargo build --locked -p ca-rtsp --example observe
+  url=rtsp://127.0.0.1:8554/sei
+  "$(mise where http:ffmpeg-lgpl)/bin/ffmpeg" -nostdin -v error -re -stream_loop -1 \
+    -i "$clip" -c copy -f rtsp -rtsp_transport tcp "$url" &
+  publisher=$!
+  trap 'kill "$publisher" 2>/dev/null || true' EXIT
+  sleep 1
+  kill -0 "$publisher"
+  target/debug/examples/observe tcp 16 <<<"$url" &
+  tcp=$!
+  target/debug/examples/observe udp 16 <<<"$url"
+  wait "$tcp"
+)
+```
+
+Check both JSON reports for `spacing_frames` of `[30]` and matching
+positive `recovery_only` and `flag_disagreements` counts in each session.
 
 ## Contribute a camera result
 
