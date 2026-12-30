@@ -1935,6 +1935,10 @@ impl Supervisor {
             Command::LiveCreate(v) => stream(&v.stream_id),
             Command::LiveClose(v) => state.lives.get(&v.live_id).map(|entry| &entry.connection),
             Command::HlsCreate(v) => stream(&v.stream_id),
+            Command::SignalingSubscribe(v) => v.stream_id.as_deref().and_then(stream),
+            Command::SignalingAnswer(v) => state.signaling.connection_for_signal(&v.signal_id),
+            Command::SignalingCandidate(v) => state.signaling.connection_for_signal(&v.signal_id),
+            Command::SignalingError(v) => state.signaling.connection_for_signal(&v.signal_id),
             _ => None,
         };
         let span = connection.map_or_else(tracing::Span::none, |id| state.camera_span(id));
@@ -5073,6 +5077,59 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn signaling_tracks_the_camera_from_subscription_through_disconnect() {
+        let dir = private_dir("signal-camera");
+        let s = Supervisor::new(
+            settings(PathBuf::from("/nonexistent/ca-server.sock")),
+            environment(&blocking_worker(&dir)),
+            Arc::new(SystemClock),
+        );
+        let mut put: Value =
+            serde_json::from_str(&put_signaled("door", "fake-signaled", &json!({}))).unwrap();
+        put["camera_id"] = json!("door-camera");
+        result(call(&s, &put.to_string()).await);
+        let captured = Captured::default();
+        let _logs = captured.install();
+        let mut events = subscription(
+            call_on(
+                &s,
+                1,
+                &json!({"id":2,"type":"signaling/subscribe","stream_id":"door"}),
+            )
+            .await,
+        );
+        let id = offered_signal(&s, 1);
+        assert_eq!(next(&mut events).await["signal_id"], id);
+        for request in [
+            json!({"id":3,"type":"signaling/answer","signal_id":id,"sdp":"v=0\r\n"}),
+            json!({"id":4,"type":"signaling/candidate","signal_id":id,"candidate":""}),
+            json!({"id":5,"type":"signaling/error","signal_id":id,"code":"offline","message":"offline"}),
+        ] {
+            result(call_on(&s, 1, &request).await);
+        }
+        assert!(s.unsubscribed(ConnectionId(1), 2).is_none());
+        for message in [
+            "signaling subscription opened",
+            "signal opened;",
+            "signaling offer relayed",
+            "signaling answer relayed",
+            "signaling candidate relayed",
+            "the client failed the signal",
+            "signal ended with its subscription",
+        ] {
+            assert!(
+                captured
+                    .lines(message)
+                    .iter()
+                    .any(|line| line.contains("door-camera")),
+                "{message}"
+            );
+        }
+        s.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn signaling_commands_reach_the_owner_s_signals_and_end_with_its_subscription() {
         let dir = private_dir("signaling-commands");
         let mut environment = environment(&blocking_worker(&dir));
@@ -7726,7 +7783,10 @@ pub(crate) mod tests {
         let s = with_recordings(&blocking_worker(&dir), Arc::new(SystemClock));
         let captured = Captured::default();
         let _logs = captured.install();
-        result(call(&s, &put("front", "fake://127.0.0.1:1/", false)).await);
+        let mut command: Value =
+            serde_json::from_str(&put("front", "fake://127.0.0.1:1/", false)).unwrap();
+        command["camera_id"] = json!("front-camera");
+        result(call(&s, &command.to_string()).await);
         let mut commands = intercept(&s, 16);
         let (_r1, mut k1) = started(call_on(&s, 1, &recording(1, "front", Some("k1"))).await);
         let (_r2, mut k2) = started(call_on(&s, 1, &recording(2, "front", Some("k2"))).await);
@@ -7751,6 +7811,7 @@ pub(crate) mod tests {
             .stop_recording("nope", RecordingCloseReason::NotFetched);
         assert!(commands.try_recv().is_err(), "one stop");
         let asked = captured.lines("recording stop asked of its worker");
+        assert!(asked[0].contains("front-camera"), "{asked:?}");
         assert!(asked[0].contains("reason=\"session_closed\""), "{asked:?}");
         let again = captured.lines("recording already being stopped");
         assert!(again[0].contains("ending=\"session_closed\""), "{again:?}");

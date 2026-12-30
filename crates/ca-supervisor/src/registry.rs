@@ -683,6 +683,8 @@ impl State {
                 connection.id = id,
                 "connection released"
             );
+            // Keep the camera visible to signaling and live cleanup after removal.
+            let _camera = self.camera_span(id).entered();
             if let Some(camera) = self
                 .connections
                 .remove(id)
