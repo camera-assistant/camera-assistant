@@ -1,6 +1,6 @@
 //! The clock mapper: from a track's RTP timestamps to the daemon's
 //! monotonic clock. Each connection fits its own RTP timestamps. Active
-//! RTSP connections on a camera share the earliest offset when their
+//! RTSP connections on a camera share the earliest slewed offset when their
 //! 30-second minima agree within 100 ms. A missing, stale or incompatible
 //! peer report puts them on arrival timing. The camera's wall anchor is
 //! independent of these fits and survives connection resets.
@@ -585,7 +585,10 @@ impl CameraTimeline {
         }
         let mut low = state.minimum(at)?;
         let mut high = low;
-        let mut paired = false;
+        // Raw minima decide agreement. Of the applied offsets, take
+        // the earliest so a rise still costs at most MAX_SLEW per report.
+        // Expiration alone must never move the shared capture time.
+        let mut applied = state.offset?;
         for entry in active.iter() {
             if std::ptr::eq(entry.as_ptr(), own) {
                 continue;
@@ -602,17 +605,13 @@ impl CameraTimeline {
             } else {
                 nanos
             };
-            let offset = elapsed
-                .checked_sub(State::ntp_nanos(ntp, sender))?
-                .checked_add(other.minimum(at)?)?;
+            let base = elapsed.checked_sub(State::ntp_nanos(ntp, sender))?;
+            let offset = base.checked_add(other.minimum(at)?)?;
+            applied = applied.min(base.checked_add(other.offset?)?);
             low = low.min(offset);
             high = high.max(offset);
-            paired = true;
         }
-        if !paired {
-            return state.offset;
-        }
-        (Duration::from_nanos(high.abs_diff(low)) <= CAMERA_TOLERANCE).then_some(low)
+        (Duration::from_nanos(high.abs_diff(low)) <= CAMERA_TOLERANCE).then_some(applied)
     }
 }
 
@@ -1569,6 +1568,44 @@ mod tests {
         camera.attach(&next);
         assert_eq!(camera.active.load().len(), 2);
         assert_eq!(main.mode(V0), SyncMode::Arrival);
+    }
+
+    #[test]
+    fn rfc3550_6_4_1_shared_offset_slews_only_on_reports_after_both_minima_expire() {
+        let clock = Arc::new(FakeClock::default());
+        let at = clock.now();
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let main = Arc::new(ClockMapper::new());
+        let sub = Arc::new(ClockMapper::new());
+        for mapper in [&main, &sub] {
+            camera.attach(mapper);
+            mapper.ingest(sr(V0, 1000, 0, 0, at));
+            mapper.ingest(sr(V0, 1000, 10_000, 10_000, at + ms(10_200)));
+        }
+        clock.advance(ms(30_001));
+        let check = |delay: u64| {
+            for mapper in [&main, &sub] {
+                assert_eq!(mapper.mode(V0), SyncMode::SenderReports);
+                assert_eq!(mapper.map(V0, 29_000, clock.now()), at + ms(29_000 + delay));
+            }
+        };
+        // Both raw minima rose 200 ms. Reading health or mapping frames
+        // must not advance either connection's applied offset.
+        check(0);
+        check(0);
+        let report = sr(V0, 1000, 30_000, 30_000, at + ms(30_200));
+        clock.advance(ms(199));
+        main.ingest(report);
+        check(0);
+        sub.ingest(report);
+        check(5);
+        check(5);
+        // A shorter transit time immediately lowers the shared offset.
+        clock.advance(ms(800));
+        main.ingest(sr(V0, 1000, 31_000, 31_000, clock.now()));
+        assert_eq!(sub.mode(V0), SyncMode::Arrival);
+        sub.ingest(sr(V0, 1000, 31_000, 31_000, clock.now()));
+        check(0);
     }
 
     #[test]

@@ -148,7 +148,10 @@ the sender timestamps the media.
 
 The worker compares the minimum across accepted reports on each active
 RTSP connection, using a 30-second window. When the spread is at most
-100 ms it uses the earliest offset. Missing, stale or disagreeing connection
+100 ms it uses the earliest of the connections’ applied offsets. Each
+offset drops immediately and rises by at most 5 ms per accepted report.
+Expiring a minimum alone does not advance capture times while the streams
+remain synchronized. Missing, stale or disagreeing connection
 reports cause arrival timing. A track also needs its own fresh report to
 use sender timing. Check `tracks[].sync` for `arrival` or `sender_reports`.
 
