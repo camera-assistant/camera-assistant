@@ -2872,13 +2872,13 @@ mod tests {
     #[tokio::test]
     async fn clock_adjustments_mark_pre_roll_and_live_video_once_without_stretching_media() {
         let mut rig = Rig::new(None);
-        rig.timeline = Arc::new(CameraTimeline::new(Arc::new(SteppingWall(
-            rig.clock.clone(),
-            rig.t0,
-        ))));
+        let wall = Arc::new(SteppingWall(rig.clock.clone(), rig.t0));
+        rig.timeline = Arc::new(CameraTimeline::new(wall.clone()));
+        let first_step = wall.sleep(Duration::from_millis(200));
         rig.video_frame(0, 0, true, 16);
         rig.video_frame(100, 2, false, 16);
         rig.advance_to(200);
+        first_step.await;
         rig.timeline.sample_wall();
         rig.video_frame(200, 4, false, 16);
         let reader = rig.start(spec(500, LONG, false));

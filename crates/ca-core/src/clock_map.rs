@@ -1523,6 +1523,8 @@ mod tests {
         let main = Arc::new(ClockMapper::new());
         let sub = Arc::new(ClockMapper::new());
         camera.attach(&main);
+        camera.attach(&main);
+        assert_eq!(camera.active.load().len(), 1);
         main.ingest(sr(V0, 90_000, 0, 100, at));
         assert_eq!(main.mode(V0), SyncMode::SenderReports);
         camera.attach(&sub);
@@ -1538,6 +1540,7 @@ mod tests {
         // A late report cannot displace the minimum before it expires.
         sub.ingest(sr(V0, 1_000, 2001, 1700, at + ms(2401)));
         clock.advance(ms(28_800));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
         assert_eq!(sub.mode(V0), SyncMode::SenderReports);
         clock.advance(ms(1));
         assert_eq!(sub.mode(V0), SyncMode::Arrival);
@@ -1561,6 +1564,32 @@ mod tests {
         assert_eq!(main.mode(V0), SyncMode::Arrival);
         drop(replacement);
         assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        let next = Arc::new(ClockMapper::new());
+        camera.attach(&next);
+        assert_eq!(camera.active.load().len(), 2);
+        assert_eq!(main.mode(V0), SyncMode::Arrival);
+    }
+
+    #[test]
+    fn rfc3550_6_4_1_camera_expires_the_minimum_even_with_recent_reports() {
+        let clock = Arc::new(FakeClock::default());
+        let at = clock.now();
+        let camera = Arc::new(CameraTimeline::new(clock.clone()));
+        let main = Arc::new(ClockMapper::new());
+        let sub = Arc::new(ClockMapper::new());
+        camera.attach(&main);
+        camera.attach(&sub);
+        main.ingest(sr(V0, 1000, 0, 0, at));
+        sub.ingest(sr(V0, 1000, 0, 0, at + ms(150)));
+        sub.ingest(sr(V0, 1000, 1000, 1000, at + ms(1050)));
+        sub.ingest(sr(V0, 1000, 2000, 2000, at + ms(2150)));
+        main.ingest(sr(V0, 1000, 2000, 2000, at + ms(2000)));
+        clock.advance(ms(31_050));
+        assert_eq!(main.mode(V0), SyncMode::SenderReports);
+        assert_eq!(sub.map(V0, 2000, clock.now()), at + ms(2000));
+        clock.advance(ms(1));
+        assert_eq!(main.mode(V0), SyncMode::Arrival);
+        assert_eq!(sub.mode(V0), SyncMode::Arrival);
     }
 
     #[test]

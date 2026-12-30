@@ -7529,6 +7529,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn only_active_rtsp_sources_join_the_camera_timeline() {
+        let settings = settings();
+        let (mut serving, _rx) = serving(&settings);
+        let mut registries = Registries::default();
+        registries
+            .sources
+            .register(Arc::new(FakeSourceFactory::new(&["fake", "rtsp", "rtsps"])))
+            .unwrap();
+        serving.registries = Arc::new(registries);
+        serving.on_run_source(&spec("fake://cam/", "null")).unwrap();
+        assert_eq!(serving.running.as_ref().unwrap().mapper.wall_anchor(), None);
+        for url in ["rtsp://cam/", "rtsps://cam/"] {
+            serving.on_switch_source(&spec(url, "null")).await.unwrap();
+            assert_eq!(
+                serving
+                    .standby
+                    .as_ref()
+                    .unwrap()
+                    .runner
+                    .mapper
+                    .wall_anchor(),
+                None
+            );
+            serving.on_switched(1).await.unwrap();
+            assert_eq!(
+                serving.running.as_ref().unwrap().mapper.wall_anchor(),
+                Some(serving.timeline.anchor())
+            );
+        }
+        serving.running.as_ref().unwrap().cancel.cancel();
+    }
+
     /// A recording the worker starts after the tracks switched but before it
     /// hears of the switch runs on: it subscribes to the new source alone,
     /// the ring cleared at the switch, and the switch leaves the recordings

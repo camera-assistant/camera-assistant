@@ -116,6 +116,49 @@ timeout. No run showed an SPS or PPS change, a recovery-only picture or a
 keyframe flag disagreement. Cameras that change PPS or use periodic intra
 refresh still need testing.
 
+## Step 3 · Session and clock checks
+
+On 2026-12-30 we checked the SDP and RTCP reports for the four direct
+streams above for [issue 38](https://github.com/camera-assistant/backlog/issues/38).
+Each SDP advertised one video and one audio track. Selecting the first
+track **of each kind** matched the video size and audio codec previously
+received by the RTSP source, including when audio came first.
+
+| Endpoint | SDP order | H.264 main / sub | Audio | Authentication |
+|---|---|---|---|---|
+| A | Video, audio | 2560×1920 / 640×480 | AAC | Digest |
+| B | Audio, video | 1920×1080 / 1024×576 | AAC | None required |
+
+For each endpoint we opened both streams together for 35 seconds. After a
+5-second warm-up we compared the minimum local arrival time minus sender
+NTP time over the same 30 seconds on each stream. These are independent
+measurements by track kind, before the worker's fit and rejection rules.
+
+| Endpoint | Kind | Main / sub reports | Absolute difference between minima |
+|---|---|---|---:|
+| A | Video | 5 / 4 | 2.374 ms |
+| A | Audio | 5 / 5 | 0.870 ms |
+| B | Video | 2 / 1 | 40.827 ms |
+| B | Audio | 3 / 3 | 0.108 ms |
+
+All four differences were within 100 ms. Only one substream video report
+arrived on B in this window, so repeat the measurement before drawing
+conclusions about long-term agreement. Reports cannot reveal delays before
+the sender timestamps the media.
+
+The worker compares the minimum across accepted reports on each active
+RTSP connection, using a 30-second window. When the spread is at most
+100 ms it uses the earliest offset. Missing, stale or disagreeing connection
+reports cause arrival timing. A track also needs its own fresh report to
+use sender timing. Check `tracks[].sync` for `arrival` or `sender_reports`.
+
+The camera keeps one server wall-clock anchor across reconnects. The
+worker samples it once per second and resets it on a step of at least
+5 seconds or after three consecutive errors over 1 second in the same
+direction. Recordings report a zero-duration `clock_adjustment` gap when
+video crosses the change, including during pre-roll. Media duration stays
+on the monotonic timeline.
+
 ## Sample results
 
 On 2026-12-30, on x86-64 Linux with MediaMTX 1.21.4 and FFmpeg 9.0.2,
