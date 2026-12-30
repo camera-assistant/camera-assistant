@@ -162,7 +162,8 @@ UDP. They exercise the source without changing a contributor's camera.
   stretch without an IDR was 61,999 ms, exceeding the proposed 60-second
   threshold despite continuous video. This maximum includes the start
   and end of the observation window, so it cannot tell us the exact time
-  between the two IDRs. The observer does not reconnect on timeout.
+  between the two IDRs. The observer only measures gaps. This test neither
+  enforced the proposed 60-second limit nor exercised the reconnect policy.
 - **Recovery points.** Insert a recovery-point SEI with a recovery count
   of four before every fifth non-IDR slice in a synthetic Annex B stream
   with a 30-frame GOP. Each 16-second run saw six IDRs and 33 recovery-only
