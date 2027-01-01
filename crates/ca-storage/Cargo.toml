@@ -11,6 +11,16 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[dependencies]
+bytes = { workspace = true }
+ca-core = { workspace = true }
+futures-util = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 
