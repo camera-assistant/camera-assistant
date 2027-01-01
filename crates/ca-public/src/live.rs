@@ -2,8 +2,10 @@
 //! [`LiveRequest`]s and answers with [`Event`]s, so this crate needs no
 //! knowledge of the supervisor protocol.
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::timeout;
 
 use crate::{Code, Event, IceServer, auth};
 
@@ -48,6 +50,10 @@ impl Live {
 /// page full of cameras.
 const QUEUE: usize = 256;
 
+/// The longest a socket waits for the service's reply. Meanwhile it sees
+/// neither its client leave nor its token revoked.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The live sessions that one socket opened. Dropping it closes them.
 pub(crate) struct Viewer {
     live: Live,
@@ -89,11 +95,18 @@ impl Viewer {
                 reply,
             })
             .await;
-        if let Err(code) = opened {
-            self.sessions.remove(&session_id);
-            return Err(code);
+        match opened {
+            Some(Ok(())) => Ok(session_id),
+            Some(Err(code)) => {
+                self.sessions.remove(&session_id);
+                Err(code)
+            }
+            None => {
+                // It may still open.
+                let _ = self.close(session_id);
+                Err(Code::StreamUnavailable)
+            }
         }
-        Ok(session_id)
     }
 
     pub async fn candidate(
@@ -114,6 +127,7 @@ impl Viewer {
             reply,
         })
         .await
+        .unwrap_or(Err(Code::StreamUnavailable))
     }
 
     pub fn close(&mut self, session_id: String) -> Result<(), Code> {
@@ -142,13 +156,15 @@ impl Viewer {
         }
     }
 
+    /// The service's reply. `None` when it took too long.
     async fn ask(
         &self,
         request: impl FnOnce(oneshot::Sender<Result<(), Code>>) -> LiveRequest,
-    ) -> Result<(), Code> {
+    ) -> Option<Result<(), Code>> {
         let (reply, answer) = oneshot::channel();
         let _ = self.live.0.send(request(reply));
-        answer.await.unwrap_or(Err(Code::StreamUnavailable))
+        let answer = timeout(REPLY_TIMEOUT, answer).await.ok()?;
+        Some(answer.unwrap_or(Err(Code::StreamUnavailable)))
     }
 }
 

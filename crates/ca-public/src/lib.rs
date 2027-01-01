@@ -276,7 +276,9 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
             event = viewer.next() => {
                 // A client that missed an event must connect and offer again.
                 let Some(event) = event else { break };
-                if !send(&mut socket, &event).await {
+                if let Some(event) = s.authorized_read(|| event)
+                    && !send(&mut socket, &event).await
+                {
                     break;
                 }
                 continue;
@@ -569,14 +571,20 @@ async fn live(
             ice_servers,
         } => {
             let registry = s.registry.clone();
+            let auth = s.auth.clone();
+            let token = s.identity.as_ref().and_then(|p| p.token.clone());
             // The registry stays locked while it writes to disk.
             let stream = spawn_blocking_named("public.live", move || {
-                registry.lock().ok().map(|r| r.live_stream(&camera_id))
+                let registry = registry.lock().ok()?;
+                // A revocation holds this lock, so none is under way here.
+                let revoked = token.is_some_and(|id| !auth.active.borrow().contains(&id));
+                Some((!revoked).then(|| registry.live_stream(&camera_id)))
             })
             .await
             .ok()
             .flatten()
             .ok_or_else(|| refused(Code::InternalError))?
+            .ok_or((Code::Unauthorized, "Authentication required"))?
             .map_err(|_| (Code::NotFound, "Camera not found"))?
             .ok_or_else(|| refused(Code::StreamUnavailable))?;
             let session_id = viewer

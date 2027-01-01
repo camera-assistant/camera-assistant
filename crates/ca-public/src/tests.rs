@@ -1455,3 +1455,63 @@ async fn revoked_token_cannot_start_live_view_and_ends_its_sessions() {
     let refused = timeout(Duration::from_secs(3), live(&s, &mut viewer, command)).await;
     assert!(matches!(refused, Ok(Err((Code::Unauthorized, _)))));
 }
+
+#[tokio::test]
+async fn token_revoked_while_an_offer_waits_for_the_registry_starts_no_session() {
+    let (service, mut requests) = Live::channel();
+    let mut s = services(Some(Owner::Local));
+    s.live = service;
+    s.identity.as_mut().unwrap().token = Some("session".into());
+    s.auth.active.send_replace(vec!["session".into()]);
+    let mut viewer = Viewer::new(s.live.clone());
+    let command = Command::LiveOffer {
+        camera_id: "front".into(),
+        sdp: "v=0".into(),
+        ice_servers: None,
+    };
+    let registry = s.registry.clone();
+    let locked = registry.lock().unwrap();
+    let mut pending = std::pin::pin!(live(&s, &mut viewer, command));
+    // Passes the check on entry, then waits for the registry.
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(pending.as_mut().poll(&mut context).is_pending());
+    s.auth.active.send_replace(vec![]);
+    drop(locked);
+    assert!(matches!(pending.await, Err((Code::Unauthorized, _))));
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_requests_wait_ten_seconds_for_a_reply_and_close_an_unanswered_offer() {
+    let (service, mut requests) = Live::channel();
+    let mut viewer = Viewer::new(service);
+    let asked = tokio::time::Instant::now();
+    let unanswered = viewer.offer("front.main".into(), "v=0".into(), None).await;
+    assert!(matches!(unanswered, Err(Code::StreamUnavailable)));
+    assert_eq!(asked.elapsed(), Duration::from_secs(10));
+    // The service can still open the session, so it is told to end it.
+    let Some(LiveRequest::Offer {
+        session_id,
+        reply: _unanswered,
+        ..
+    }) = requests.recv().await
+    else {
+        panic!("no offer");
+    };
+    assert_eq!(closed(&mut requests).await, Some(session_id));
+
+    let accept = async {
+        let Some(LiveRequest::Offer { reply, .. }) = requests.recv().await else {
+            panic!("no offer");
+        };
+        reply.send(Ok(())).unwrap();
+    };
+    let offered = viewer.offer("front.main".into(), "v=0".into(), None);
+    let (session_id, ()) = tokio::join!(offered, accept);
+    let asked = tokio::time::Instant::now();
+    let unanswered = viewer
+        .candidate(session_id.unwrap(), "candidate:1".into(), None, None)
+        .await;
+    assert!(matches!(unanswered, Err(Code::StreamUnavailable)));
+    assert_eq!(asked.elapsed(), Duration::from_secs(10));
+}
