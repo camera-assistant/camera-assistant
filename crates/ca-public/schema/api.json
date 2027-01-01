@@ -124,15 +124,29 @@
       ]
     },
     "Code": {
-      "type": "string",
-      "enum": [
-        "invalid_request",
-        "unauthorized",
-        "forbidden",
-        "not_found",
-        "conflict",
-        "read_only",
-        "internal_error"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "invalid_request",
+            "unauthorized",
+            "forbidden",
+            "not_found",
+            "conflict",
+            "read_only",
+            "internal_error"
+          ]
+        },
+        {
+          "description": "The camera has no stream to play now. Trying again later can help.",
+          "type": "string",
+          "const": "stream_unavailable"
+        },
+        {
+          "description": "Too many live sessions, or too many candidates for one.",
+          "type": "string",
+          "const": "limit_reached"
+        }
       ]
     },
     "Confirm": {
@@ -308,6 +322,110 @@
             "event",
             "data"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "object",
+              "properties": {
+                "sdp": {
+                  "type": "string"
+                },
+                "session_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "session_id",
+                "sdp"
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "live_answer"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "object",
+              "properties": {
+                "candidate": {
+                  "description": "Empty after the last candidate.",
+                  "type": "string"
+                },
+                "sdp_mid": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "sdp_mline_index": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "session_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "session_id",
+                "candidate"
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "live_candidate"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ]
+        },
+        {
+          "description": "The last event of a session, unless the client closed it.",
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "$ref": "#/$defs/LiveEnd"
+                },
+                "details": {
+                  "type": "string"
+                },
+                "session_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "session_id",
+                "code",
+                "details"
+              ]
+            },
+            "event": {
+              "type": "string",
+              "const": "live_closed"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ]
         }
       ]
     },
@@ -343,6 +461,35 @@
         "ok",
         "warning",
         "error"
+      ]
+    },
+    "IceServer": {
+      "description": "A server for ICE, as in the browser's `RTCIceServer`. Its credential is\nnever printable or serializable.",
+      "type": "object",
+      "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "urls": {
+          "description": "`stun:`, `turn:` or `turns:` URLs.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "username": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "urls"
       ]
     },
     "Input": {
@@ -459,6 +606,61 @@
         "level",
         "target",
         "message"
+      ]
+    },
+    "LiveEnd": {
+      "description": "Why a live session ended.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "source_unreachable",
+            "source_auth_failed",
+            "source_timeout",
+            "source_protocol_error",
+            "source_ended",
+            "source_not_live",
+            "invalid_sdp",
+            "no_video_track",
+            "shutting_down",
+            "internal_error"
+          ]
+        },
+        {
+          "description": "The viewer closed its peer connection.",
+          "type": "string",
+          "const": "peer_closed"
+        },
+        {
+          "description": "The server closed the session.",
+          "type": "string",
+          "const": "session_closed"
+        },
+        {
+          "description": "The camera was removed or disabled.",
+          "type": "string",
+          "const": "stream_deleted"
+        },
+        {
+          "description": "The camera has another address or codec. A new offer can play it.",
+          "type": "string",
+          "const": "stream_changed"
+        },
+        {
+          "description": "The part of the server that plays the camera stopped and restarts.",
+          "type": "string",
+          "const": "worker_crashed"
+        },
+        {
+          "description": "No network path between the viewer and the server.",
+          "type": "string",
+          "const": "ice_failed"
+        },
+        {
+          "description": "The offer lists no codec that the camera sends.",
+          "type": "string",
+          "const": "video_codec_unsupported"
+        }
       ]
     },
     "LogLevel": {
@@ -601,6 +803,18 @@
           "items": {
             "$ref": "#/$defs/HealthItem"
           }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "session_id"
+          ]
         },
         {
           "type": "object",
@@ -940,6 +1154,115 @@
             "command": {
               "type": "string",
               "const": "cameras/remove"
+            }
+          },
+          "required": [
+            "command",
+            "args"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "object",
+              "properties": {
+                "camera_id": {
+                  "type": "string"
+                },
+                "ice_servers": {
+                  "description": "For this session only.",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "$ref": "#/$defs/IceServer"
+                  }
+                },
+                "sdp": {
+                  "description": "The browser's SDP offer, with a video section to receive.",
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "camera_id",
+                "sdp"
+              ]
+            },
+            "command": {
+              "type": "string",
+              "const": "live/offer"
+            }
+          },
+          "required": [
+            "command",
+            "args"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "object",
+              "properties": {
+                "candidate": {
+                  "description": "As in the browser's `RTCIceCandidateInit`. Empty after the last one.",
+                  "type": "string"
+                },
+                "sdp_mid": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "sdp_mline_index": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "session_id": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "session_id",
+                "candidate"
+              ]
+            },
+            "command": {
+              "type": "string",
+              "const": "live/candidate"
+            }
+          },
+          "required": [
+            "command",
+            "args"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "object",
+              "properties": {
+                "session_id": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "session_id"
+              ]
+            },
+            "command": {
+              "type": "string",
+              "const": "live/close"
             }
           },
           "required": [

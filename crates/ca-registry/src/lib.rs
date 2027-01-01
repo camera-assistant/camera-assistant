@@ -297,6 +297,11 @@ fn authenticated(address: &str, secret: Option<&Credentials>) -> Result<String, 
     Ok(url.into())
 }
 
+/// Names a camera's stream towards the supervisor.
+fn stream_id(camera_id: &str, label: &str) -> String {
+    format!("{camera_id}.{label}")
+}
+
 type Records = BTreeMap<String, Record>;
 type Secrets = BTreeMap<String, Credentials>;
 
@@ -349,7 +354,7 @@ fn snapshot(records: &Records, secrets: &Secrets, limits: Limits) -> Result<Vec<
             if record.enabled {
                 let claimed = recording.mode != Mode::Off && recording.streams.contains(&kind);
                 result.push(Demand {
-                    stream_id: format!("{id}.{label}"),
+                    stream_id: stream_id(id, label),
                     worker_group: format!("{id}.{}", record.revision),
                     address,
                     recording: claimed,
@@ -430,6 +435,14 @@ impl Registry {
 
     pub fn cameras(&self) -> impl Iterator<Item = Camera> + '_ {
         self.records.iter().map(|(id, r)| r.public(id))
+    }
+
+    /// The `stream_id` of the [`Demand`] that live view plays for a camera.
+    /// `None` when the camera is disabled or is not an RTSP camera.
+    pub fn live_stream(&self, id: &str) -> Result<Option<String>, Error> {
+        let record = self.records.get(id).ok_or(Error::Missing)?;
+        let playable = record.enabled && matches!(record.source, Source::Rtsp { .. });
+        Ok(playable.then(|| stream_id(id, "main")))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {

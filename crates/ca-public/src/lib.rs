@@ -3,10 +3,13 @@
 //! (RFC 9112 and RFC 6455) are handled by hyper and axum.
 mod auth;
 mod http;
+mod live;
 mod logs;
 pub use auth::MediaKey;
 use auth::{Auth, Principal};
 pub use http::IngressOrigin;
+use live::Viewer;
+pub use live::{Live, LiveRequest};
 mod protocol;
 pub use logs::Logs;
 pub use protocol::*;
@@ -88,6 +91,7 @@ struct Services {
     auth: Arc<Auth>,
     identity: Option<Principal>,
     health: Health,
+    live: Live,
     ingress: bool,
     ingress_origin: Option<IngressOrigin>,
 }
@@ -113,18 +117,27 @@ impl Services {
     }
 }
 
+/// The proxy that may sign its users in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ingress {
+    /// Its address. `None` trusts no proxy.
+    pub peer: Option<std::net::IpAddr>,
+    /// The exact browser origin for WebSocket login through the proxy.
+    pub origin: Option<IngressOrigin>,
+}
+
 /// Register the bound socket on the core runtime before signaling readiness.
 pub fn prepare(
     listener: std::net::TcpListener,
     info: ServerInfo,
     mut registry: Registry,
     health: Health,
-    ingress_peer: Option<std::net::IpAddr>,
-    ingress_origin: Option<IngressOrigin>,
+    live: Live,
+    ingress: Ingress,
 ) -> std::io::Result<impl Future<Output = ()>> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let auth = Arc::new(
-        Auth::load(&mut registry, ingress_peer)
+        Auth::load(&mut registry, ingress.peer)
             .map_err(|_| std::io::Error::other("cannot initialize authentication storage"))?,
     );
     tracing::info!(address=%listener.local_addr()?,"public API listening");
@@ -136,8 +149,9 @@ pub fn prepare(
             identity: None,
             auth,
             health,
+            live,
             ingress: false,
-            ingress_origin,
+            ingress_origin: ingress.origin,
         },
     ))
 }
@@ -234,6 +248,7 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
         return;
     }
     let mut events: Option<Subscription> = None;
+    let mut viewer = Viewer::new(s.live.clone());
     // One deadline covers the first command and password queue, even if
     // the client keeps sending control frames.
     let deadline = tokio::time::sleep(LOGIN_TIMEOUT);
@@ -256,6 +271,16 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
                 break;
             }
             _ = active.changed() => continue,
+            // Ahead of the client's frames, which could otherwise hold these
+            // back. Each session has only a limited number of events.
+            event = viewer.next() => {
+                // A client that missed an event must connect and offer again.
+                let Some(event) = event else { break };
+                if !send(&mut socket, &event).await {
+                    break;
+                }
+                continue;
+            }
             frame = socket.recv() => {
                 match frame {
                     Some(Ok(Message::Text(text))) => {
@@ -267,7 +292,7 @@ async fn session(mut socket: WebSocket, mut s: Services, peer: std::net::IpAddr)
                                 let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
                                 break;
                             }
-                            reply = dispatch(&mut s, &text, &mut events, peer) => reply,
+                            reply = dispatch(&mut s, &text, &mut events, &mut viewer, peer) => reply,
                         };
                         if !send(&mut socket, &reply).await {
                             break;
@@ -330,6 +355,7 @@ async fn dispatch(
     s: &mut Services,
     text: &str,
     events: &mut Option<Subscription>,
+    viewer: &mut Viewer,
     peer: std::net::IpAddr,
 ) -> Reply {
     #[derive(serde::Deserialize)]
@@ -457,6 +483,19 @@ async fn dispatch(
             |lines| success(Output::Logs(lines)),
         );
     }
+    if matches!(
+        request.command,
+        Command::LiveOffer { .. } | Command::LiveCandidate { .. } | Command::LiveClose { .. }
+    ) {
+        return match live(s, viewer, request.command).await {
+            Ok(result) => success(result),
+            Err((error_code, details)) => Reply::Failure {
+                message_id,
+                error_code,
+                details: details.into(),
+            },
+        };
+    }
     let registry = s.registry.clone();
     let token = principal.token.clone();
     let auth = s.auth.clone();
@@ -504,6 +543,63 @@ async fn dispatch(
             details: "Registry unavailable".into(),
         },
     }
+}
+
+async fn live(
+    s: &Services,
+    viewer: &mut Viewer,
+    command: Command,
+) -> Result<Output, (Code, &'static str)> {
+    let refused = |code| {
+        let details = match code {
+            Code::NotFound => "This connection has no live session with this ID",
+            Code::InvalidRequest => "Invalid offer, candidate or ICE servers",
+            Code::LimitReached => "Too many live sessions or candidates",
+            Code::StreamUnavailable => "The camera has no live stream now",
+            _ => "Live view failed",
+        };
+        (code, details)
+    };
+    s.authorized_read(|| ())
+        .ok_or((Code::Unauthorized, "Authentication required"))?;
+    match command {
+        Command::LiveOffer {
+            camera_id,
+            sdp,
+            ice_servers,
+        } => {
+            let registry = s.registry.clone();
+            // The registry stays locked while it writes to disk.
+            let stream = spawn_blocking_named("public.live", move || {
+                registry.lock().ok().map(|r| r.live_stream(&camera_id))
+            })
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| refused(Code::InternalError))?
+            .map_err(|_| (Code::NotFound, "Camera not found"))?
+            .ok_or_else(|| refused(Code::StreamUnavailable))?;
+            let session_id = viewer
+                .offer(stream, sdp, ice_servers)
+                .await
+                .map_err(refused)?;
+            return Ok(Output::LiveSession { session_id });
+        }
+        Command::LiveCandidate {
+            session_id,
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+        } => {
+            viewer
+                .candidate(session_id, candidate, sdp_mid, sdp_mline_index)
+                .await
+        }
+        Command::LiveClose { session_id } => viewer.close(session_id),
+        _ => Err(Code::InvalidRequest),
+    }
+    .map_err(refused)?;
+    Ok(Output::Done {})
 }
 
 fn camera(registry: &mut Registry, actor: Owner, command: Command) -> Result<Output, Error> {

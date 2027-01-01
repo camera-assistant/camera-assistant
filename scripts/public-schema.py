@@ -92,6 +92,9 @@ RESULTS = {
     "cameras/add": "Camera with assigned ID and owner",
     "cameras/update": "Camera on replacement, {} otherwise",
     "cameras/remove": "{}",
+    "live/offer": "{ session_id: string } (the answer follows as an event)",
+    "live/candidate": "{}",
+    "live/close": "{}",
     "logs/get": "Line[] (up to 256 entries, oldest first)",
     "logs/set_level": "{}",
 }
@@ -155,6 +158,8 @@ def reference(bundle, types):
         "",
         "After `subscribe_events`, events can arrive between replies. They have no",
         "`message_id`. Fetch added or updated records with `cameras/get` using `data.id`.",
+        "The `live_*` events need no subscription. They go only to the connection that",
+        "sent the offer. See [live view](public-api.md#live-view).",
         "",
         "| event | data |",
         "| --- | --- |",

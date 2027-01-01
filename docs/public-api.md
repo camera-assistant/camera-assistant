@@ -128,6 +128,40 @@ refresh the list. The listener allows 64 WebSocket sessions and separately
 limits HTTP requests and pending handshakes to 64 connections. At the session
 limit, new upgrades receive HTTP 429 and `/health` remains available.
 
+### Live view
+
+`live/offer` starts a WebRTC session that plays the main stream of a camera.
+Send the browser's SDP offer with a video section that receives. The reply
+carries the `session_id`. The rest arrives as events on the same connection,
+without `subscribe_events`:
+
+```json
+{"message_id":"4","command":"live/offer","args":{"camera_id":"<camera id>","sdp":"v=0…","ice_servers":[{"urls":["stun:stun.example:3478"]}]}}
+{"message_id":"4","result":{"session_id":"<session id>"}}
+{"event":"live_answer","data":{"session_id":"<session id>","sdp":"v=0…"}}
+{"event":"live_candidate","data":{"session_id":"<session id>","candidate":"candidate:…","sdp_mid":"0"}}
+```
+
+- The answer comes once the camera is connected, which can take seconds. Other
+  commands work meanwhile.
+- Send the browser's own candidates with `live/candidate` after the reply to the
+  offer. An empty `candidate` ends the list, in both directions.
+- The server uses the `ice_servers` of the offer for that session only. Without
+  them it offers its own addresses alone.
+- End the session with `live/close`. No event for it follows the reply.
+- A session belongs to the connection that opened it. Another connection gets
+  `not_found`. The session ends when its connection closes.
+
+An unknown camera gives `not_found`. A camera that is disabled, or has no stream
+the server can play, gives `stream_unavailable`. `limit_reached` means too many
+sessions, for this camera or in total, or too many candidates for one session.
+
+A session that ends for another reason sends `live_closed` with a `code` and
+`details`. A camera that cannot be reached ends it this way too, for example with
+`source_unreachable`. `stream_deleted` means that the camera was removed or disabled.
+After `stream_changed` or `worker_crashed`, a new offer can work again.
+`video_codec_unsupported` means that the offer lists no codec the camera sends.
+
 ## Health and metrics
 
 `GET /health` returns 200 while the core API is responsive. It requires no

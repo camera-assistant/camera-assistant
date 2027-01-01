@@ -66,6 +66,24 @@ pub enum Command {
     Update(Edit),
     #[serde(rename = "cameras/remove")]
     Remove { id: String },
+    #[serde(rename = "live/offer")]
+    LiveOffer {
+        camera_id: String,
+        /// The browser's SDP offer, with a video section to receive.
+        sdp: String,
+        /// For this session only.
+        ice_servers: Option<Vec<IceServer>>,
+    },
+    #[serde(rename = "live/candidate")]
+    LiveCandidate {
+        session_id: String,
+        /// As in the browser's `RTCIceCandidateInit`. Empty after the last one.
+        candidate: String,
+        sdp_mid: Option<String>,
+        sdp_mline_index: Option<u32>,
+    },
+    #[serde(rename = "live/close")]
+    LiveClose { session_id: String },
     #[serde(rename = "logs/set_level")]
     SetLevel {
         level: LogLevel,
@@ -94,13 +112,24 @@ pub enum Edit {
     },
 }
 
+/// A server for ICE, as in the browser's `RTCIceServer`. Its credential is
+/// never printable or serializable.
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IceServer {
+    /// `stun:`, `turn:` or `turns:` URLs.
+    pub urls: Vec<String>,
+    pub username: Option<String>,
+    pub credential: Option<String>,
+}
+
 #[derive(JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confirm {
     Yes,
 }
 
-#[derive(JsonSchema, Serialize)]
+#[derive(Debug, JsonSchema, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
     InvalidRequest,
@@ -109,6 +138,40 @@ pub enum Code {
     NotFound,
     Conflict,
     ReadOnly,
+    /// The camera has no stream to play now. Trying again later can help.
+    StreamUnavailable,
+    /// Too many live sessions, or too many candidates for one.
+    LimitReached,
+    InternalError,
+}
+
+/// Why a live session ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveEnd {
+    /// The viewer closed its peer connection.
+    PeerClosed,
+    /// The server closed the session.
+    SessionClosed,
+    /// The camera was removed or disabled.
+    StreamDeleted,
+    /// The camera has another address or codec. A new offer can play it.
+    StreamChanged,
+    /// The part of the server that plays the camera stopped and restarts.
+    WorkerCrashed,
+    SourceUnreachable,
+    SourceAuthFailed,
+    SourceTimeout,
+    SourceProtocolError,
+    SourceEnded,
+    SourceNotLive,
+    /// No network path between the viewer and the server.
+    IceFailed,
+    InvalidSdp,
+    NoVideoTrack,
+    /// The offer lists no codec that the camera sends.
+    VideoCodecUnsupported,
+    ShuttingDown,
     InternalError,
 }
 
@@ -136,16 +199,42 @@ pub enum Output {
     Camera(Camera),
     Logs(Vec<Line>),
     Health(Vec<HealthItem>),
+    LiveSession { session_id: String },
     Done {},
 }
 
-#[derive(JsonSchema, Serialize)]
+#[derive(Clone, JsonSchema, Serialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum Event {
     HealthChanged {},
-    CameraAdded { id: String },
-    CameraUpdated { id: String },
-    CameraRemoved { id: String },
+    CameraAdded {
+        id: String,
+    },
+    CameraUpdated {
+        id: String,
+    },
+    CameraRemoved {
+        id: String,
+    },
+    LiveAnswer {
+        session_id: String,
+        sdp: String,
+    },
+    LiveCandidate {
+        session_id: String,
+        /// Empty after the last candidate.
+        candidate: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp_mid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp_mline_index: Option<u32>,
+    },
+    /// The last event of a session, unless the client closed it.
+    LiveClosed {
+        session_id: String,
+        code: LiveEnd,
+        details: String,
+    },
 }
 
 impl From<ca_registry::Event> for Event {

@@ -107,14 +107,19 @@ pub(crate) async fn follow(socket: PathBuf, mut demand: Demand) {
     }
 }
 
-/// Keep every encoded request within the control frame limit, including the
-/// command ID, escaping and array delimiters. Each retry uses a fresh socket.
-async fn replay(socket: &Path, mut streams: &[StreamPut]) -> Option<Client> {
+/// A control connection, only to a peer that runs as this service.
+pub(crate) async fn connect(socket: &Path) -> Option<Client> {
     let stream = tokio::net::UnixStream::connect(socket).await.ok()?;
     if stream.peer_cred().ok()?.uid() != rustix::process::geteuid().as_raw() {
         return None;
     }
-    let mut client = Client::upgrade(stream).await.ok()?;
+    Client::upgrade(stream).await.ok()
+}
+
+/// Keep every encoded request within the control frame limit, including the
+/// command ID, escaping and array delimiters. Each retry uses a fresh socket.
+async fn replay(socket: &Path, mut streams: &[StreamPut]) -> Option<Client> {
+    let mut client = connect(socket).await?;
     let mut id = 1_u64;
     loop {
         // Even minimal definitions cannot fill more than a frame at a time.
