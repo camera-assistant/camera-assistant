@@ -7,7 +7,7 @@
 
 [dependents]
 # crate = the workspace crates that may depend on it directly
-ca-core = ["ca-public", "ca-registry", "ca-codec", "ca-tls", "ca-rtsp", "ca-http", "ca-mux", "ca-webrtc", "ca-snapshot", "ca-api", "ca-supervisor", "ca-worker", "ca-testing", "ca-server"]
+ca-core = ["ca-public", "ca-registry", "ca-codec", "ca-tls", "ca-rtsp", "ca-http", "ca-mux", "ca-webrtc", "ca-snapshot", "ca-api", "ca-supervisor", "ca-worker", "ca-testing", "ca-server", "ca-storage"] # ca-storage: disk work on named blocking tasks
 ca-codec = ["ca-rtsp", "ca-http", "ca-mux", "ca-webrtc", "ca-snapshot", "ca-worker", "ca-testing", "ca-server"] # ca-worker: the picture size of `stream/get`, read from a track's SPS
 ca-ipc = ["ca-supervisor", "ca-worker", "ca-snapshot", "ca-server"] # ca-server: dev-only, the talk-back tone test's in-process worker
 ca-sandbox = ["ca-server"]

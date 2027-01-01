@@ -100,7 +100,8 @@ http-body-util = { version = "0.1", default-features = false }
 # Basic (RFC 7617) and Digest (RFC 7616) answers to the HTTP source's `WWW-Authenticate`
 # challenges; already in the tree via retina, which uses it for RTSP.
 http-auth = { version = "0.1", default-features = false, features = ["basic-scheme", "digest-scheme"] }
-# `Stream`/`Sink` adapters for the WebSocket halves; the WebSocket types come from axum.
+# `Stream`/`Sink` adapters for the WebSocket halves; the WebSocket types come from axum. Also the
+# streams of bytes and entries that a storage location answers with (ca-storage).
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # The RTSP client with the camera quirk history the design chose; packets are taken as RTP, so its
 # depacketizers are not used. Pinned to the `unstable-0.5.x-prototype` branch of scottlamb/retina

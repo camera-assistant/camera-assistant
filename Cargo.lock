@@ -632,6 +632,14 @@ dependencies = [
 [[package]]
 name = "ca-storage"
 version = "0.0.0-dev"
+dependencies = [
+ "bytes",
+ "ca-core",
+ "futures-util",
+ "rustix",
+ "thiserror 2.0.21",
+ "tokio",
+]
 
 [[package]]
 name = "ca-store"
