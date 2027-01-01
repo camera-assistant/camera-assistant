@@ -5,7 +5,8 @@
 //! teardown, a camera without marker bits, a timestamp reset (one epoch),
 //! timestamps jumping on every frame (a bounded number of epochs, then a
 //! protocol error),
-//! a reconnect through core's runner (same tracks, one epoch), PCMU audio
+//! a reconnect through core's runner (same tracks, one epoch), a camera
+//! whose audio goes silent kept connected while its video flows, PCMU audio
 //! cut through, AAC audio framed on the side branch, an H.265 camera
 //! through the RFC 7798 normalizers, an H.265 camera whose payloads carry
 //! decoding order numbers declared unsupported, an SDP retina cannot parse
@@ -1046,6 +1047,70 @@ async fn rfc3550_5_1_a_reconnect_follows_the_audio_s_clock_rate_and_one_without_
         () = clock().sleep(stall_audio * 2) => {}
     }
     assert!(Arc::ptr_eq(&tracks.get(audio_id).unwrap(), &a0));
+
+    cancel.cancel();
+    while next_runner_event(&mut events).await != RunnerEvent::Stopped {}
+    runner.await.unwrap();
+    cam.stop().await;
+}
+
+/// A camera whose audio stops a second into the connection while its
+/// video goes on: the connection stays up past the audio's stall timeout,
+/// and the video keeps arriving on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_whose_audio_goes_silent_stays_connected_while_its_video_flows() {
+    let cam = camera(CameraConfig {
+        audio: Some(CameraAudio::Pcmu),
+        audio_packets_before_silence: Some(50),
+        ..CameraConfig::default()
+    })
+    .await;
+    let tracks = TrackSet::new(TrackLimits::default(), clock().now());
+    let (tx, mut events) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let stall_audio = Duration::from_millis(1_500);
+    let runner = SourceRunner::new(
+        make_source(&cam.url(), &serde_json::json!({})),
+        peer(&cam),
+        Arc::clone(&tracks),
+        Arc::new(ClockMapper::new()),
+        BackchannelSlot::default(),
+        None,
+        clock(),
+        RunnerConfig {
+            stall_audio,
+            stall_check: Duration::from_millis(100),
+            ..RunnerConfig::default()
+        },
+        ReconnectBackoff::new(1),
+        tx,
+        ConnectGate::open(),
+        cancel.clone(),
+    );
+    let runner = spawn_named("test.runner", runner.run());
+    until_live(&mut events).await;
+    let v0 = tracks
+        .get(TrackId::new(ca_core::codec::Kind::Video, 0))
+        .expect("the camera's video");
+    let a0 = tracks
+        .get(TrackId::new(ca_core::codec::Kind::Audio, 0))
+        .expect("the camera's audio");
+    assert!(
+        eventually(500, || a0.stats().packets == 50).await,
+        "the audio plays until it stops: {} packets",
+        a0.stats().packets
+    );
+    let video_before = v0.stats().frames;
+    tokio::select! {
+        event = next_runner_event(&mut events) => panic!("the connection ended: {event:?}"),
+        () = clock().sleep(stall_audio * 2) => {}
+    }
+    assert_eq!(a0.stats().packets, 50, "the audio stayed silent");
+    assert!(v0.stats().frames > video_before, "the video flows");
+    assert_eq!(
+        ca_testing::fake_camera::Stats::get(&cam.stats().connections),
+        1
+    );
 
     cancel.cancel();
     while next_runner_event(&mut events).await != RunnerEvent::Stopped {}
