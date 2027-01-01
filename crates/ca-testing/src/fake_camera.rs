@@ -683,6 +683,10 @@ pub struct CameraConfig {
     /// Offer an audio track too, with Sender Reports from the same wall
     /// clock as the video's.
     pub audio: Option<CameraAudio>,
+    /// Send no more audio on a connection after this many packets of it,
+    /// its Sender Reports included, while the video goes on: a camera whose
+    /// microphone stops.
+    pub audio_packets_before_silence: Option<u64>,
     /// Accept connections but never answer.
     pub silent: bool,
     /// The video codec.
@@ -836,6 +840,7 @@ impl Default for CameraConfig {
             stamp_origin: None,
             packet_spacing: Duration::ZERO,
             audio: None,
+            audio_packets_before_silence: None,
             silent: false,
             video: CameraVideo::H264,
             slices: 1,
@@ -1759,6 +1764,9 @@ impl Connection {
         };
         let mut out = Vec::new();
         loop {
+            if self.config.audio_packets_before_silence == Some(self.audio_sent) {
+                return out;
+            }
             let offset = u32::try_from(self.audio_sent)
                 .ok()
                 .and_then(|sent| audio.interval().checked_mul(sent));

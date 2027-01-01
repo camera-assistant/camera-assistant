@@ -8,7 +8,9 @@
 //! tells subscribers when the source is lost and back. The stall watchdog
 //! watches the tracks the current attempt declared, not every track the
 //! set ever held: a reconnect that leaves a track out (a camera whose new
-//! SDP has no audio) keeps it in the set, silent, without a stall.
+//! SDP has no audio) keeps it in the set, silent, without a stall. Silent
+//! audio says nothing about the video, so it never ends an attempt that
+//! declared a video track: the runner logs the silence and its end.
 //!
 //! Every attempt is announced (`Connecting`, `Reconnecting`) and then waits
 //! at its [`ConnectGate`] for the supervisor's grant, which keeps at most
@@ -31,11 +33,12 @@ use crate::source::{
     TrackSet,
 };
 use crate::task::BoxFuture;
+use crate::track::{Track, TrackId};
 
 /// Default of `sources.stall_timeout` for video.
 pub const DEFAULT_STALL_VIDEO: Duration = Duration::from_secs(5);
 
-/// Default of `sources.stall_timeout` for audio.
+/// Default of `sources.stall_timeout` for audio: when it counts as silent.
 pub const DEFAULT_STALL_AUDIO: Duration = Duration::from_secs(10);
 
 /// How often the watchdog looks.
@@ -65,7 +68,8 @@ pub const DEFAULT_STOP_GRACE: Duration = Duration::from_millis(500);
 pub struct RunnerConfig {
     /// No video for this long after going live is a stall.
     pub stall_video: Duration,
-    /// No audio for this long after going live is a stall.
+    /// No audio for this long after going live is silent audio: logged
+    /// while the connection has a video track, a stall without one.
     pub stall_audio: Duration,
     /// The watchdog interval.
     pub stall_check: Duration,
@@ -525,6 +529,7 @@ impl SourceRunner {
         let mut stable: Option<BoxFuture<'static, ()>> = None;
         let mut stable_reported = false;
         let mut watchdog_error: Option<SourceError> = None;
+        let mut silent_audio: Vec<TrackId> = Vec::new();
         let mut check = self.clock.sleep(self.config.stall_check);
 
         let exit = loop {
@@ -561,6 +566,8 @@ impl SourceRunner {
                     if let Some(error) = self.watchdog(started, live_since, &declared) {
                         watchdog_error = Some(error);
                         cancel.cancel();
+                    } else if let Some(live_since) = live_since {
+                        self.note_silent_audio(live_since, &declared, &mut silent_audio);
                     }
                 }
             }
@@ -630,7 +637,8 @@ impl SourceRunner {
     /// The stall watchdog: not ready in time, or a track this attempt
     /// declared without items for longer than its stall timeout. A track
     /// of the set the attempt did not declare is not watched: no item of
-    /// it is due.
+    /// it is due. Audio is watched only when the attempt declared no video:
+    /// then nothing else tells that the connection is alive.
     fn watchdog(
         &self,
         started: Instant,
@@ -647,16 +655,15 @@ impl SourceRunner {
                 ))
             });
         };
-        for track in declared.tracks() {
+        let tracks = declared.tracks();
+        let has_video = tracks.iter().any(|track| track.kind() == Kind::Video);
+        for track in tracks {
             let limit = match track.kind() {
                 Kind::Video => self.config.stall_video,
+                Kind::Audio if has_video => continue,
                 Kind::Audio => self.config.stall_audio,
             };
-            // Activity from a previous connection does not count.
-            let last = track
-                .last_activity()
-                .map_or(live_since, |last| last.max(live_since));
-            let silent = now.saturating_duration_since(last);
+            let silent = self.silent_for(&track, live_since);
             if silent >= limit {
                 return Some(SourceError::Timeout(format!(
                     "no {} for {} ms (track {})",
@@ -667,6 +674,48 @@ impl SourceRunner {
             }
         }
         None
+    }
+
+    /// Logs when an audio track of the attempt goes silent for
+    /// `stall_audio` and when it comes back, once each. `silent_audio`
+    /// holds the tracks that were silent at the last call and is brought
+    /// up to date.
+    fn note_silent_audio(
+        &self,
+        live_since: Instant,
+        declared: &DeclaredTracks,
+        silent_audio: &mut Vec<TrackId>,
+    ) {
+        for track in declared.tracks() {
+            if track.kind() != Kind::Audio {
+                continue;
+            }
+            let id = track.id();
+            let silent = self.silent_for(&track, live_since);
+            let was_silent = silent_audio.contains(&id);
+            if silent < self.config.stall_audio {
+                if was_silent {
+                    silent_audio.retain(|other| *other != id);
+                    tracing::info!(track = %id, "audio back after silence");
+                }
+            } else if !was_silent {
+                silent_audio.push(id);
+                tracing::warn!(
+                    track = %id,
+                    silent_ms = silent.as_millis(),
+                    "audio silent while the video flows; connection kept"
+                );
+            }
+        }
+    }
+
+    /// How long `track` has had no item on the connection live since
+    /// `live_since`: activity from a previous connection does not count.
+    fn silent_for(&self, track: &Track, live_since: Instant) -> Duration {
+        let last = track
+            .last_activity()
+            .map_or(live_since, |last| last.max(live_since));
+        self.clock.now().saturating_duration_since(last)
     }
 
     /// Reports; a closed receiver means nobody listens any more.
@@ -692,7 +741,7 @@ mod tests {
     use crate::task::spawn_named;
     use crate::test_logs::Logs;
     use crate::test_util::FakeSourceFactory;
-    use crate::track::{TrackEvent, TrackId, TrackLimits, Unit};
+    use crate::track::{TrackEvent, TrackLimits, Unit};
 
     struct Harness {
         clock: Arc<FakeClock>,
@@ -1187,6 +1236,168 @@ mod tests {
         h.cancel.cancel();
         assert_eq!(next(&mut h.events).await, Some(RunnerEvent::Stopped));
         h.runner.await.unwrap();
+    }
+
+    /// A source that declares a track of each of `0` and then only waits
+    /// for its cancel: the test publishes on the tracks itself.
+    #[derive(Debug)]
+    struct Declares(&'static [Kind]);
+
+    impl Source for Declares {
+        fn describe(&self) -> crate::source::SourceDescriptor {
+            crate::source::SourceDescriptor {
+                protocol: "declares",
+                url: Some(SourceUrl::parse("declares://x/").unwrap()),
+                options: serde_json::Value::Null,
+            }
+        }
+        fn connection_options(&self) -> serde_json::Value {
+            serde_json::Value::Null
+        }
+        fn run(&self, mut ctx: SourceCtx) -> BoxFuture<'static, SourceError> {
+            let kinds = self.0;
+            Box::pin(async move {
+                for kind in kinds {
+                    ctx.tracks.declare(*kind, crate::codec::Codec::Pcmu, 90_000);
+                }
+                ctx.tracks.ready();
+                ctx.cancel.cancelled().await;
+                SourceError::Ended("cancelled".into())
+            })
+        }
+    }
+
+    /// A live runner of [`Declares`] with `kinds`.
+    async fn start_declares(kinds: &'static [Kind]) -> Harness {
+        let source = Declares(kinds);
+        assert_eq!(
+            (source.describe().protocol, source.connection_options()),
+            ("declares", serde_json::Value::Null)
+        );
+        let mut h = start_source(
+            RunnerConfig::default(),
+            Box::new(source),
+            ConnectGate::open(),
+            None,
+        );
+        next(&mut h.events).await;
+        assert_eq!(next(&mut h.events).await, Some(RunnerEvent::Live));
+        h
+    }
+
+    /// Publishes on each of `tracks` every second for `total`, and lets
+    /// the watchdog look after each.
+    async fn publish_for(h: &mut Harness, tracks: &[&Arc<Track>], total: Duration) {
+        for _ in 0..total.as_secs() {
+            for track in tracks {
+                track.publish_packet(packet(h.clock.now()));
+            }
+            tick(h, DEFAULT_STALL_CHECK).await;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            let event = h.events.try_recv().ok();
+            assert_eq!(event, None, "the connection ended while its video flows");
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_audio_is_reported_and_keeps_the_connection_until_the_video_stalls() {
+        let (logs, _guard) = Logs::capture();
+        let mut h = start_declares(&[Kind::Video, Kind::Audio]).await;
+        let video = h.tracks.get(TrackId::new(Kind::Video, 0)).unwrap();
+        let audio = h.tracks.get(TrackId::new(Kind::Audio, 0)).unwrap();
+        let silent = || {
+            logs.lines(
+                tracing::Level::WARN,
+                "audio silent while the video flows; connection kept",
+            )
+        };
+        let back = || logs.lines(tracing::Level::INFO, "audio back after silence");
+
+        // The audio's last packet is a second old when this returns.
+        publish_for(&mut h, &[&video, &audio], Duration::from_secs(3)).await;
+        publish_for(&mut h, &[&video], Duration::from_secs(8)).await;
+        assert!(silent().is_empty(), "9 s: not silent yet");
+        publish_for(&mut h, &[&video], Duration::from_secs(20)).await;
+        let lines = silent();
+        assert_eq!(lines.len(), 1, "once per silence: {lines:?}");
+        assert_eq!(lines[0].fields, " track=a0 silent_ms=10000");
+        assert_eq!(back().len(), 0);
+
+        publish_for(&mut h, &[&video, &audio], Duration::from_secs(3)).await;
+        let lines = back();
+        assert_eq!(lines.len(), 1, "once per return: {lines:?}");
+        assert_eq!(lines[0].fields, " track=a0");
+
+        publish_for(&mut h, &[&video], Duration::from_secs(12)).await;
+        assert_eq!(silent().len(), 2, "a second silence is told again");
+
+        // Silent audio hides no video stall.
+        tick(&h, DEFAULT_STALL_VIDEO).await;
+        crate::let_assert!(Some(RunnerEvent::Reconnecting { error }) = next(&mut h.events).await);
+        assert_eq!(
+            error.to_string(),
+            "source timed out: no video for 5000 ms (track v0)"
+        );
+        h.cancel.cancel();
+    }
+
+    /// A silent audio track hides neither the silence nor the return of
+    /// another.
+    #[tokio::test]
+    async fn silent_audio_is_reported_for_each_audio_track() {
+        let (logs, _guard) = Logs::capture();
+        let mut h = start_declares(&[Kind::Video, Kind::Audio, Kind::Audio]).await;
+        let video = h.tracks.get(TrackId::new(Kind::Video, 0)).unwrap();
+        let first = h.tracks.get(TrackId::new(Kind::Audio, 0)).unwrap();
+        let second = h.tracks.get(TrackId::new(Kind::Audio, 1)).unwrap();
+        let fields = |level, message| -> Vec<String> {
+            let lines = logs.lines(level, message);
+            lines.into_iter().map(|line| line.fields).collect()
+        };
+        let silent = || {
+            fields(
+                tracing::Level::WARN,
+                "audio silent while the video flows; connection kept",
+            )
+        };
+        let back = || fields(tracing::Level::INFO, "audio back after silence");
+
+        publish_for(&mut h, &[&video, &first, &second], Duration::from_secs(3)).await;
+        publish_for(&mut h, &[&video, &first], Duration::from_secs(12)).await;
+        assert_eq!(silent(), [" track=a1 silent_ms=10000"]);
+
+        publish_for(&mut h, &[&video], Duration::from_secs(12)).await;
+        assert_eq!(
+            silent(),
+            [" track=a1 silent_ms=10000", " track=a0 silent_ms=10000"]
+        );
+        assert_eq!(back().len(), 0);
+
+        publish_for(&mut h, &[&video, &second], Duration::from_secs(3)).await;
+        assert_eq!(back(), [" track=a1"]);
+        assert_eq!(silent().len(), 2, "the first stays silent, told once");
+
+        publish_for(&mut h, &[&video, &first, &second], Duration::from_secs(2)).await;
+        assert_eq!(back(), [" track=a1", " track=a0"]);
+        h.cancel.cancel();
+    }
+
+    /// Nothing but the audio tells that a connection without video is
+    /// alive.
+    #[tokio::test]
+    async fn silent_audio_ends_a_connection_that_declared_no_video() {
+        let mut h = start_declares(&[Kind::Audio]).await;
+        tick(&h, DEFAULT_STALL_AUDIO.saturating_sub(DEFAULT_STALL_CHECK)).await;
+        assert!(quiet(&mut h.events).await);
+        tick(&h, DEFAULT_STALL_CHECK).await;
+        crate::let_assert!(Some(RunnerEvent::Reconnecting { error }) = next(&mut h.events).await);
+        assert_eq!(
+            error.to_string(),
+            "source timed out: no audio for 10000 ms (track a0)"
+        );
+        h.cancel.cancel();
     }
 
     #[tokio::test]
