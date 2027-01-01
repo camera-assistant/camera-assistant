@@ -147,25 +147,21 @@ struct FolderWriter {
 impl FolderWriter {
     fn create(root: Arc<Root>, path: &RelPath, mode: WriteMode) -> Result<Self> {
         let target = root.resolve(path);
-        let mut options = OpenOptions::new();
-        options.write(true);
         let (written, rename_to) = match mode {
-            WriteMode::Growing => {
-                options.create_new(true);
-                (target, None)
-            }
-            WriteMode::Whole => {
-                // The fixed name lets the next write of this file reuse what a crash left behind.
-                options.create(true).truncate(true);
-                (partial(&target), Some(target))
-            }
+            WriteMode::Growing => (target, None),
+            // The fixed name lets the next write of this file clear what a crash left behind.
+            WriteMode::Whole => (partial(&target), Some(target)),
         };
         let file = root
-            .create(&written, &options)
+            .create(&written, rename_to.is_some())
             .map_err(|error| match error.kind() {
                 ErrorKind::AlreadyExists => Error::Exists(path.clone()),
                 _ => error.into(),
             })?;
+        if rename_to.is_none() {
+            // A growing file is there from now on, so a power cut must not take its name.
+            sync_parent(&written)?;
+        }
         Ok(Self {
             root,
             path: written,
@@ -240,17 +236,28 @@ impl Root {
         Ok(())
     }
 
-    fn create(&self, path: &Path, options: &OpenOptions) -> io::Result<File> {
+    /// Create a new file and the folders on the way to it. With `replace`, a file that is there
+    /// goes first; without it, that file is an error.
+    fn create(&self, path: &Path, replace: bool) -> io::Result<File> {
         let _folders = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
         // Not `create_dir_all`, which would create the root as well.
         let mut missing: Vec<_> = self.parents(path).collect();
         while let Some(folder) = missing.pop() {
             match fs::create_dir(folder) {
+                Ok(()) => sync_parent(folder)?,
                 Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if replace {
+            // Removed, not emptied: a write still running for a dropped writer holds the old
+            // file and must not reach the new one.
+            match fs::remove_file(path) {
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
                 _ => {}
             }
         }
-        options.open(path)
+        OpenOptions::new().write(true).create_new(true).open(path)
     }
 
     fn open(&self, path: &RelPath, range: Range<u64>) -> Result<File> {
@@ -360,12 +367,18 @@ fn close(file: &File, path: &Path, rename_to: Option<&Path>) -> Result<()> {
     file.sync_all()?;
     if let Some(target) = rename_to {
         fs::rename(path, target)?;
-    }
-    // The file's name is in its folder, which has to reach the disk as well.
-    if let Some(folder) = path.parent() {
-        File::open(folder)?.sync_all()?;
+        sync_parent(target)?;
     }
     Ok(())
+}
+
+/// A name is kept in its folder, which has to reach the disk as well before the name survives a
+/// power cut.
+fn sync_parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(folder) => File::open(folder)?.sync_all(),
+        None => Ok(()),
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -507,6 +520,26 @@ mod tests {
             [("copy".to_owned(), 4)]
         );
         assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_whole_file_is_out_of_reach_of_a_write_of_a_dropped_writer() {
+        let folder = Folder::new("stale");
+        let location = folder.location();
+        // What the write of a dropped writer still holds while it runs.
+        let mut stale = File::create(folder.0.join(".copy.partial")).unwrap();
+        let mut writer = location
+            .write(&path("copy"), WriteMode::Whole)
+            .await
+            .unwrap();
+        writer.append(Bytes::from_static(b"this")).await.unwrap();
+        stale.write_all(b"longer than").unwrap();
+        writer.finish().await.unwrap();
+        assert_eq!(read(&*location, "copy", 0..4).await.unwrap(), b"this");
+        assert_eq!(
+            list(&*location, "copy").await.unwrap(),
+            [("copy".to_owned(), 4)]
+        );
     }
 
     #[tokio::test]
