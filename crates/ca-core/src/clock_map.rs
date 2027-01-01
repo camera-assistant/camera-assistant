@@ -523,6 +523,11 @@ pub struct CorrectionReader {
 }
 
 impl CorrectionReader {
+    /// The camera's wall mapping after every correction so far.
+    pub fn anchor(&self) -> WallAnchor {
+        self.timeline.anchor()
+    }
+
     /// Count boundaries in (previous, capture] once, even with reordered video.
     pub fn advance(&self, capture: Instant) -> usize {
         let drift = self

@@ -3,7 +3,10 @@
 //! samples, and the checks every recording's video passes. Shared by the
 //! recording tests of the RTSP and the WebRTC sources.
 
-use mp4_atom::{Any, Codec as SampleEntry, Decode as _, Moof, Moov};
+use std::time::{Duration, SystemTime};
+
+use ca_core::clock::{Clock as _, SystemClock};
+use mp4_atom::{Any, Codec as SampleEntry, Decode as _, Moof, Moov, Prft};
 
 /// `sample_is_non_sync_sample` in a sample's flags (ISO/IEC 14496-12
 /// §8.8.3.1).
@@ -17,6 +20,8 @@ pub(crate) struct Mp4 {
     pub(crate) moov: Moov,
     /// Each fragment and where its `moof` starts in the file.
     pub(crate) fragments: Vec<(Moof, usize)>,
+    /// The `prft` ahead of each fragment's `moof`, where it has one.
+    pub(crate) reference_times: Vec<Option<Prft>>,
 }
 
 /// One sample read back.
@@ -30,7 +35,8 @@ pub(crate) struct Sample {
 }
 
 /// Reads `file` box by box: `ftyp` first (ISO/IEC 14496-12 §4.3), then
-/// `moov`, then a `moof` and an `mdat` per fragment, nothing left over.
+/// `moov`, then a `moof` and an `mdat` per fragment, a `prft` ahead of it or
+/// not (§8.16.5), nothing left over.
 pub(crate) fn parse(file: &[u8]) -> Mp4 {
     let mut rest = file;
     let mut boxes = Vec::new();
@@ -46,8 +52,14 @@ pub(crate) fn parse(file: &[u8]) -> Mp4 {
     let Some((Any::Moov(movie), _)) = boxes.next() else {
         panic!("no moov after ftyp");
     };
-    let mut fragments = Vec::new();
-    while let Some((placed, start)) = boxes.next() {
+    let (mut fragments, mut reference_times) = (Vec::new(), Vec::new());
+    while let Some((mut placed, mut start)) = boxes.next() {
+        let mut reference_time = None;
+        if let Any::Prft(prft) = placed {
+            reference_time = Some(prft);
+            (placed, start) = boxes.next().expect("a box after a prft");
+        }
+        reference_times.push(reference_time);
         let Any::Moof(moof) = placed else {
             panic!("a {:?} where a moof belongs", placed.kind());
         };
@@ -59,6 +71,7 @@ pub(crate) fn parse(file: &[u8]) -> Mp4 {
     Mp4 {
         moov: movie,
         fragments,
+        reference_times,
     }
 }
 
@@ -135,6 +148,58 @@ impl Mp4 {
             }
         }
         out
+    }
+}
+
+/// Each fragment of a recording is one group of pictures of the video track
+/// `track_id`, which has no reordered pictures: its first sample is a sync
+/// sample, and no other (ISO/IEC 14496-12 §8.8.3.1). Its `prft` (§8.16.5)
+/// puts that sample's decode time at its capture on the wall clock, no
+/// earlier than `from` and not in the future, and the fragments' clocks run
+/// at one rate, `slack` aside.
+pub(crate) fn assert_dated_groups_of_pictures(
+    mp4: &Mp4,
+    track_id: u32,
+    rate: u64,
+    from: SystemTime,
+    slack: Duration,
+) {
+    /// The Unix epoch in NTP's seconds (RFC 5905 §6, Figure 4).
+    const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
+    let now = SystemClock.wall_now();
+    let mut origin: Option<SystemTime> = None;
+    for ((moof, _), prft) in mp4.fragments.iter().zip(&mp4.reference_times) {
+        let video = |traf: &&mp4_atom::Traf| traf.tfhd.track_id == track_id;
+        let traf = moof.traf.iter().find(video).expect("video in a fragment");
+        let sync: Vec<bool> = traf
+            .trun
+            .iter()
+            .flat_map(|trun| &trun.samples)
+            .map(|sample| sample.flags.expect("sample flags") & NON_SYNC == 0)
+            .collect();
+        assert!(sync[0], "a fragment starts with a keyframe");
+        assert!(!sync[1..].contains(&true), "and holds no other: {sync:?}");
+        let prft = prft.as_ref().expect("a prft ahead of each moof");
+        let decode_time = traf.tfdt.as_ref().unwrap().base_media_decode_time;
+        assert_eq!(
+            (prft.reference_track_id, prft.media_time),
+            (track_id, decode_time)
+        );
+        let seconds = (prft.ntp_timestamp >> 32) - NTP_UNIX_OFFSET;
+        let nanos = ((prft.ntp_timestamp & 0xffff_ffff) * 1_000_000_000) >> 32;
+        let captured =
+            SystemTime::UNIX_EPOCH + Duration::new(seconds, u32::try_from(nanos).unwrap());
+        assert!(
+            from <= captured && captured <= now,
+            "captured at {captured:?}, outside {from:?} to {now:?}"
+        );
+        let media_time = Duration::from_micros(decode_time * 1_000_000 / rate);
+        let media_start = captured - media_time;
+        let first = *origin.get_or_insert(media_start);
+        let off = media_start
+            .duration_since(first)
+            .unwrap_or_else(|err| err.duration());
+        assert!(off <= slack, "the wall clock is {off:?} off the media time");
     }
 }
 

@@ -5,7 +5,7 @@
 )]
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use ca_codec::aac::test_data::{CONFIG_16K_MONO, SINE_16K_MONO, frames};
@@ -14,15 +14,15 @@ use ca_codec::opus::Decoder;
 use ca_codec::transcode::recording::ToOpus;
 use ca_codec::{g711, g722, h264, h265};
 use ca_core::clock::{Clock as _, FakeClock};
+use ca_core::clock_map::{CameraTimeline, WallAnchor};
 use ca_core::recording::{
-    RecordingError, RecordingMuxer as _, RecordingMuxerFactory as _, RecordingPolicy,
-    RecordingTrack,
+    RecordingError, RecordingMuxer, RecordingMuxerFactory as _, RecordingPolicy, RecordingTrack,
 };
 use ca_core::{Codec, CodecFamily, Kind, MediaFrame, MediaTime};
-use mp4_atom::{Any, Codec as SampleEntry, Decode as _, Ftyp, Moof, Moov};
+use mp4_atom::{Any, Codec as SampleEntry, Decode as _, Ftyp, Moof, Moov, Prft, ReferenceTime};
 
 use super::{Factory, Limits, MAX_FRAGMENT_BYTES, MAX_SAMPLE_BYTES, Muxer, State, encode_failed};
-use crate::fragment::{Sample, duration_of, ticks};
+use crate::fragment::{Sample, duration_of, ntp64, ticks};
 use crate::init::{NON_SYNC_SAMPLE, SYNC_SAMPLE};
 
 /// One H.264 frame at 25 fps in 90 kHz ticks.
@@ -162,13 +162,6 @@ pub(crate) fn opus_packet(n: u8) -> Bytes {
     Bytes::from(vec![0xf8, n, 0xfe])
 }
 
-fn policy(fragment_ms: u64) -> RecordingPolicy {
-    RecordingPolicy {
-        fragment: Duration::from_millis(fragment_ms),
-        ..RecordingPolicy::default()
-    }
-}
-
 /// What a recording wrote: the whole file, and which pushes completed a
 /// fragment.
 struct Written {
@@ -177,7 +170,7 @@ struct Written {
 }
 
 fn run(
-    muxer: &mut Muxer,
+    muxer: &mut dyn RecordingMuxer,
     video: &RecordingTrack,
     audio: Option<&RecordingTrack>,
     frames: &[(Kind, Arc<MediaFrame>)],
@@ -208,11 +201,14 @@ pub(crate) struct File {
     pub(crate) moov: Moov,
     /// Each fragment and where its `moof` starts.
     pub(crate) fragments: Vec<(Moof, usize)>,
+    /// Each `prft` and how many fragments come before it.
+    pub(crate) reference_times: Vec<(usize, Prft)>,
 }
 
 pub(crate) fn read(file: &[u8]) -> File {
     let mut rest = file;
     let (mut ftyp, mut moov, mut fragments) = (None, None, Vec::new());
+    let mut reference_times = Vec::new();
     let mut mdats = 0;
     while !rest.is_empty() {
         let start = file.len() - rest.len();
@@ -221,6 +217,7 @@ pub(crate) fn read(file: &[u8]) -> File {
             Any::Moov(atom) => moov = Some(atom),
             Any::Moof(atom) => fragments.push((atom, start)),
             Any::Mdat(_) => mdats += 1,
+            Any::Prft(atom) => reference_times.push((fragments.len(), atom)),
             other => panic!("unexpected box {:?}", other.kind()),
         }
     }
@@ -229,6 +226,7 @@ pub(crate) fn read(file: &[u8]) -> File {
         ftyp: ftyp.unwrap(),
         moov: moov.unwrap(),
         fragments,
+        reference_times,
     }
 }
 
@@ -322,7 +320,7 @@ fn iso14496_12_8_8_7_default_base_is_moof_data_offsets_point_at_each_track_s_sam
     let base = base();
     let frames = av_frames(base);
     let written = run(
-        &mut Muxer::new(&policy(1000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         Some(&aac_track()),
         &frames,
@@ -372,7 +370,7 @@ fn iso14496_12_8_8_7_default_base_is_moof_data_offsets_point_at_each_track_s_sam
 fn iso14496_15_5_3_2_video_samples_are_slices_of_the_frame_never_copies() {
     let base = base();
     let au = h264_au(true, 7);
-    let mut muxer = Muxer::new(&policy(1000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     muxer.start(&h264_track(), None).unwrap();
     assert_eq!(
         muxer
@@ -401,7 +399,7 @@ fn iso14496_12_8_8_12_tfdt_is_the_first_sample_s_decode_time_in_version_1() {
     let base = base();
     let frames = av_frames(base);
     let written = run(
-        &mut Muxer::new(&policy(1000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         Some(&aac_track()),
         &frames,
@@ -428,7 +426,7 @@ fn iso14496_12_8_8_12_tfdt_is_the_first_sample_s_decode_time_in_version_1() {
     assert_eq!(versions(&written.file, *b"tfdt"), [1; 4]);
 
     // A decode time past 32 bits: a second epoch 50 000 s after the first.
-    let mut muxer = Muxer::new(&policy(1000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     let late = base + Duration::from_secs(50_000);
     let frames = [
         (Kind::Video, frame(base, 0, true, 0, h264_au(true, 0))),
@@ -461,7 +459,12 @@ fn iso14496_12_8_8_8_1_negative_composition_offsets_time_reordered_video() {
             )
         })
         .collect();
-    let written = run(&mut Muxer::new(&policy(1000)), &h264_track(), None, &frames);
+    let written = run(
+        &mut Muxer::new(&RecordingPolicy::default()),
+        &h264_track(),
+        None,
+        &frames,
+    );
     let samples = samples(&written.file, 1);
     let timing: Vec<(u64, i32)> = samples.iter().map(|s| (s.dts, s.cts)).collect();
     // In order until B1, whose timestamp goes back: from it on the decode
@@ -504,7 +507,12 @@ fn iso14496_12_8_8_8_1_a_repeated_video_timestamp_is_decoded_a_tick_later() {
             frame(ms(base, 40), 0, false, 0, h264_au(false, 1)),
         ),
     ];
-    let written = run(&mut Muxer::new(&policy(1000)), &h264_track(), None, &frames);
+    let written = run(
+        &mut Muxer::new(&RecordingPolicy::default()),
+        &h264_track(),
+        None,
+        &frames,
+    );
     let timing: Vec<(u64, u32, i32)> = samples(&written.file, 1)
         .iter()
         .map(|s| (s.dts, s.duration, s.cts))
@@ -518,7 +526,7 @@ fn iso14496_12_8_8_3_1_keyframes_are_sync_samples_and_the_rest_depend_on_others(
     let base = base();
     let frames = av_frames(base);
     let written = run(
-        &mut Muxer::new(&policy(1000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         Some(&aac_track()),
         &frames,
@@ -540,7 +548,7 @@ fn iso14496_12_8_8_3_1_keyframes_are_sync_samples_and_the_rest_depend_on_others(
     // A fragment of one video sample writes its flags as the first
     // sample's (§8.8.8: `first_sample_flags`).
     let one = run(
-        &mut Muxer::new(&policy(1000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         None,
         &[(Kind::Video, frame(base, 0, true, 0, h264_au(true, 0)))],
@@ -550,7 +558,7 @@ fn iso14496_12_8_8_3_1_keyframes_are_sync_samples_and_the_rest_depend_on_others(
 
 #[test]
 fn iso14496_12_8_2_1_the_init_segment_is_ftyp_and_moov_with_one_track_each() {
-    let mut muxer = Muxer::new(&policy(1000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     let init = muxer.start(&h264_track(), Some(&aac_track())).unwrap();
     assert_eq!(init.len(), 1);
     let file = read(&init[0]);
@@ -584,7 +592,7 @@ fn iso14496_12_8_2_1_the_init_segment_is_ftyp_and_moov_with_one_track_each() {
 
 #[test]
 fn iso14496_12_8_4_each_track_has_its_media_header_handler_and_empty_sample_tables() {
-    let mut muxer = Muxer::new(&policy(1000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     let init = muxer.start(&h264_track(), Some(&aac_track())).unwrap();
     let moov = read(&init[0]).moov;
     let (video, audio) = (&moov.trak[0], &moov.trak[1]);
@@ -611,7 +619,7 @@ fn iso14496_12_8_4_each_track_has_its_media_header_handler_and_empty_sample_tabl
 
 #[test]
 fn iso14496_12_8_8_3_track_extends_give_each_track_s_defaults() {
-    let mut muxer = Muxer::new(&policy(1000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     let init = muxer.start(&h264_track(), Some(&aac_track())).unwrap();
     let moov = read(&init[0]).moov;
     let trex = &moov.mvex.as_ref().unwrap().trex;
@@ -631,7 +639,7 @@ fn iso14496_12_8_8_3_track_extends_give_each_track_s_defaults() {
             .all(|t| t.default_sample_duration == 0 && t.default_sample_size == 0)
     );
 
-    let init = Muxer::new(&policy(1000))
+    let init = Muxer::new(&RecordingPolicy::default())
         .start(&h264_track(), None)
         .unwrap();
     let moov = read(&init[0]).moov;
@@ -646,7 +654,7 @@ fn entry(init: &[Bytes], track: usize) -> SampleEntry {
 
 #[test]
 fn iso14496_15_5_3_3_1_avcc_carries_the_sets_profile_level_and_the_high_profiles_chroma() {
-    let init = Muxer::new(&policy(1000))
+    let init = Muxer::new(&RecordingPolicy::default())
         .start(&h264_track(), None)
         .unwrap();
     let SampleEntry::Avc1(avc1) = entry(&init, 0) else {
@@ -676,7 +684,9 @@ fn iso14496_15_5_3_3_1_avcc_carries_the_sets_profile_level_and_the_high_profiles
         codec: h264_codec(h264::test_data::high_sps(122, 2, 2, 2)),
         clock_rate: 90_000,
     };
-    let init = Muxer::new(&policy(1000)).start(&high, None).unwrap();
+    let init = Muxer::new(&RecordingPolicy::default())
+        .start(&high, None)
+        .unwrap();
     let SampleEntry::Avc1(avc1) = entry(&init, 0) else {
         panic!("not avc1");
     };
@@ -691,7 +701,7 @@ fn iso14496_15_5_3_3_1_avcc_carries_the_sets_profile_level_and_the_high_profiles
 
 #[test]
 fn iso14496_15_8_3_3_1_hvcc_carries_profile_tier_level_and_complete_parameter_set_arrays() {
-    let init = Muxer::new(&policy(1000))
+    let init = Muxer::new(&RecordingPolicy::default())
         .start(&h265_track(), None)
         .unwrap();
     let SampleEntry::Hvc1(hvc1) = entry(&init, 0) else {
@@ -750,7 +760,12 @@ fn iso14496_15_8_3_3_1_hvcc_carries_profile_tier_level_and_complete_parameter_se
             frame(ms(base, 40), FRAME, false, 0, h265_au(false, 1)),
         ),
     ];
-    let written = run(&mut Muxer::new(&policy(1000)), &h265_track(), None, &frames);
+    let written = run(
+        &mut Muxer::new(&RecordingPolicy::default()),
+        &h265_track(),
+        None,
+        &frames,
+    );
     let read: Vec<Vec<u8>> = samples(&written.file, 1)
         .into_iter()
         .map(|s| s.bytes)
@@ -795,7 +810,12 @@ fn h265_parameter_sets_other_than_the_entry_s_stay_in_band_with_every_later_samp
             frame(ms(base, 120), 3 * FRAME, true, 0, h265_au(true, 3)),
         ),
     ];
-    let written = run(&mut Muxer::new(&policy(1000)), &h265_track(), None, &frames);
+    let written = run(
+        &mut Muxer::new(&RecordingPolicy::default()),
+        &h265_track(),
+        None,
+        &frames,
+    );
     let read: Vec<Vec<u8>> = samples(&written.file, 1)
         .into_iter()
         .map(|s| s.bytes)
@@ -808,7 +828,12 @@ fn h265_parameter_sets_other_than_the_entry_s_stay_in_band_with_every_later_samp
     // H.264 keeps every set.
     let au = h264_au(true, 0);
     let frames = [(Kind::Video, frame(base, 0, true, 0, au.clone()))];
-    let written = run(&mut Muxer::new(&policy(1000)), &h264_track(), None, &frames);
+    let written = run(
+        &mut Muxer::new(&RecordingPolicy::default()),
+        &h264_track(),
+        None,
+        &frames,
+    );
     assert_eq!(samples(&written.file, 1)[0].bytes, length_prefixed(&au));
 }
 
@@ -836,7 +861,9 @@ fn iso14496_15_8_3_3_1_hvcc_carries_the_profile_space_tier_and_bit_depths() {
         codec: h265_codec(h265_sps(1, true, 2, 1)),
         clock_rate: 90_000,
     };
-    let init = Muxer::new(&policy(1000)).start(&track, None).unwrap();
+    let init = Muxer::new(&RecordingPolicy::default())
+        .start(&track, None)
+        .unwrap();
     let SampleEntry::Hvc1(hvc1) = entry(&init, 0) else {
         panic!("not hvc1");
     };
@@ -857,7 +884,7 @@ fn iso14496_15_8_3_3_1_hvcc_carries_the_profile_space_tier_and_bit_depths() {
 
 #[test]
 fn iso14496_14_5_6_esds_carries_the_audio_specific_config_as_mpeg4_audio() {
-    let init = Muxer::new(&policy(1000))
+    let init = Muxer::new(&RecordingPolicy::default())
         .start(&h264_track(), Some(&aac_track()))
         .unwrap();
     let SampleEntry::Mp4a(mp4a) = entry(&init, 1) else {
@@ -879,7 +906,7 @@ fn iso14496_14_5_6_esds_carries_the_audio_specific_config_as_mpeg4_audio() {
         codec: aac_codec(96_000),
         clock_rate: 96_000,
     };
-    let init = Muxer::new(&policy(1000))
+    let init = Muxer::new(&RecordingPolicy::default())
         .start(&h264_track(), Some(&fast))
         .unwrap();
     let SampleEntry::Mp4a(mp4a) = entry(&init, 1) else {
@@ -891,7 +918,7 @@ fn iso14496_14_5_6_esds_carries_the_audio_specific_config_as_mpeg4_audio() {
 #[test]
 fn opus_isobmff_4_3_2_dops_carries_the_channels_and_a_zero_pre_skip_at_48_khz() {
     for channels in [1, 2] {
-        let init = Muxer::new(&policy(1000))
+        let init = Muxer::new(&RecordingPolicy::default())
             .start(&h264_track(), Some(&opus_track(channels)))
             .unwrap();
         let SampleEntry::Opus(opus) = entry(&init, 1) else {
@@ -911,157 +938,198 @@ fn opus_isobmff_4_3_2_dops_carries_the_channels_and_a_zero_pre_skip_at_48_khz() 
     }
 }
 
+/// A fragment is one group of pictures, however long: it starts at a
+/// keyframe, holds no other, and its audio runs to where the next one
+/// starts. H.264 and H.265 alike.
 #[test]
-fn fragments_end_at_the_latest_after_the_span() {
-    let base = base();
-    // One keyframe, then 59 frames 40 ms apart: 2.4 s of one GOP.
-    let frames: Vec<_> = (0..60_u8)
-        .map(|i| {
-            let key = i == 0;
-            (
-                Kind::Video,
-                frame(
-                    ms(base, u64::from(i) * 40),
-                    i64::from(i) * FRAME,
-                    key,
-                    0,
-                    h264_au(key, i),
-                ),
-            )
-        })
-        .collect();
-    let written = run(&mut Muxer::new(&policy(1000)), &h264_track(), None, &frames);
-    // The frames at exactly 1 s and 2 s end the fragments before them.
-    assert_eq!(written.cuts, [25, 50]);
-    let samples = samples(&written.file, 1);
-    let per_fragment: Vec<usize> = (0..3)
-        .map(|f| samples.iter().filter(|s| s.fragment == f).count())
-        .collect();
-    assert_eq!(per_fragment, [25, 25, 10]);
-    let first_of_second = samples.iter().find(|s| s.fragment == 1).unwrap();
-    assert_eq!(first_of_second.flags, Some(NON_SYNC_SAMPLE));
-
-    // The factory's muxer takes the policy's span.
-    let mut muxer = Factory.muxer(&policy(500));
-    muxer.start(&h264_track(), None).unwrap();
-    let cut: Vec<bool> = frames[..15]
-        .iter()
-        .map(|(kind, frame)| !muxer.push(*kind, Arc::clone(frame)).unwrap().is_empty())
-        .collect();
-    assert_eq!(
-        cut.iter().position(|c| *c),
-        Some(13),
-        "at 520 ms, the first frame past 500 ms"
-    );
+fn iso14496_12_8_8_4_a_fragment_is_one_group_of_pictures_with_its_audio() {
+    type Au = fn(bool, u8) -> Bytes;
+    let tracks: [(RecordingTrack, Au); 2] = [(h264_track(), h264_au), (h265_track(), h265_au)];
+    for (track, au) in tracks {
+        let base = base();
+        // 4 s at 25 fps with keyframes at 0 and 2.4 s, and 20 ms of audio
+        // with each half of a frame.
+        let mut frames = Vec::new();
+        for i in 0..100_u8 {
+            let key = i % 60 == 0;
+            let at = u64::from(i) * 40;
+            let video = frame(ms(base, at), i64::from(i) * FRAME, key, 0, au(key, i));
+            frames.push((Kind::Video, video));
+            for half in 0..2_u8 {
+                let n = 2 * i + half;
+                let at = ms(base, at + 20 * u64::from(half));
+                let audio = frame(at, 960 * i64::from(n), true, 0, opus_packet(n));
+                frames.push((Kind::Audio, audio));
+            }
+        }
+        let written = run(
+            Factory.muxer(&RecordingPolicy::default()).as_mut(),
+            &track,
+            Some(&opus_track(1)),
+            &frames,
+        );
+        assert_eq!(written.cuts, [180], "only the keyframe at 2.4 s cuts");
+        let sequence: Vec<u32> = read(&written.file)
+            .fragments
+            .iter()
+            .map(|(moof, _)| moof.mfhd.sequence_number)
+            .collect();
+        assert_eq!(sequence, [1, 2]);
+        let video = samples(&written.file, 1);
+        let keyframes: Vec<_> = video
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.flags == Some(SYNC_SAMPLE))
+            .map(|(index, s)| (index, s.fragment))
+            .collect();
+        assert_eq!(keyframes, [(0, 0), (60, 1)]);
+        assert!(video[..60].iter().all(|s| s.fragment == 0));
+        // The audio frame before the cut waits for the one after it, which
+        // tells its duration.
+        let audio = samples(&written.file, 2);
+        assert!(audio[..119].iter().all(|s| s.fragment == 0));
+        assert!(audio[119..].iter().all(|s| s.fragment == 1));
+    }
 }
 
-/// The span is measured on the track's decode times, which only move
-/// forward, not on capture times. Regression: a frame whose Sender Report
-/// mapping put it an hour ahead ended the fragment and began the next
-/// span there; the frames after it, mapped back where they belong in the
-/// same epoch, never reached that span, and only the next keyframe ended
-/// the fragment.
+/// Audio that begins before the video's first keyframe goes out with its
+/// group of pictures, not in a fragment of its own.
 #[test]
-fn fragments_end_after_the_span_of_decode_time_whatever_the_capture_times() {
+fn iso14496_12_8_8_4_audio_before_the_first_keyframe_joins_its_group_of_pictures() {
     let base = base();
-    let frames: Vec<_> = (0..60_u8)
-        .map(|i| {
-            let key = i == 0;
-            let at = if i == 1 {
-                ms(base, 3_600_000)
-            } else {
-                ms(base, u64::from(i) * 40)
-            };
-            (
-                Kind::Video,
-                frame(at, i64::from(i) * FRAME, key, 0, h264_au(key, i)),
-            )
-        })
-        .collect();
-    let written = run(&mut Muxer::new(&policy(1000)), &h264_track(), None, &frames);
-    assert_eq!(written.cuts, [25, 50], "as if every frame were on time");
-    let dts: Vec<u64> = samples(&written.file, 1).iter().map(|s| s.dts).collect();
-    let on_time: Vec<u64> = (0..60).map(|i| i * 3600).collect();
-    assert_eq!(dts, on_time, "the epoch's timestamps time it");
-
-    // Audio's decode time ends a fragment too, while no video comes.
-    let mut frames = vec![(Kind::Video, frame(base, 0, true, 0, h264_au(true, 0)))];
-    for i in 0..60_u8 {
+    let mut frames = Vec::new();
+    for i in 0..4_u8 {
         let at = ms(base, 20 * u64::from(i));
-        frames.push((
-            Kind::Audio,
-            frame(at, 960 * i64::from(i), true, 0, opus_packet(i)),
-        ));
+        let audio = frame(at, 960 * i64::from(i), true, 0, opus_packet(i));
+        frames.push((Kind::Audio, audio));
+    }
+    for i in 0..4_u8 {
+        let key = i % 2 == 0;
+        let at = ms(base, 80 + 40 * u64::from(i));
+        let video = frame(at, i64::from(i) * FRAME, key, 0, h264_au(key, i));
+        frames.push((Kind::Video, video));
     }
     let written = run(
-        &mut Muxer::new(&policy(1000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         Some(&opus_track(1)),
         &frames,
     );
-    // Cut 0 is the keyframe's own push, with nothing ready; the audio
-    // frame at exactly 1 s (index 51) ends the first fragment.
-    assert_eq!(written.cuts, [51]);
+    assert_eq!(written.cuts, [6], "only the second keyframe cuts");
+    let video = samples(&written.file, 1);
+    assert_eq!((video[0].fragment, video[0].flags), (0, Some(SYNC_SAMPLE)));
+    assert_eq!(samples(&written.file, 2)[0].fragment, 0);
 }
 
-/// Each track's span counts on its own decode times, never against the
-/// other track's, whose epochs are anchored apart. Regression: one shared
-/// mark, set by the track whose frame last ended a fragment, so an audio
-/// frame a Sender Report dated an hour ahead ended the fragment and moved
-/// the mark an hour on, and the video after it, with no audio, never
-/// reached it: only a keyframe ended a fragment again.
+/// Audio that goes on while the video stalls ends no fragment: the group of
+/// pictures is not over.
 #[test]
-fn each_track_s_span_counts_on_its_own_decode_times() {
+fn audio_while_the_video_stalls_waits_for_its_keyframe() {
     let base = base();
-    let aac = Bytes::copy_from_slice(frames(SINE_16K_MONO)[0]);
-    // One GOP of 2.4 s with an audio frame captured an hour ahead after its
-    // second frame, then no audio.
-    let mut frames: Vec<_> = (0..60_u8)
-        .map(|i| {
-            let key = i == 0;
-            let at = ms(base, u64::from(i) * 40);
-            (
-                Kind::Video,
-                frame(at, i64::from(i) * FRAME, key, 0, h264_au(key, i)),
-            )
-        })
-        .collect();
-    let ahead = frame(ms(base, 3_600_000), 0, true, 0, aac);
-    frames.insert(2, (Kind::Audio, ahead));
-    let written = run(
-        &mut Muxer::new(&policy(1000)),
-        &h264_track(),
-        Some(&aac_track()),
-        &frames,
-    );
-    // The video frames at 1 s and 2 s end the fragments before them, as
-    // without the audio; the audio frame starts its own span.
-    assert_eq!(written.cuts, [26, 51]);
-
-    // The other way round: a video epoch an hour ahead, then audio alone.
-    let mut frames = vec![
-        (Kind::Video, frame(base, 0, true, 0, h264_au(true, 0))),
-        (
-            Kind::Video,
-            frame(ms(base, 3_600_000), 0, true, 1, h264_au(true, 1)),
-        ),
-    ];
+    let mut frames = vec![(Kind::Video, frame(base, 0, true, 0, h264_au(true, 0)))];
     for i in 0..110_u8 {
         let at = ms(base, 20 * u64::from(i));
-        frames.push((
-            Kind::Audio,
-            frame(at, 960 * i64::from(i), true, 0, opus_packet(i)),
-        ));
+        let audio = frame(at, 960 * i64::from(i), true, 0, opus_packet(i));
+        frames.push((Kind::Audio, audio));
     }
     let written = run(
-        &mut Muxer::new(&policy(1000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         Some(&opus_track(1)),
         &frames,
     );
-    // The new epoch ends the first fragment; the audio at 1 s and 2 s,
-    // counted from its own first frame, the next two.
-    assert_eq!(written.cuts, [1, 52, 102]);
+    assert_eq!(written.cuts, [0_usize; 0]);
+    assert_eq!(samples(&written.file, 2).len(), 110);
+}
+
+/// What the `prft`s of `file` say, each with the number of fragments before
+/// it: the reference track, the capture time after `wall` and the media
+/// time.
+fn reference_times(file: &[u8], wall: SystemTime) -> Vec<(usize, u32, Duration, u64)> {
+    read(file)
+        .reference_times
+        .into_iter()
+        .map(|(fragment, prft)| {
+            assert_eq!(prft.utc_time_semantics, ReferenceTime::RealTime);
+            let units = u128::from(prft.ntp_timestamp - ntp64(wall));
+            // Rounded to the millisecond: the fraction's unit is 233 ps.
+            let millis = (units * 1_000 + (1 << 31)) >> 32;
+            let after = Duration::from_millis(u64::try_from(millis).unwrap());
+            (fragment, prft.reference_track_id, after, prft.media_time)
+        })
+        .collect()
+}
+
+/// A wall clock reading `wall` at `at`.
+fn wall_clock(at: Instant, wall: SystemTime) -> WallAnchor {
+    CameraTimeline::new(Arc::new(FakeClock::new(at, wall))).anchor()
+}
+
+/// Before each `moof` a `prft` says which wall-clock time the fragment's
+/// first sample was captured at and where it is presented: a keyframe of
+/// reordered video, decoded after its presentation time, by the latter. A
+/// corrected wall clock dates the frames from there on, not the frames
+/// before it in the fragment.
+#[test]
+fn iso14496_12_8_16_5_a_prft_dates_the_first_sample_of_each_fragment() {
+    let base = base();
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
+    // Before the start there is no recording to date.
+    muxer.set_wall_clock(wall_clock(base, wall));
+    let mut file: Vec<u8> = muxer.start(&h264_track(), None).unwrap().concat();
+    muxer.set_wall_clock(wall_clock(base, wall));
+    let mut frames = reordered_gop(base, 1_000, 0, 0);
+    frames.extend(reordered_gop(base, 1_280, 1, 7));
+    let corrected = frames.len();
+    frames.extend(reordered_gop(base, 1_560, 2, 14));
+    for (index, (kind, frame)) in frames.into_iter().enumerate() {
+        if index == corrected {
+            muxer.set_wall_clock(wall_clock(base, wall + Duration::from_secs(5)));
+        }
+        file.extend(muxer.push(kind, frame).unwrap().concat());
+    }
+    file.extend(muxer.finish().unwrap().concat());
+    let ms = Duration::from_millis;
+    assert_eq!(
+        reference_times(&file, wall),
+        [
+            (0, 1, ms(1_000), 0),
+            (1, 1, ms(1_280), 25_200),
+            (2, 1, ms(6_560), 50_400)
+        ]
+    );
+    let video = samples(&file, 1);
+    assert_eq!((video[7].dts, video[7].cts), (36_000, -10_800));
+}
+
+/// A recording that was told no wall clock has no `prft`: it has no time to
+/// give.
+#[test]
+fn iso14496_12_8_16_5_without_a_wall_clock_there_is_no_prft() {
+    let written = run(
+        &mut Muxer::new(&RecordingPolicy::default()),
+        &h264_track(),
+        Some(&aac_track()),
+        &av_frames(base()),
+    );
+    let read = read(&written.file);
+    assert_eq!(read.fragments.len(), 2);
+    assert_eq!(read.reference_times, []);
+}
+
+/// Seconds since 1900 and a binary fraction (RFC 5905 §6, Figure 4); the
+/// seconds wrap on 2036-02-07 06:28:16 UTC, where the next era begins.
+#[test]
+fn rfc5905_6_a_wall_clock_time_as_an_ntp_timestamp() {
+    let unix = SystemTime::UNIX_EPOCH;
+    let half = Duration::from_millis(500);
+    assert_eq!(ntp64(unix), 2_208_988_800 << 32);
+    assert_eq!(ntp64(unix + half), (2_208_988_800 << 32) + (1 << 31));
+    let era = unix + Duration::from_secs(2_085_978_496);
+    assert_eq!(ntp64(era - half), u64::MAX - (1 << 31) + 1);
+    assert_eq!(ntp64(era + Duration::from_secs(1)), 1 << 32);
+    assert_eq!(ntp64(unix - half), 2_208_988_800 << 32);
 }
 
 /// What a video sample of `units` NAL units from a frame of `payload`
@@ -1072,7 +1140,7 @@ fn holds(payload: usize, units: usize) -> u64 {
 }
 
 /// `count` video frames of `au` at 25 fps, the first a keyframe, under a
-/// span far above them and a fragment bound of `fragment_bytes`: which
+/// fragment bound of `fragment_bytes`: which
 /// pushes completed a fragment.
 fn cuts_at_the_bound(au: &Bytes, count: u8, fragment_bytes: u64) -> Written {
     let base = base();
@@ -1095,52 +1163,9 @@ fn cuts_at_the_bound(au: &Bytes, count: u8, fragment_bytes: u64) -> Written {
             sample_bytes: MAX_SAMPLE_BYTES,
             fragment_bytes,
         },
-        ..Muxer::new(&policy(10_000))
+        ..Muxer::new(&RecordingPolicy::default())
     };
     run(&mut muxer, &h264_track(), None, &frames)
-}
-
-/// Audio that goes on while video stalls ends a fragment a span after
-/// its own first frame in it, not a span after the decode time of the
-/// keyframe that began the fragment, which reordering puts after its
-/// capture time. Regression: after `I0 P3 B1 B2 P6 B4 B5` at 25 fps, the
-/// keyframe captured at 280 ms is decoded at 400 ms; that began the one
-/// span mark both tracks shared, so with no more video the audio ended
-/// the fragment only at its frame at 1408 ms, the first a second after
-/// 400 ms.
-#[test]
-fn audio_after_a_reordered_gop_ends_the_fragment_a_span_after_its_own_first_frame() {
-    let base = base();
-    let aac = Bytes::copy_from_slice(frames(SINE_16K_MONO)[0]);
-    // AAC frame `i`, 64 ms each.
-    let audio = |i: u16| {
-        let at = ms(base, u64::from(i) * 64);
-        (
-            Kind::Audio,
-            frame(at, i64::from(i) * 1024, true, 0, aac.clone()),
-        )
-    };
-    let mut frames = reordered_gop(base, 0, 0, 0);
-    frames.extend((0..5).map(audio));
-    // The next keyframe, in the same epoch: captured at 280 ms, decoded at
-    // 400 ms after the reordering. Then the video stalls.
-    let keyframe = frame(ms(base, 280), 7 * FRAME, true, 0, h264_au(true, 7));
-    frames.push((Kind::Video, keyframe));
-    frames.extend((5..25).map(audio));
-    let written = run(
-        &mut Muxer::new(&policy(1000)),
-        &h264_track(),
-        Some(&aac_track()),
-        &frames,
-    );
-    let video = samples(&written.file, 1);
-    assert_eq!((video[7].dts, video[7].cts), (36_000, -10_800));
-    // The keyframe ends the first fragment; the audio's span then counts
-    // from its first frame after it, at 320 ms, so its frame at 1344 ms,
-    // the first a second later, ends the second.
-    assert_eq!(written.cuts, [12, 29]);
-    let (_, cutting) = &frames[29];
-    assert_eq!(cutting.wallclock - base, Duration::from_millis(1344));
 }
 
 #[test]
@@ -1159,8 +1184,8 @@ fn fragments_end_once_what_their_samples_hold_reaches_the_bound() {
 /// not only its media data. Regression: a sample counted only its bytes,
 /// so a 4 MiB access unit of one-byte units, 838 860 of them, counted
 /// 4 MiB against the 1 GiB bound while it held 54 MiB more in its
-/// pieces' descriptors and lengths: a fragment of such frames, which
-/// constant timestamps keep from its span, held about 15 GiB.
+/// pieces' descriptors and lengths: a fragment of such frames held about
+/// 15 GiB.
 #[test]
 fn a_frame_of_many_tiny_nal_units_counts_what_it_holds_against_the_bound() {
     let units = vec![[0x41_u8]; 1000];
@@ -1174,8 +1199,8 @@ fn a_frame_of_many_tiny_nal_units_counts_what_it_holds_against_the_bound() {
     assert!(samples.iter().all(|s| s.bytes.len() == 5000));
 }
 
-/// Video frames of `aus` at 25 fps, the first a keyframe, under a span
-/// far above them and a recording queue bound of `queue_bytes`: which pushes
+/// Video frames of `aus` at 25 fps, the first a keyframe, under a recording
+/// queue bound of `queue_bytes`: which pushes
 /// completed a fragment.
 fn cuts_at_the_queue_bound(aus: &[Bytes], queue_bytes: u64) -> Written {
     let base = base();
@@ -1197,33 +1222,38 @@ fn cuts_at_the_queue_bound(aus: &[Bytes], queue_bytes: u64) -> Written {
         .collect();
     let policy = RecordingPolicy {
         queue_bytes: usize::try_from(queue_bytes).unwrap(),
-        ..policy(10_000)
+        ..RecordingPolicy::default()
     };
     run(&mut Muxer::new(&policy), &h264_track(), None, &frames)
 }
 
-/// Regression: a fragment ended only at a keyframe, after its span or at
-/// [`MAX_FRAGMENT_BYTES`], so a camera whose timestamps barely advance
-/// had one fragment of a recording hold up to 1 GiB of frames that neither the
-/// recording's queue nor the stream's pre-record counted any more. It ends at the
-/// recording's queue bound, at a sample that is not a sync sample, which the
-/// sample's own flags say.
+/// A camera that sends no further keyframe keeps its footage in fragments
+/// that end at the recording's queue bound and nowhere else, so none holds
+/// more than the queue would. Each but the first continues the group of
+/// pictures, and its first sample's flags say it is no sync sample.
 #[test]
-fn iso14496_12_8_8_3_1_a_fragment_ends_at_the_recording_s_queue_bound_at_any_sample() {
+fn iso14496_12_8_8_3_1_without_a_further_keyframe_fragments_end_at_the_queue_bound() {
     let au = annex_b(&[&[0x41; 21]]);
-    let written = cuts_at_the_queue_bound(&vec![au.clone(); 10], 4 * holds(au.len(), 1));
-    assert_eq!(written.cuts, [4, 8]);
+    let written = cuts_at_the_queue_bound(&vec![au.clone(); 100], 40 * holds(au.len(), 1));
+    assert_eq!(written.cuts, [40, 80]);
     let samples = samples(&written.file, 1);
-    let firsts: Vec<_> = (1..=2)
+    let firsts: Vec<_> = (0..3)
         .map(|fragment| {
-            samples
-                .iter()
-                .find(|s| s.fragment == fragment)
-                .unwrap()
-                .flags
+            let first = samples.iter().find(|s| s.fragment == fragment).unwrap();
+            (first.dts, first.flags)
         })
         .collect();
-    assert_eq!(firsts, [Some(NON_SYNC_SAMPLE), Some(NON_SYNC_SAMPLE)]);
+    assert_eq!(
+        firsts,
+        [
+            (0, Some(SYNC_SAMPLE)),
+            (144_000, Some(NON_SYNC_SAMPLE)),
+            (288_000, Some(NON_SYNC_SAMPLE))
+        ]
+    );
+    let dts: Vec<u64> = samples.iter().map(|s| s.dts).collect();
+    let every_frame: Vec<u64> = (0..100).map(|i| i * 3600).collect();
+    assert_eq!(dts, every_frame);
 }
 
 /// A frame that alone holds more than the recording's queue bound still goes
@@ -1280,7 +1310,7 @@ fn a_new_epoch_starts_a_fragment_at_its_capture_time_leaving_the_hole() {
         ),
     ];
     let written = run(
-        &mut Muxer::new(&policy(10_000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         None,
         &frames,
@@ -1315,7 +1345,7 @@ fn a_new_epoch_starts_a_fragment_at_its_capture_time_leaving_the_hole() {
         ),
     ];
     let written = run(
-        &mut Muxer::new(&policy(10_000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         None,
         &frames,
@@ -1349,7 +1379,7 @@ fn iso14496_12_8_8_12_an_epoch_inside_the_last_sample_cuts_it_short_at_its_captu
         ),
     ];
     let written = run(
-        &mut Muxer::new(&policy(10_000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         None,
         &frames,
@@ -1418,7 +1448,7 @@ fn iso14496_12_8_8_8_1_an_epoch_after_reordered_video_is_presented_at_its_captur
     frames.extend(reordered_gop(base, 280, 1, 7));
     frames.extend((0..3).map(|i| audio(usize::from(5 + i), 1, i, 320)));
     let written = run(
-        &mut Muxer::new(&policy(10_000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         Some(&aac_track()),
         &frames,
@@ -1486,7 +1516,7 @@ fn iso14496_12_8_8_8_1_an_epoch_after_a_short_reordered_gop_is_presented_at_its_
     frames.extend(gop(&[0, 3, 1, 2], base, 160, 1, 4));
     frames.extend((3..6).map(audio));
     let written = run(
-        &mut Muxer::new(&policy(10_000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         Some(&aac_track()),
         &frames,
@@ -1575,7 +1605,7 @@ fn iso14496_12_8_8_8_1_an_epoch_after_a_gop_cut_before_b2_is_presented_at_its_ca
     frames.extend(gop(&[0, 3, 1, 2], base, 160, 1, 3));
     frames.extend((3..6).map(audio));
     let written = run(
-        &mut Muxer::new(&policy(10_000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         Some(&aac_track()),
         &frames,
@@ -1617,7 +1647,7 @@ fn iso14496_12_8_8_8_1_an_epoch_after_any_part_of_a_reordered_gop_is_presented_a
                 let mut frames = gop(gop_part, base, 0, 0, 0);
                 frames.extend(gop(&[0, 3, 1, 2], base, capture_ms, 1, 10));
                 let written = run(
-                    &mut Muxer::new(&policy(10_000)),
+                    &mut Muxer::new(&RecordingPolicy::default()),
                     &h264_track(),
                     None,
                     &frames,
@@ -1666,7 +1696,7 @@ fn h264_e_2_1_a_gop_s_frame_duration_comes_from_as_many_pictures_as_it_may_reord
         let capture = ms(base, u64::from(deep) * 80 + 20);
         frames.push((Kind::Video, frame(capture, 0, true, 1, h264_au(true, 101))));
         let written = run(
-            &mut Muxer::new(&policy(100_000)),
+            &mut Muxer::new(&RecordingPolicy::default()),
             &h264_track(),
             None,
             &frames,
@@ -1715,7 +1745,7 @@ fn iso14496_12_8_8_8_1_consecutive_reconnects_after_reordered_video_keep_the_cap
     frames.extend(reordered_gop(base, 290, 2, 8));
     frames.extend((0..3).map(|i| audio(usize::from(5 + i), 1, i, 320)));
     let written = run(
-        &mut Muxer::new(&policy(10_000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         Some(&aac_track()),
         &frames,
@@ -1769,7 +1799,7 @@ fn iso14496_12_8_8_8_1_a_new_epoch_is_presented_no_earlier_than_the_last_frame_e
     // frames after it with its timestamp: where the muxer reports the
     // first, and each one's decode time and composition offset.
     let epoch = |capture_ms: u64, more: u8| -> (Duration, Vec<(u64, i32)>) {
-        let mut muxer = Muxer::new(&policy(10_000));
+        let mut muxer = Muxer::new(&RecordingPolicy::default());
         let mut file: Vec<u8> = muxer.start(&h264_track(), None).unwrap().concat();
         for (kind, frame) in reordered_gop(base, 0, 0, 0) {
             file.extend(muxer.push(kind, frame).unwrap().concat());
@@ -1815,7 +1845,7 @@ fn iso14496_12_8_8_8_1_a_new_epoch_is_presented_no_earlier_than_the_last_frame_e
 #[test]
 fn iso14496_12_8_8_12_the_media_time_is_where_the_latest_frame_of_a_track_is() {
     let base = base();
-    let mut muxer = Muxer::new(&policy(10_000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     assert_eq!(
         muxer.media_time(Kind::Video),
         Duration::ZERO,
@@ -1845,7 +1875,7 @@ fn iso14496_12_8_8_12_the_media_time_is_where_the_latest_frame_of_a_track_is() {
     assert_eq!(muxer.media_time(Kind::Video), Duration::ZERO, "finished");
 
     let aac = frames(SINE_16K_MONO);
-    let mut muxer = Muxer::new(&policy(10_000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     muxer.start(&h264_track(), Some(&aac_track())).unwrap();
     muxer
         .push(Kind::Video, frame(base, 0, true, 0, h264_au(true, 0)))
@@ -1861,9 +1891,14 @@ fn iso14496_12_8_8_12_the_media_time_is_where_the_latest_frame_of_a_track_is() {
     assert_eq!(duration_of(i128::MAX, 1), Duration::MAX);
 }
 
+/// Audio whose timestamp does not advance starts a new epoch, so the audio
+/// before it goes out, alone: the group of pictures it came with goes on to
+/// its keyframe. The `prft` of a fragment without video counts on the
+/// audio's timeline.
 #[test]
-fn audio_whose_timestamp_does_not_advance_starts_a_new_epoch() {
+fn audio_whose_timestamp_does_not_advance_starts_a_new_epoch_without_cutting_the_video() {
     let base = base();
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
     let aac = frames(SINE_16K_MONO);
     let audio = |at: u64, ts: i64, n: usize| {
         (
@@ -1871,27 +1906,59 @@ fn audio_whose_timestamp_does_not_advance_starts_a_new_epoch() {
             frame(ms(base, at), ts, true, 0, Bytes::copy_from_slice(aac[n])),
         )
     };
+    let video = |at: u64, n: u8| {
+        let ts = i64::from(n) * FRAME;
+        (
+            Kind::Video,
+            frame(ms(base, at), ts, n == 0, 0, h264_au(n == 0, n)),
+        )
+    };
     let frames = [
-        (Kind::Video, frame(base, 0, true, 0, h264_au(true, 0))),
-        audio(0, 0, 0),
-        audio(64, 1024, 1),
+        video(0, 0),
+        audio(10, 0, 0),
+        video(40, 1),
+        audio(74, 1024, 1),
         // The same timestamp again, 200 ms in.
         audio(200, 1024, 2),
+        video(240, 6),
         audio(264, 2048, 3),
     ];
-    let written = run(
-        &mut Muxer::new(&policy(10_000)),
-        &h264_track(),
-        Some(&aac_track()),
-        &frames,
-    );
-    assert_eq!(written.cuts, [3]);
-    let dts: Vec<(u64, u32)> = samples(&written.file, 2)
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
+    let mut file = muxer
+        .start(&h264_track(), Some(&aac_track()))
+        .unwrap()
+        .concat();
+    muxer.set_wall_clock(wall_clock(base, wall));
+    for (kind, frame) in frames {
+        file.extend(muxer.push(kind, frame).unwrap().concat());
+    }
+    file.extend(muxer.finish().unwrap().concat());
+    let timing: Vec<(usize, u64, u32)> = samples(&file, 2)
         .iter()
-        .map(|s| (s.dts, s.duration))
+        .map(|s| (s.fragment, s.dts, s.duration))
         .collect();
-    // 200 ms at 16 kHz is 3200.
-    assert_eq!(dts, [(0, 1024), (1024, 1024), (3200, 1024), (4224, 1024)]);
+    // 10 ms at 16 kHz is 160, 200 ms 3200.
+    assert_eq!(
+        timing,
+        [
+            (0, 160, 1024),
+            (0, 1184, 1024),
+            (1, 3200, 1024),
+            (1, 4224, 1024)
+        ]
+    );
+    let video: Vec<(usize, u64)> = samples(&file, 1)
+        .iter()
+        .map(|s| (s.fragment, s.dts))
+        .collect();
+    assert_eq!(video, [(1, 0), (1, 3600), (1, 21_600)]);
+    assert_eq!(
+        reference_times(&file, wall),
+        [
+            (0, 2, Duration::from_millis(10), 160),
+            (1, 1, Duration::ZERO, 0)
+        ]
+    );
 }
 
 #[test]
@@ -1913,7 +1980,7 @@ fn the_origin_is_the_first_frame_so_audio_captured_before_the_first_keyframe_sta
         ),
     ];
     let written = run(
-        &mut Muxer::new(&policy(1000)),
+        &mut Muxer::new(&RecordingPolicy::default()),
         &h264_track(),
         Some(&aac_track()),
         &frames,
@@ -1948,7 +2015,7 @@ fn rfc6716_3_1_a_last_sample_takes_its_frame_length_else_the_duration_before_it(
                 frames.push((Kind::Audio, frame(at, 960 * i64::from(i), true, 0, payload)));
             }
             let written = run(
-                &mut Muxer::new(&policy(1000)),
+                &mut Muxer::new(&RecordingPolicy::default()),
                 &video,
                 track.as_ref(),
                 &frames,
@@ -2019,7 +2086,7 @@ fn iso14496_12_8_8_8_the_video_s_last_sample_lasts_until_the_frame_it_ends_at() 
         })
         .collect();
     let last = |end: Option<Arc<MediaFrame>>| {
-        let mut muxer = Muxer::new(&policy(10_000));
+        let mut muxer = Muxer::new(&RecordingPolicy::default());
         let mut file = Vec::new();
         for piece in muxer.start(&h264_track(), None).unwrap() {
             file.extend_from_slice(&piece);
@@ -2051,7 +2118,7 @@ fn iso14496_12_8_8_8_the_video_s_last_sample_lasts_until_the_frame_it_ends_at() 
     let far = 9 * tenth + (1 << 33);
     assert_eq!(last(Some(at_1400(far, 0))), (81_000, 9_000), "past 32 bits");
 
-    let mut idle = Muxer::new(&policy(1000));
+    let mut idle = Muxer::new(&RecordingPolicy::default());
     assert_eq!(idle.end_video(&at_1400(0, 0)), ms(base, 1_400));
     assert!(matches!(idle.state, State::Idle));
 }
@@ -2076,7 +2143,7 @@ fn iso14496_12_8_8_8_the_video_s_last_sample_lasts_until_the_frame_it_ends_at() 
 fn iso14496_12_8_8_8_the_media_end_counts_the_video_s_last_sample_until_its_end_frame() {
     let base = base();
     let tenth = 9_000;
-    let mut muxer = Muxer::new(&policy(10_000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     assert_eq!(muxer.media_end(), Duration::ZERO, "idle");
     muxer.start(&h264_track(), None).unwrap();
     for i in 0..10_u8 {
@@ -2100,7 +2167,7 @@ fn iso14496_12_8_8_8_the_media_end_counts_the_video_s_last_sample_until_its_end_
     muxer.finish().unwrap();
     assert_eq!(muxer.media_end(), Duration::ZERO, "finished");
 
-    let mut reordered = Muxer::new(&policy(10_000));
+    let mut reordered = Muxer::new(&RecordingPolicy::default());
     let mut file = Vec::new();
     for piece in reordered
         .start(&h264_track(), Some(&opus_track(1)))
@@ -2135,7 +2202,7 @@ fn iso14496_12_8_8_8_the_media_end_counts_the_video_s_last_sample_until_its_end_
 
     // AAC-LC at 16 kHz: video to 1 s, its last frame of 1024 samples from
     // 960 ms, the file's media to 1.024 s.
-    let mut aac = Muxer::new(&policy(10_000));
+    let mut aac = Muxer::new(&RecordingPolicy::default());
     aac.start(&h264_track(), Some(&aac_track())).unwrap();
     for i in 0..10_u8 {
         let key = i == 0;
@@ -2154,7 +2221,7 @@ fn iso14496_12_8_8_8_the_media_end_counts_the_video_s_last_sample_until_its_end_
     );
 
     // A GOP cut short: P3 written 80 ms long, so the video ends at 200 ms.
-    let mut cut = Muxer::new(&policy(10_000));
+    let mut cut = Muxer::new(&RecordingPolicy::default());
     cut.start(&h264_track(), None).unwrap();
     for (kind, frame) in gop(&[0, 3, 1, 2], base, 0, 0, 0) {
         cut.push(kind, frame).unwrap();
@@ -2219,7 +2286,7 @@ fn iso14496_12_8_8_8_1_reordered_video_ends_the_audio_where_its_presentation_end
             0,
             h264_au(false, end),
         );
-        let mut muxer = Muxer::new(&policy(10_000));
+        let mut muxer = Muxer::new(&RecordingPolicy::default());
         let mut file = Vec::new();
         let mut put = |pieces: Vec<Bytes>| {
             for piece in pieces {
@@ -2279,7 +2346,7 @@ fn iso14496_12_8_8_8_1_reordered_video_ends_the_audio_where_its_presentation_end
 fn calls_out_of_order_fail() {
     let base = base();
     let video = || frame(base, 0, true, 0, h264_au(true, 0));
-    let mut muxer = Muxer::new(&policy(1000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     let failed = |result: Result<Vec<Bytes>, RecordingError>, call: &str| {
         assert_eq!(
             result,
@@ -2297,7 +2364,7 @@ fn calls_out_of_order_fail() {
     failed(muxer.push(Kind::Video, video()), "push");
     failed(muxer.finish(), "finish");
     failed(muxer.start(&h264_track(), None), "start");
-    let mut idle = Muxer::new(&policy(1000));
+    let mut idle = Muxer::new(&RecordingPolicy::default());
     failed(idle.finish(), "finish");
     assert!(matches!(idle.state, State::Finished));
 }
@@ -2305,7 +2372,7 @@ fn calls_out_of_order_fail() {
 #[test]
 fn an_audio_frame_without_an_audio_track_and_an_oversized_frame_fail() {
     let base = base();
-    let mut muxer = Muxer::new(&policy(1000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     muxer.start(&h264_track(), None).unwrap();
     assert_eq!(
         muxer.push(Kind::Audio, frame(base, 0, true, 0, opus_packet(0))),
@@ -2318,7 +2385,7 @@ fn an_audio_frame_without_an_audio_track_and_an_oversized_frame_fail() {
             sample_bytes: 30,
             fragment_bytes: MAX_FRAGMENT_BYTES,
         },
-        ..Muxer::new(&policy(1000))
+        ..Muxer::new(&RecordingPolicy::default())
     };
     muxer.start(&h264_track(), None).unwrap();
     let au = |len: usize| annex_b(&[&vec![0x41; len - 4]]);
@@ -2347,7 +2414,7 @@ fn tracks_without_a_sample_entry_are_unsupported() {
             codec,
             clock_rate: 48_000,
         });
-        let mut muxer = Muxer::new(&policy(1000));
+        let mut muxer = Muxer::new(&RecordingPolicy::default());
         assert_eq!(
             muxer.start(&video, audio.as_ref()),
             Err(RecordingError::Unsupported(family))
@@ -2402,7 +2469,7 @@ fn sample_entries_the_sets_cannot_describe_fail_the_start() {
             codec: video,
             clock_rate,
         };
-        match Muxer::new(&policy(1000)).start(&track, None) {
+        match Muxer::new(&RecordingPolicy::default()).start(&track, None) {
             Err(RecordingError::Failed(message)) => message,
             other => panic!("{other:?}"),
         }
@@ -2425,7 +2492,7 @@ fn sample_entries_the_sets_cannot_describe_fail_the_start() {
         clock_rate: 0,
     };
     assert_eq!(
-        Muxer::new(&policy(1000)).start(&h264_track(), Some(&audio)),
+        Muxer::new(&RecordingPolicy::default()).start(&h264_track(), Some(&audio)),
         Err(RecordingError::Failed(
             "track 2 has a clock rate of 0".into()
         ))
@@ -2443,7 +2510,7 @@ fn sample_entries_the_sets_cannot_describe_fail_the_start() {
 fn timestamps_a_field_cannot_hold_fail_the_push() {
     let base = base();
     let push_two = |first: Arc<MediaFrame>, second: Arc<MediaFrame>| {
-        let mut muxer = Muxer::new(&policy(1000));
+        let mut muxer = Muxer::new(&RecordingPolicy::default());
         muxer.start(&h264_track(), None).unwrap();
         muxer.push(Kind::Video, first).unwrap();
         muxer.push(Kind::Video, second)
@@ -2463,7 +2530,7 @@ fn timestamps_a_field_cannot_hold_fail_the_push() {
     );
     // A decode time past 64 bits: an epoch anchored 1 s in, then a
     // timestamp 2^64 - 1 ticks after its first.
-    let mut muxer = Muxer::new(&policy(1000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     muxer.start(&h264_track(), None).unwrap();
     muxer
         .push(Kind::Video, frame(base, 0, true, 0, h264_au(true, 0)))
@@ -2580,21 +2647,21 @@ fn capture_times_become_ticks_rounded_down() {
 fn an_origin_set_before_the_first_frame_is_media_time_0_and_one_set_otherwise_is_ignored() {
     let base = base();
     let key = || frame(ms(base, 10), 0, true, 0, h264_au(true, 0));
-    let mut muxer = Muxer::new(&policy(1000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     muxer.start(&h264_track(), None).unwrap();
     muxer.set_origin(base);
     muxer.push(Kind::Video, key()).unwrap();
     // After the first frame: the origin stays.
     muxer.set_origin(ms(base, 5));
     let mut file = muxer.finish().unwrap().concat();
-    let mut init = Muxer::new(&policy(1000));
+    let mut init = Muxer::new(&RecordingPolicy::default());
     let mut head = init.start(&h264_track(), None).unwrap().concat();
     head.append(&mut file);
     // 10 ms at 90 kHz.
     assert_eq!(samples(&head, 1)[0].dts, 900);
 
     // Before the start: nothing to set; the first frame is the origin.
-    let mut muxer = Muxer::new(&policy(1000));
+    let mut muxer = Muxer::new(&RecordingPolicy::default());
     muxer.set_origin(base);
     let mut file = muxer.start(&h264_track(), None).unwrap().concat();
     file.extend(muxer.push(Kind::Video, key()).unwrap().concat());
@@ -2678,7 +2745,7 @@ fn ebu_r37_transcoded_g711_and_g722_audio_keeps_sync_with_its_video() {
         items.sort_by_key(|(at, order, ..)| (*at, *order));
 
         let mut chain = ToOpus::new(&codec).unwrap();
-        let mut muxer = Muxer::new(&policy(1000));
+        let mut muxer = Muxer::new(&RecordingPolicy::default());
         let mut file = muxer
             .start(&h264_track(), Some(&ToOpus::output()))
             .unwrap()
@@ -2769,7 +2836,7 @@ fn ebu_r37_transcoded_audio_keeps_sync_through_a_late_frame_and_a_capture_time_s
         items.sort_by_key(|(at, order, ..)| (*at, *order));
 
         let mut chain = ToOpus::new(&codec).unwrap();
-        let mut muxer = Muxer::new(&policy(1000));
+        let mut muxer = Muxer::new(&RecordingPolicy::default());
         let mut file = muxer
             .start(&h264_track(), Some(&ToOpus::output()))
             .unwrap()

@@ -297,6 +297,32 @@ pub fn ffmpeg_args(video: Video, audio: Audio, url: &str) -> Vec<String> {
     args
 }
 
+/// ffmpeg's arguments to loop the recording `file` in real time without
+/// encoding it, published to `url` as [`ffmpeg_args`] does.
+fn loop_args(file: &Path, url: &str) -> Vec<String> {
+    let file = file.to_string_lossy();
+    [
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-nostdin",
+        "-re",
+        "-stream_loop",
+        "-1",
+        "-i",
+        &file,
+        "-c",
+        "copy",
+        "-f",
+        "rtsp",
+        "-rtsp_transport",
+        "tcp",
+        url,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 /// ffmpeg's arguments as an HTTP server: [`encoder_args`] with H.264,
 /// muxed into MPEG-TS (ISO/IEC 13818-1) and served as one response body at
 /// `url` to the first client that asks (`-listen 1`, ffmpeg-protocols
@@ -495,6 +521,8 @@ pub struct Camera {
     video: Video,
     /// What ffmpeg publishes.
     audio: Audio,
+    /// The recording ffmpeg loops instead of the synthetic stream.
+    file: Option<PathBuf>,
     /// The HLS URL's scheme, when MediaMTX serves HLS.
     hls: Option<&'static str>,
     /// The directory of the HTTPS key and certificate files, removed on
@@ -515,12 +543,35 @@ impl Camera {
         audio: Audio,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, String> {
+        Self::start_source(video, audio, None, clock).await
+    }
+
+    /// As [`Self::start_video`], looping the recording `file`, whose tracks
+    /// `video` and `audio` name, as it is.
+    pub async fn start_file(
+        file: PathBuf,
+        video: Video,
+        audio: Audio,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
+        Self::start_source(video, audio, Some(file), clock).await
+    }
+
+    /// Starts MediaMTX, then ffmpeg with `file`, or the synthetic stream
+    /// without one.
+    async fn start_source(
+        video: Video,
+        audio: Audio,
+        file: Option<PathBuf>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
         let mut camera = Self::start_mediamtx(video, audio, &*clock, |_ports| {
             let mut mediamtx = command("mediamtx")?;
             mediamtx.arg(CONFIG);
             Ok(mediamtx)
         })
         .await?;
+        camera.file = file;
         camera.publish(&*clock).await?;
         Ok(camera)
     }
@@ -606,6 +657,7 @@ impl Camera {
                 ports,
                 video,
                 audio,
+                file: None,
                 hls: None,
                 tls_dir: None,
             };
@@ -627,7 +679,10 @@ impl Camera {
     /// Starts ffmpeg publishing and waits until the path is ready.
     async fn publish(&mut self, clock: &dyn Clock) -> Result<(), String> {
         let mut ffmpeg = command("ffmpeg").map_err(|err| format!("ffmpeg: {err}"))?;
-        ffmpeg.args(ffmpeg_args(self.video, self.audio, &self.url()));
+        ffmpeg.args(match &self.file {
+            Some(file) => loop_args(file, &self.url()),
+            None => ffmpeg_args(self.video, self.audio, &self.url()),
+        });
         self.ffmpeg = Some(spawn(ffmpeg)?);
         self.wait_ready(clock).await
     }
@@ -1154,6 +1209,7 @@ mod tests {
                     hls: 3,
                 },
                 audio: Audio::None,
+                file: None,
                 hls: Some("https"),
                 tls_dir: None,
             };
@@ -1206,6 +1262,7 @@ mod tests {
                     hls: 3,
                 },
                 audio: Audio::Pcmu,
+                file: None,
                 hls: None,
                 tls_dir: None,
             };
@@ -1235,6 +1292,7 @@ mod tests {
             video: Video::H264,
             ports: Ports::free().unwrap(),
             audio: Audio::Pcmu,
+            file: None,
             hls: None,
             tls_dir: None,
         };

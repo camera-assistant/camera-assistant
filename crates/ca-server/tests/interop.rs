@@ -806,12 +806,15 @@ mod http {
 #[cfg(feature = "output-recording")]
 mod recording {
     use std::path::Path;
+    use std::time::SystemTime;
 
     use ca_testing::mediamtx::{FPS, HEIGHT, Video, WIDTH};
+    use mp4_atom::Codec as SampleEntry;
     use tokio::sync::mpsc;
 
     use super::*;
     use crate::common::SocketDir;
+    use crate::common::mp4::{assert_dated_groups_of_pictures, parse};
     use crate::common::recording_body::{Fetched, fetch_on_socket};
 
     /// The pre-record window the stream keeps.
@@ -822,6 +825,10 @@ mod recording {
 
     /// How long the recording runs after it starts.
     const DURATION_MS: u64 = 3_000;
+
+    /// How long a recording of a sample stream runs: past the keyframe after
+    /// the next of the one that sends them 10 s apart.
+    const SAMPLE_MS: u64 = 12_000;
 
     /// One video frame at the camera's rate, in the 90 kHz RTP clock of
     /// H.264 and H.265 (RFC 6184 §8.2.1, RFC 7798 §7.1), which the recording's
@@ -935,6 +942,56 @@ mod recording {
             (&json!(reason), u64::try_from(fetched.bytes.len()).ok()),
             "{events:?}"
         );
+    }
+
+    /// The file's fragments are the camera's groups of pictures, at least
+    /// `least` of them, each dated by its `prft` from `from` on: the capture
+    /// times follow the camera's Sender Reports, and its timestamps within
+    /// 100 ms.
+    fn check_fragments(file: &[u8], least: usize, from: SystemTime) {
+        let mp4 = parse(file);
+        let (video, rate) = mp4
+            .track(|entry| matches!(entry, SampleEntry::Avc1(_) | SampleEntry::Hvc1(_)))
+            .expect("a video track");
+        let count = mp4.fragments.len();
+        assert!(count >= least, "{count} fragments, not {least} or more");
+        assert_dated_groups_of_pictures(&mp4, video, rate, from, Duration::from_millis(100));
+    }
+
+    /// A recording of [`SAMPLE_MS`] of the sample stream `file`
+    /// (`tests/rtsp/`), with `video` and `audio`: its boxes, and every frame
+    /// decodes.
+    async fn sample(file: &str, video: Video, audio: Audio, least: usize) {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let from = clock.wall_now();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rtsp")
+            .join(file);
+        let camera = Camera::start_file(path, video, audio, Arc::clone(&clock))
+            .await
+            .expect("MediaMTX and ffmpeg (run through `mise run interop`)");
+        let (daemon, control, dir) = daemon(file).await;
+        put_and_fill(&control, &camera, 1_000, &*clock).await;
+        let (_id, result, mut events) = control
+            .subscribe(json!({
+                "type": "recording/create",
+                "stream_id": STREAM,
+                "duration_ms": SAMPLE_MS,
+            }))
+            .await
+            .expect("recording/create");
+        let fetch =
+            fetch_on_socket(&dir.join("ca-server.sock"), result["url"].as_str().unwrap()).await;
+        let events = until_closed(&mut events, &*clock).await;
+        let fetched = fetch.await.expect("the fetch");
+        check_whole(&fetched, &events, "completed");
+        check_fragments(&fetched.bytes, least, from);
+        let file = dir.join("recording.mp4");
+        std::fs::write(&file, &fetched.bytes).unwrap();
+        ffprobe(&file);
+        Arc::into_inner(control).expect("one owner").close().await;
+        assert_eq!(daemon.terminate().0, Some(0));
+        camera.stop();
     }
 
     /// One decoded frame as ffprobe reports it, its times in its stream's
@@ -1095,6 +1152,7 @@ mod recording {
     /// start, whole, its streams checked by ffprobe.
     async fn recording(video: Video, audio: Audio) {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let from = clock.wall_now();
         let camera = Camera::start_video(video, audio, Arc::clone(&clock))
             .await
             .expect("MediaMTX and ffmpeg (run through `mise run interop`)");
@@ -1153,6 +1211,8 @@ mod recording {
 
         let file = dir.join("recording.mp4");
         std::fs::write(&file, &fetched.bytes).unwrap();
+        // A keyframe every second.
+        check_fragments(&fetched.bytes, 5, from);
         let (video_frames, audio_frames) = ffprobe(&file);
         check_video(&video_frames, video);
         // From the keyframe `prerecord_ms` before the recording started to the
@@ -1297,6 +1357,31 @@ mod recording {
     #[ignore = "needs MediaMTX, ffmpeg and ffprobe: mise run interop"]
     async fn mediamtx_iso14496_12_recording_g722_to_opus() {
         recording(Video::H264, Audio::G722).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs MediaMTX, ffmpeg and ffprobe: mise run interop"]
+    async fn mediamtx_iso14496_12_recording_sample_long_gop() {
+        sample("long-gop.mkv", Video::H264, Audio::None, 2).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs MediaMTX, ffmpeg and ffprobe: mise run interop"]
+    async fn mediamtx_iso14496_12_recording_sample_h264_aac() {
+        sample("aac.mkv", Video::H264, Audio::Aac, 4).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs MediaMTX, ffmpeg and ffprobe: mise run interop"]
+    async fn mediamtx_iso14496_12_recording_sample_h265_opus() {
+        // Every picture is a keyframe, 5 a second.
+        sample("opus.mkv", Video::H265, Audio::Opus, 50).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs MediaMTX, ffmpeg and ffprobe: mise run interop"]
+    async fn mediamtx_iso14496_12_recording_sample_h264_pcmu() {
+        sample("pcmu.mkv", Video::H264, Audio::Pcmu, 4).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

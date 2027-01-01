@@ -25,12 +25,13 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use ca_codec::aac::test_data::{CONFIG_16K_MONO, SINE_16K_MONO, frames};
 use ca_codec::{h264, h265};
 use ca_core::clock::{Clock as _, FakeClock};
+use ca_core::clock_map::CameraTimeline;
 use ca_core::live::{LiveMuxer as _, LiveStep};
 use ca_core::recording::{RecordingMuxer as _, RecordingPolicy, RecordingTrack};
 use ca_core::{Codec, Kind, MediaFrame, MediaTime};
@@ -91,7 +92,7 @@ fn merged(frames: Vec<At>) -> Vec<At> {
 }
 
 /// The recording of `video`, `audio` and `frames` ([`merged`]) with the
-/// default policy, as one file.
+/// default policy, its first capture at a fixed wall-clock time, as one file.
 fn recording(video: &RecordingTrack, audio: Option<&RecordingTrack>, frames: Vec<At>) -> Vec<u8> {
     let base: Instant = FakeClock::from_system().now();
     let frames = merged(frames);
@@ -103,6 +104,9 @@ fn recording(video: &RecordingTrack, audio: Option<&RecordingTrack>, frames: Vec
         }
     };
     write(muxer.start(video, audio).unwrap());
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
+    let clock = FakeClock::new(base, wall);
+    muxer.set_wall_clock(CameraTimeline::new(Arc::new(clock)).anchor());
     for frame in frames {
         write(muxer.push(frame.kind, media(base, frame)).unwrap());
     }
