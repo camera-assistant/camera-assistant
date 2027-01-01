@@ -33,7 +33,7 @@ use crate::source::{
     TrackSet,
 };
 use crate::task::BoxFuture;
-use crate::track::Track;
+use crate::track::{Track, TrackId};
 
 /// Default of `sources.stall_timeout` for video.
 pub const DEFAULT_STALL_VIDEO: Duration = Duration::from_secs(5);
@@ -529,7 +529,7 @@ impl SourceRunner {
         let mut stable: Option<BoxFuture<'static, ()>> = None;
         let mut stable_reported = false;
         let mut watchdog_error: Option<SourceError> = None;
-        let mut audio_silent = false;
+        let mut silent_audio: Vec<TrackId> = Vec::new();
         let mut check = self.clock.sleep(self.config.stall_check);
 
         let exit = loop {
@@ -567,7 +567,7 @@ impl SourceRunner {
                         watchdog_error = Some(error);
                         cancel.cancel();
                     } else if let Some(live_since) = live_since {
-                        audio_silent = self.note_silent_audio(live_since, &declared, audio_silent);
+                        self.note_silent_audio(live_since, &declared, &mut silent_audio);
                     }
                 }
             }
@@ -676,31 +676,37 @@ impl SourceRunner {
         None
     }
 
-    /// Logs when the attempt's audio goes silent for `stall_audio` and when
-    /// it comes back, once each. `was_silent` is what the last call
-    /// returned: whether the audio is silent.
+    /// Logs when an audio track of the attempt goes silent for
+    /// `stall_audio` and when it comes back, once each. `silent_audio`
+    /// holds the tracks that were silent at the last call and is brought
+    /// up to date.
     fn note_silent_audio(
         &self,
         live_since: Instant,
         declared: &DeclaredTracks,
-        was_silent: bool,
-    ) -> bool {
-        let tracks = declared.tracks();
-        let Some(audio) = tracks.iter().find(|track| track.kind() == Kind::Audio) else {
-            return false;
-        };
-        let silent = self.silent_for(audio, live_since);
-        let is_silent = silent >= self.config.stall_audio;
-        if is_silent && !was_silent {
-            tracing::warn!(
-                track = %audio.id(),
-                silent_ms = silent.as_millis(),
-                "audio silent while the video flows; connection kept"
-            );
-        } else if was_silent && !is_silent {
-            tracing::info!(track = %audio.id(), "audio back after silence");
+        silent_audio: &mut Vec<TrackId>,
+    ) {
+        for track in declared.tracks() {
+            if track.kind() != Kind::Audio {
+                continue;
+            }
+            let id = track.id();
+            let silent = self.silent_for(&track, live_since);
+            let was_silent = silent_audio.contains(&id);
+            if silent < self.config.stall_audio {
+                if was_silent {
+                    silent_audio.retain(|other| *other != id);
+                    tracing::info!(track = %id, "audio back after silence");
+                }
+            } else if !was_silent {
+                silent_audio.push(id);
+                tracing::warn!(
+                    track = %id,
+                    silent_ms = silent.as_millis(),
+                    "audio silent while the video flows; connection kept"
+                );
+            }
         }
-        is_silent
     }
 
     /// How long `track` has had no item on the connection live since
@@ -735,7 +741,7 @@ mod tests {
     use crate::task::spawn_named;
     use crate::test_logs::Logs;
     use crate::test_util::FakeSourceFactory;
-    use crate::track::{TrackEvent, TrackId, TrackLimits, Unit};
+    use crate::track::{TrackEvent, TrackLimits, Unit};
 
     struct Harness {
         clock: Arc<FakeClock>,
@@ -1334,6 +1340,47 @@ mod tests {
             error.to_string(),
             "source timed out: no video for 5000 ms (track v0)"
         );
+        h.cancel.cancel();
+    }
+
+    /// A silent audio track hides neither the silence nor the return of
+    /// another.
+    #[tokio::test]
+    async fn silent_audio_is_reported_for_each_audio_track() {
+        let (logs, _guard) = Logs::capture();
+        let mut h = start_declares(&[Kind::Video, Kind::Audio, Kind::Audio]).await;
+        let video = h.tracks.get(TrackId::new(Kind::Video, 0)).unwrap();
+        let first = h.tracks.get(TrackId::new(Kind::Audio, 0)).unwrap();
+        let second = h.tracks.get(TrackId::new(Kind::Audio, 1)).unwrap();
+        let fields = |level, message| -> Vec<String> {
+            let lines = logs.lines(level, message);
+            lines.into_iter().map(|line| line.fields).collect()
+        };
+        let silent = || {
+            fields(
+                tracing::Level::WARN,
+                "audio silent while the video flows; connection kept",
+            )
+        };
+        let back = || fields(tracing::Level::INFO, "audio back after silence");
+
+        publish_for(&mut h, &[&video, &first, &second], Duration::from_secs(3)).await;
+        publish_for(&mut h, &[&video, &first], Duration::from_secs(12)).await;
+        assert_eq!(silent(), [" track=a1 silent_ms=10000"]);
+
+        publish_for(&mut h, &[&video], Duration::from_secs(12)).await;
+        assert_eq!(
+            silent(),
+            [" track=a1 silent_ms=10000", " track=a0 silent_ms=10000"]
+        );
+        assert_eq!(back().len(), 0);
+
+        publish_for(&mut h, &[&video, &second], Duration::from_secs(3)).await;
+        assert_eq!(back(), [" track=a1"]);
+        assert_eq!(silent().len(), 2, "the first stays silent, told once");
+
+        publish_for(&mut h, &[&video, &first, &second], Duration::from_secs(2)).await;
+        assert_eq!(back(), [" track=a1", " track=a0"]);
         h.cancel.cancel();
     }
 
