@@ -485,6 +485,25 @@ mod tests {
         Ok(files)
     }
 
+    /// Poll `operation` once, which starts its blocking part, and find it unfinished.
+    async fn start(operation: &mut BoxFuture<'_, Result<()>>) {
+        std::future::poll_fn(|context| {
+            assert!(operation.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    /// A writer for `name`, once the operation that still holds the file has ended.
+    async fn write_when_free(location: &FolderLocation, name: &RelPath) -> Box<dyn LocationWriter> {
+        loop {
+            match location.write(name, WriteMode::Whole).await {
+                Err(Error::Busy(_)) => tokio::task::yield_now().await,
+                writer => return writer.unwrap(),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_growing_file_is_readable_after_each_append() {
         let folder = Folder::new("growing");
@@ -578,6 +597,60 @@ mod tests {
         put(&*location, "a/file", b"done").await;
         put(&*location, "a/file", b"again").await;
         assert_eq!(read(&*location, "a/file", 0..5).await.unwrap(), b"again");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_operation_keeps_the_file_until_it_ends() {
+        let folder = Folder::new("dropped");
+        let location = FolderLocation::new(LocationId::new("disk"), &folder.0);
+        let name = path("a/file");
+        let mut writer =
+            FolderWriter::create(Arc::clone(&location.root), &name, WriteMode::Growing).unwrap();
+        let (resume, paused) = std::sync::mpsc::channel::<()>();
+        let mut operation: BoxFuture<'_, Result<()>> =
+            Box::pin(writer.with_file("storage.test", move |_| {
+                // Returns when `resume` is dropped.
+                let _ = paused.recv();
+                Ok(())
+            }));
+        start(&mut operation).await;
+        drop(operation);
+        let more = Bytes::from_static(b"more");
+        assert!(matches!(writer.append(more).await, Err(Error::Writer)));
+        drop(writer);
+        let refused = location.write(&name, WriteMode::Whole).await;
+        assert!(matches!(refused, Err(Error::Busy(busy)) if busy == name));
+        drop(resume);
+        drop(write_when_free(&location, &name).await);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the lock pauses the operation under test"
+    )]
+    async fn a_dropped_finish_or_abort_keeps_the_file_until_it_ends() {
+        let folder = Folder::new("dropped-end");
+        let location = FolderLocation::new(LocationId::new("disk"), &folder.0);
+        for end in ["finish", "abort"] {
+            let name = path(end);
+            let writer = location.write(&name, WriteMode::Whole).await.unwrap();
+            let mut ending = if end == "finish" {
+                // A folder in the way makes it fail and clean up, which waits for the lock as
+                // `abort` does.
+                fs::create_dir(folder.0.join(end)).unwrap();
+                writer.finish()
+            } else {
+                writer.abort()
+            };
+            let folders = location.root.folders.lock().unwrap();
+            start(&mut ending).await;
+            drop(ending);
+            let refused = location.write(&name, WriteMode::Whole).await;
+            assert!(matches!(refused, Err(Error::Busy(busy)) if busy == name));
+            drop(folders);
+            drop(write_when_free(&location, &name).await);
+        }
     }
 
     #[tokio::test]
