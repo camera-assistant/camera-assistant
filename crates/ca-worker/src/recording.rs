@@ -202,7 +202,7 @@ const MAX_STEP_PACKETS: usize = 25;
 /// of `limits.recording_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordingSettings {
-    /// The queue's bound, the interleaver's hold and the fragment span.
+    /// The queue's bound and the interleaver's hold.
     pub policy: RecordingPolicy,
     /// The longest a recording runs after its start (`limits.max_recording_ms`).
     pub max_duration: Duration,
@@ -1455,7 +1455,13 @@ impl Recording {
         // The queue's hole resets the continuity, which then sees none.
         let hole = self.holes.remove(&track);
         let from = self.muxer.media_time(track);
-        let capture = captured(&frame);
+        let corrections = match track {
+            Kind::Video => self.corrections.advance(captured(&frame)),
+            Kind::Audio => 0,
+        };
+        if corrections > 0 {
+            self.muxer.set_wall_clock(self.corrections.anchor());
+        }
         let bytes = self.muxer.push(track, frame).map_err(self.failed("push"))?;
         let to = self.muxer.media_time(track);
         self.reached = self.reached.max(to);
@@ -1465,10 +1471,8 @@ impl Recording {
             (None, Seen::Jumps) => self.continuity.jumped(from, to),
             (None, Seen::Follows | Seen::Undecodable) => {}
         }
-        if track == Kind::Video {
-            for _ in 0..self.corrections.advance(capture) {
-                self.gap("clock_adjustment", to, to);
-            }
+        for _ in 0..corrections {
+            self.gap("clock_adjustment", to, to);
         }
         self.queue(bytes);
         Ok(())
@@ -1525,6 +1529,7 @@ impl Recording {
         });
         let origin = earliest.checked_sub(lead).unwrap_or(earliest);
         self.muxer.set_origin(origin);
+        self.muxer.set_wall_clock(self.corrections.anchor());
         self.queue(init);
         self.begun = true;
         let audio_name = audio.map(|audio| audio.codec.name().to_owned());
@@ -2922,6 +2927,97 @@ mod tests {
         let reports = rig.until_closed().await;
         let bytes = reader.rest().await;
         assert_eq!(reports, vec![closed("stopped", bytes.len(), 500, 2)]);
+    }
+
+    /// A container whose bytes are the wall-clock time each frame was
+    /// captured at, in milliseconds after `.0`.
+    #[derive(Debug)]
+    struct Dating(std::time::SystemTime);
+
+    /// [`Dating`]'s muxer.
+    struct DatingMuxer {
+        since: std::time::SystemTime,
+        anchor: Option<ca_core::clock_map::WallAnchor>,
+    }
+
+    impl RecordingMuxerFactory for Dating {
+        fn accepts(&self, codec: &Codec) -> bool {
+            FakeRecordingMuxerFactory::default().accepts(codec)
+        }
+
+        fn muxer(&self, _policy: &RecordingPolicy) -> Box<dyn RecordingMuxer> {
+            Box::new(DatingMuxer {
+                since: self.0,
+                anchor: None,
+            })
+        }
+    }
+
+    impl RecordingMuxer for DatingMuxer {
+        fn start(
+            &mut self,
+            _video: &RecordingTrack,
+            _audio: Option<&RecordingTrack>,
+        ) -> Result<Vec<Bytes>, RecordingError> {
+            Ok(Vec::new())
+        }
+
+        fn set_origin(&mut self, _origin: Instant) {}
+
+        fn set_wall_clock(&mut self, anchor: ca_core::clock_map::WallAnchor) {
+            self.anchor = Some(anchor);
+        }
+
+        fn push(
+            &mut self,
+            _track: Kind,
+            frame: Arc<MediaFrame>,
+        ) -> Result<Vec<Bytes>, RecordingError> {
+            let captured = self.anchor.unwrap().project(frame.wallclock).unwrap();
+            let after = captured.duration_since(self.since).unwrap().as_millis();
+            Ok(vec![format!("{after}\n").into()])
+        }
+
+        fn media_time(&self, _track: Kind) -> Duration {
+            Duration::ZERO
+        }
+
+        fn finish(&mut self) -> Result<Vec<Bytes>, RecordingError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The container dates its frames by the camera's wall clock from the
+    /// first on: by the corrected one from the first video frame captured
+    /// after a correction, and by the one before it until then, whenever they
+    /// arrive.
+    #[tokio::test]
+    async fn the_container_dates_frames_by_the_wall_clock_they_were_captured_under() {
+        let mut rig = Rig::new(None);
+        let wall = Arc::new(SteppingWall(rig.clock.clone(), rig.t0, 200..1_000));
+        rig.timeline = Arc::new(CameraTimeline::new(wall.clone()));
+        let since = wall.wall_now();
+        assert!(
+            Dating(since).accepts(&h264()),
+            "what the fake container takes"
+        );
+        let settings = RecordingSettings::default();
+        let reader = rig.start_with(spec(0, LONG, false), Dating(since), settings);
+        rig.video_frame(0, 0, true, 16);
+        rig.video_frame(100, 2, false, 16);
+        settle().await;
+        rig.advance_to(200);
+        rig.timeline.sample_wall();
+        rig.video_frame(150, 3, false, 16);
+        rig.video_frame(200, 4, false, 16);
+        rig.video_frame(300, 6, false, 16);
+        settle().await;
+        rig.recordings.stop("k1", EndReason::Stopped);
+        rig.until_closed().await;
+        assert_eq!(
+            lines(&reader.rest().await),
+            ["0", "100", "150", "5200", "5300"]
+        );
     }
 
     /// Frames dropped inside an epoch (the video's timestamp jumps by more

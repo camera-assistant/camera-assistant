@@ -10,6 +10,8 @@
 //! duration and size, video's sample flags (§8.8.3.1:
 //! `sample_is_non_sync_sample` and `sample_depends_on`) and, for
 //! reordered video, signed composition offsets (version 1, §8.8.8.1).
+//! A recording's fragment follows a `prft` (§8.16.5) once its wall clock is
+//! known ([`reference_time`]).
 //! mp4-atom encodes the boxes; the `mdat` header goes through its
 //! `Header` and the samples follow as the frames' own bytes, so nothing
 //! is copied. A video sample is the access unit's NAL units, each behind
@@ -90,17 +92,19 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::{BufMut as _, Bytes, BytesMut};
 use ca_codec::aac::FRAME_SAMPLES as AAC_FRAME_SAMPLES;
 use ca_codec::h264::annex_b_units;
 use ca_codec::h265::nal;
 use ca_codec::opus::packet_samples;
+use ca_core::clock_map::WallAnchor;
 use ca_core::recording::{RecordingError, RecordingTrack};
 use ca_core::{Codec, Kind, MediaFrame};
 use mp4_atom::{
-    Atom as _, Encode as _, Header, Mdat, Mfhd, Moof, Tfdt, Tfhd, Traf, Trun, TrunEntry,
+    Atom as _, Encode as _, Header, Mdat, Mfhd, Moof, Prft, ReferenceTime, Tfdt, Tfhd, Traf, Trun,
+    TrunEntry,
 };
 
 use crate::encode_failed;
@@ -108,6 +112,10 @@ use crate::init::{NON_SYNC_SAMPLE, OPUS_RATE, SYNC_SAMPLE};
 
 /// Nanoseconds in a second, for the conversion of capture times to ticks.
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
+
+/// Seconds from the NTP era's start, 1900-01-01, to the Unix epoch (RFC 5905
+/// §6, Figure 4).
+const NTP_UNIX_OFFSET: u128 = 2_208_988_800;
 
 /// The frame rate a video track's only sample is timed at: nothing else
 /// says how long it lasts.
@@ -143,6 +151,22 @@ pub(crate) fn duration_of(ticks: i128, rate: u32) -> Duration {
         .checked_div(u128::from(rate))
         .unwrap_or_default();
     u64::try_from(nanos).map_or(Duration::MAX, Duration::from_nanos)
+}
+
+/// `time` as an NTP timestamp (RFC 5905 §6): seconds since 1900 in the high
+/// 32 bits, which wrap in 2036 as NTP's eras do, and the fraction of a
+/// second in the low 32. A time before 1970 is the Unix epoch.
+pub(crate) fn ntp64(time: SystemTime) -> u64 {
+    let nanos = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .saturating_add(NTP_UNIX_OFFSET.saturating_mul(NANOS_PER_SECOND));
+    let units = nanos
+        .saturating_mul(1 << 32)
+        .checked_div(NANOS_PER_SECOND)
+        .unwrap_or_default();
+    u64::try_from(units & u128::from(u64::MAX)).unwrap_or_default()
 }
 
 /// A conversion that does not fit its field: the recording cannot go on.
@@ -312,6 +336,8 @@ struct Held {
     dts: u64,
     /// Its composition offset, when its epoch is reordered.
     cts: Option<i32>,
+    /// The wall-clock time it was captured at; `None` without a wall clock.
+    captured: Option<SystemTime>,
 }
 
 impl Held {
@@ -337,6 +363,8 @@ pub(crate) struct Sample {
     flags: Option<u32>,
     /// Its composition offset, when its epoch is reordered.
     cts: Option<i32>,
+    /// The wall-clock time it was captured at; `None` without a wall clock.
+    captured: Option<SystemTime>,
 }
 
 /// The samples of one track for one fragment.
@@ -360,6 +388,9 @@ pub(crate) struct TrackWriter {
     clock_rate: u32,
     /// How its last sample learns its length.
     length: FrameLength,
+    /// What dates the frames taken from here on; `None` without a wall clock
+    /// (a live output, or a recording that was not told one).
+    wall: Option<WallAnchor>,
     /// The parameter sets the sample entry carries that the samples leave
     /// out: H.265's, until a sample brings one the entry lacks, and none
     /// from then on (see the module).
@@ -413,6 +444,7 @@ impl TrackWriter {
             video: kind == Kind::Video,
             clock_rate: track.clock_rate,
             length,
+            wall: None,
             out_of_band,
             epoch: None,
             end: 0,
@@ -424,6 +456,11 @@ impl TrackWriter {
             ready: Vec::new(),
             ready_bytes: 0,
         }
+    }
+
+    /// Dates the frames taken from here on by `anchor`.
+    pub(crate) const fn set_wall_clock(&mut self, anchor: WallAnchor) {
+        self.wall = Some(anchor);
     }
 
     /// Times `frame` on a recording whose origin is `origin`, and finishes the
@@ -465,7 +502,13 @@ impl TrackWriter {
                 u32::try_from(duration).map_err(|_| out_of_range("a sample duration", duration))?;
             self.finish(&held, duration);
         }
-        let held = Held { frame, dts, cts };
+        let captured = self.wall.and_then(|wall| wall.project(frame.wallclock));
+        let held = Held {
+            frame,
+            dts,
+            cts,
+            captured,
+        };
         self.latest = held.pts();
         self.held = Some(held);
         Ok(anchored)
@@ -512,15 +555,6 @@ impl TrackWriter {
             .unwrap_or_default();
         let latest = self.latest.saturating_add(i128::from(length));
         duration_of(self.written.1.max(latest), self.clock_rate)
-    }
-
-    /// The decode time of the latest frame taken, from the recording's media
-    /// time 0; zero before the first. It never goes back (see the
-    /// module), and inside an epoch it follows the frames' timestamps,
-    /// not their capture times.
-    pub(crate) fn decode_time(&self) -> Duration {
-        let dts = self.held.as_ref().map_or(0, |held| held.dts);
-        duration_of(i128::from(dts), self.clock_rate)
     }
 
     /// Finishes the held sample, if any, with its frame's own length
@@ -719,6 +753,7 @@ impl TrackWriter {
             duration,
             flags,
             cts: held.cts,
+            captured: held.captured,
         });
         self.ready_bytes = self
             .ready_bytes
@@ -880,4 +915,31 @@ pub(crate) fn fragment(sequence: u32, runs: &[Run]) -> Result<Vec<Bytes>, Record
         }
     }
     Ok(out)
+}
+
+/// The producer reference time of the fragment of `runs` (ISO/IEC 14496-12
+/// §8.16.5), which goes ahead of its `moof`: the wall-clock time the first
+/// sample of its first track was captured at, and that sample's
+/// presentation time on the track's timeline. `None` without samples or
+/// without a wall clock.
+pub(crate) fn reference_time(runs: &[Run]) -> Result<Option<Bytes>, RecordingError> {
+    let first = runs
+        .iter()
+        .find_map(|run| run.samples.first().map(|sample| (run.track_id, sample)));
+    let dated = first.and_then(|(track_id, sample)| Some((track_id, sample, sample.captured?)));
+    let Some((reference_track_id, sample, captured)) = dated else {
+        return Ok(None);
+    };
+    let pts = i128::from(sample.dts).saturating_add(sample.cts.map_or(0, i128::from));
+    let mut prft = Vec::new();
+    Prft {
+        reference_track_id,
+        ntp_timestamp: ntp64(captured),
+        // A picture presented before the recording's media time 0 has none.
+        media_time: u64::try_from(pts).unwrap_or_default(),
+        utc_time_semantics: ReferenceTime::RealTime,
+    }
+    .encode(&mut prft)
+    .map_err(encode_failed)?;
+    Ok(Some(Bytes::from(prft)))
 }

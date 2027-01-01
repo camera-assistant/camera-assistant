@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
+use crate::clock_map::WallAnchor;
 use crate::codec::{Codec, CodecFamily, Kind};
 use crate::media::MediaFrame;
 
@@ -33,13 +34,8 @@ pub const DEFAULT_RECORDING_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 /// still lands in order within it.
 pub const DEFAULT_MAX_SKEW: Duration = Duration::from_secs(1);
 
-/// Default of a fragment's longest span: a fragment ends at every video
-/// keyframe and at the latest this long after it began, so the reader
-/// gets bytes continuously.
-pub const DEFAULT_RECORDING_FRAGMENT: Duration = Duration::from_secs(1);
-
-/// The policy a recording runs under: its reliable delivery's bound, the
-/// interleaver's hold and the container's fragment span.
+/// The policy a recording runs under: its reliable delivery's bound and the
+/// interleaver's hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordingPolicy {
     /// The most the recording's queue holds before it drops to the next video
@@ -49,8 +45,6 @@ pub struct RecordingPolicy {
     /// How long a frame waits for the other track to pass its capture
     /// time before it goes out regardless.
     pub max_skew: Duration,
-    /// A fragment ends at the latest this long after it began.
-    pub fragment: Duration,
 }
 
 impl Default for RecordingPolicy {
@@ -58,7 +52,6 @@ impl Default for RecordingPolicy {
         Self {
             queue_bytes: DEFAULT_RECORDING_QUEUE_BYTES,
             max_skew: DEFAULT_MAX_SKEW,
-            fragment: DEFAULT_RECORDING_FRAGMENT,
         }
     }
 }
@@ -115,6 +108,13 @@ pub trait RecordingMuxer: Send {
     /// before its first frame, where the first packets belong. Called
     /// after `start`, before the first `push`; ignored otherwise.
     fn set_origin(&mut self, origin: Instant);
+
+    /// Dates the frames pushed from here on by `anchor`, so the container can
+    /// say which wall-clock time its media was captured at. Called after
+    /// `start`, before the first `push`, and again before the first frame
+    /// captured after a correction of the camera's wall clock. The default
+    /// does nothing, for a container that carries no wall clock.
+    fn set_wall_clock(&mut self, _anchor: WallAnchor) {}
 
     /// Takes the next frame of the `track` kind, in the order the
     /// interleaver hands them out; returns the fragment it completed, if
@@ -189,7 +189,6 @@ mod tests {
             RecordingPolicy {
                 queue_bytes: 8 * 1024 * 1024,
                 max_skew: Duration::from_secs(1),
-                fragment: Duration::from_secs(1),
             }
         );
     }

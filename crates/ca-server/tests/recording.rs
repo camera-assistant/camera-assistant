@@ -33,7 +33,9 @@ use std::time::Duration;
 use ca_core::clock::{Clock, SystemClock};
 use ca_testing::fake_camera::{CameraAudio, HEIGHT, WIDTH};
 use ca_testing::{CameraConfig, FakeCamera};
-use common::mp4::{assert_starts_at_a_keyframe_without_holes, holes, ms, parse};
+use common::mp4::{
+    assert_dated_groups_of_pictures, assert_starts_at_a_keyframe_without_holes, holes, ms, parse,
+};
 use common::recording_body::{Fetched, fetch, fetch_on_socket};
 use common::{Daemon, SocketDir, json, socket_dir};
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -672,9 +674,10 @@ async fn core_crash_retains_the_camera_and_recovers_recording_from_its_ring() {
 /// sample the last captured before the recording's end: AAC-LC as the camera
 /// sends it, starting with the frame playing at the keyframe, and PCMU
 /// transcoded to Opus, whose last PCM short of a packet the end leaves
-/// out.
+/// out. Each fragment is one group of pictures, dated by its `prft`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ebu_r37_a_preloaded_recording_starts_at_a_keyframe_prerecord_ms_old_with_its_audio() {
+    let began = SystemClock.wall_now();
     let aac = camera(Some(CameraAudio::Aac)).await;
     let pcmu = camera(Some(CameraAudio::Pcmu)).await;
     let (mut daemon, dir) = daemon("recording-av", &[], &[]);
@@ -720,6 +723,8 @@ async fn ebu_r37_a_preloaded_recording_starts_at_a_keyframe_prerecord_ms_old_wit
         let mp4 = parse(file);
         let (video_id, video_rate) = mp4.video();
         assert_eq!(video_rate, VIDEO_RATE);
+        let slack = Duration::from_millis(FRAME_MS);
+        assert_dated_groups_of_pictures(&mp4, video_id, video_rate, began, slack);
         let video = mp4.samples(file, video_id);
         assert_starts_at_a_keyframe_without_holes(&video);
         // From the keyframe `prerecord_ms` ago to the first frame at or after

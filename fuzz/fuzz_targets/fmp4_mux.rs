@@ -1,7 +1,7 @@
 //! `fmp4_mux`: the recording muxer never panics on an arbitrary sequence of
 //! frames, and every recording it completes is a fragmented MP4 that two
 //! independent readers take: mp4-atom reads every box (ISO/IEC 14496-12
-//! §8.8.4 `moof`, §8.1.1 `mdat`), each run's data lies inside its
+//! §8.16.5 `prft`, §8.8.4 `moof`, §8.1.1 `mdat`), each run's data lies inside its
 //! fragment's `mdat`, the `mdat`s hold exactly the samples, each track's
 //! samples are its pushed frames, in order, as their length-prefixed
 //! units (ISO/IEC 14496-15 §5.3.2; H.265 without the sets of its
@@ -14,7 +14,8 @@
 //!
 //! The first input byte picks the recording: bit 0 H.265 instead of H.264,
 //! bits 1 and 2 the audio (none, AAC-LC, mono or stereo Opus), bits 3 to 5
-//! the fragment span (100 ms to 800 ms). The rest is frames, each a
+//! the recording's queue bound, where a fragment ends before its keyframe
+//! (256 bytes to 32 KiB). The rest is frames, each a
 //! control byte (bit 0 audio, bit 1 keyframe, bit 2 a new epoch, bit 3 a
 //! timestamp step from eight bytes instead of two), the step, a capture
 //! time step in milliseconds, a length and the payload; a video payload
@@ -31,6 +32,7 @@ use ca_codec::aac::test_data::CONFIG_16K_MONO;
 use ca_codec::h264::annex_b_units;
 use ca_codec::{h264, h265};
 use ca_core::clock::{Clock as _, FakeClock};
+use ca_core::clock_map::CameraTimeline;
 use ca_core::recording::{RecordingMuxer as _, RecordingPolicy, RecordingTrack};
 use ca_core::{Codec, Kind, MediaFrame, MediaTime};
 use ca_http::fmp4::Reader;
@@ -175,9 +177,8 @@ fuzz_target!(|data: &[u8]| {
         _ => Vec::new(),
     };
     let audio = audio_track((config >> 1) & 0x03);
-    let span = Duration::from_millis(100 * (u64::from((config >> 3) & 0x07) + 1));
     let mut muxer = Muxer::new(&RecordingPolicy {
-        fragment: span,
+        queue_bytes: 256 << ((config >> 3) & 0x07),
         ..RecordingPolicy::default()
     });
 
@@ -187,7 +188,9 @@ fuzz_target!(|data: &[u8]| {
     }
     let init_len = file.len();
 
-    let base = FakeClock::from_system().now();
+    let clock = FakeClock::from_system();
+    let base = clock.now();
+    muxer.set_wall_clock(CameraTimeline::new(Arc::new(clock)).anchor());
     let (mut at, mut ts, mut epoch) = (Duration::ZERO, 0_i64, 0_u32);
     let mut pushed: Vec<(Kind, Vec<u8>)> = Vec::new();
     while let Some(control) = input.byte() {
@@ -257,9 +260,14 @@ fuzz_target!(|data: &[u8]| {
     assert!(matches!(boxes.get(1), Some((_, Any::Moov(_)))));
     let mut read: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
     let mut ends = [0_u64; 2];
-    for pair in boxes[2..].chunks(2) {
-        let [(moof_start, Any::Moof(moof)), (mdat_start, Any::Mdat(mdat))] = pair else {
-            panic!("a moof and its mdat");
+    for fragment in boxes[2..].chunks(3) {
+        let [
+            (_, Any::Prft(_)),
+            (moof_start, Any::Moof(moof)),
+            (mdat_start, Any::Mdat(mdat)),
+        ] = fragment
+        else {
+            panic!("a prft, a moof and its mdat");
         };
         let header = mdat_start + 8;
         let mut at = header;

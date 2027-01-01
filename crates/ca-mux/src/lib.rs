@@ -16,20 +16,30 @@
 //!
 //! The file: an init segment (`ftyp`, `moov` with one track per recording
 //! track and `mvex`), then one movie fragment (`moof` and `mdat`) at a
-//! time. A fragment ends before every video keyframe, before a frame that
-//! begins a new epoch of its track, once a track's decode time has
-//! advanced by the recording policy's fragment span in it, and once what its
-//! samples hold, their frames' bytes and what describes them, reaches the
-//! recording's memory budget, its queue's bound (`RecordingPolicy::queue_bytes`, at
-//! most [`MAX_FRAGMENT_BYTES`]); [`RecordingMuxer::finish`] writes the last.
-//! So a camera whose timestamps barely advance, or that sends no
-//! keyframe, cannot make one fragment hold more than the recording's queue
-//! would: the frames a fragment holds have left the queue's bound, and a
-//! pre-record's the stream's. A fragment may begin at any sample, since each
-//! sample carries its own sync flag (ISO/IEC 14496-12 §8.8.3.1,
-//! `sample_is_non_sync_sample`, in the `trun`'s `sample_flags`, §8.8.8),
-//! as a fragment the span ends does too; a frame that alone reaches the
-//! bound ends the fragment it is in at once.
+//! time. A fragment is one group of pictures: it starts with a video keyframe
+//! and runs to the frame before the next one, with the audio finished up to
+//! then; the first also holds the audio from before its keyframe. Two
+//! things end a fragment elsewhere:
+//!
+//! - What its samples hold, their frames' bytes and what describes them,
+//!   reaches the recording's memory budget, its queue's bound
+//!   (`RecordingPolicy::queue_bytes`, at most [`MAX_FRAGMENT_BYTES`]). So a
+//!   camera that sends no further keyframe, or whose timestamps barely
+//!   advance, cannot make one fragment hold more than the recording's queue
+//!   would: the frames a fragment holds have left the queue's bound, and a
+//!   pre-record's the stream's. The next fragment continues the group of
+//!   pictures, which its first sample's sync flag says (ISO/IEC 14496-12
+//!   §8.8.3.1, `sample_is_non_sync_sample`, in the `trun`'s `sample_flags`,
+//!   §8.8.8). A frame that alone reaches the bound ends the fragment it is
+//!   in at once.
+//! - A frame begins a new epoch of its track, since a run's decode times
+//!   follow on from each other. The audio's ends the audio alone, which goes
+//!   out in a fragment without video; the group of pictures goes on.
+//!
+//! [`RecordingMuxer::finish`] writes the last fragment. Once the recording
+//! told the camera's wall clock ([`RecordingMuxer::set_wall_clock`]), a
+//! `prft` before each `moof` says when the fragment's first sample was
+//! captured (§8.16.5).
 //! The file is playable up to its last complete fragment whenever it
 //! ends. Sample payloads go out as slices of the frames' own bytes, never
 //! copied.
@@ -51,12 +61,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use ca_core::clock_map::WallAnchor;
 use ca_core::recording::{
     RecordingError, RecordingMuxer, RecordingMuxerFactory, RecordingPolicy, RecordingTrack,
 };
 use ca_core::{Codec, Kind, MediaFrame};
 
-use crate::fragment::TrackWriter;
+use crate::fragment::{Run, TrackWriter};
 use crate::init::{AUDIO_TRACK_ID, VIDEO_TRACK_ID};
 pub use crate::live::{AUDIO_FRAGMENT_BYTES, AUDIO_FRAGMENT_SPAN, LiveFactory, LiveWriter};
 
@@ -134,11 +145,6 @@ struct Recording {
     /// Decode time 0: the capture time [`RecordingMuxer::set_origin`] gave, else
     /// the recording's first frame's.
     origin: Option<Instant>,
-    /// Where the current fragment's span counts from on the video track:
-    /// see [`Recording::began`].
-    video_began: Option<Duration>,
-    /// Where it counts from on the audio track.
-    audio_began: Option<Duration>,
     /// The sequence number of the latest fragment (ISO/IEC 14496-12
     /// §8.8.5): 0 before the first.
     sequence: u32,
@@ -151,33 +157,7 @@ impl Recording {
             video: TrackWriter::new(VIDEO_TRACK_ID, Kind::Video, video),
             audio: audio.map(|audio| TrackWriter::new(AUDIO_TRACK_ID, Kind::Audio, audio)),
             origin: None,
-            video_began: None,
-            audio_began: None,
             sequence: 0,
-        }
-    }
-
-    /// Where the current fragment's span counts from on the `kind` track:
-    /// the decode time of the track's first frame taken since the fragment
-    /// began, the frame that began it on its own track; `None` before it.
-    /// Each track's span counts on its own decode times, not on capture
-    /// times: a track's never go back (see the [`fragment`] module), and
-    /// inside an epoch they follow the timestamps, so a capture time a
-    /// Sender Report put ahead and a later one corrected back, which the
-    /// recording's interleaver takes, cannot hold the next cut until the capture
-    /// times catch up. Nor on the other track's: the two timelines are
-    /// anchored apart, at their epochs' capture times, and a track whose
-    /// epoch a Sender Report put an hour ahead would otherwise hold the
-    /// other track's cuts for that hour, or end a fragment at each of its
-    /// own frames. The other track's frame held at a cut, captured before
-    /// the frame that cut, is not counted: its span would end before the
-    /// cutting track's, a frame short of a keyframe, so the track whose
-    /// frame cut keeps pacing the fragments, and the other's run in one
-    /// spans at most a frame more.
-    const fn began(&mut self, kind: Kind) -> &mut Option<Duration> {
-        match kind {
-            Kind::Video => &mut self.video_began,
-            Kind::Audio => &mut self.audio_began,
         }
     }
 
@@ -187,7 +167,6 @@ impl Recording {
         &mut self,
         kind: Kind,
         frame: Arc<MediaFrame>,
-        span: Duration,
         fragment_bytes: u64,
     ) -> Result<Vec<Bytes>, RecordingError> {
         let origin = *self.origin.get_or_insert(frame.wallclock);
@@ -199,36 +178,40 @@ impl Recording {
             })?,
         };
         let anchored = track.push(frame, origin)?;
-        let at = track.decode_time();
-        let began = *self.began(kind).get_or_insert(at);
         let ready = self
             .video
             .ready_bytes()
             .saturating_add(self.audio.as_ref().map_or(0, TrackWriter::ready_bytes));
-        let cut = anchored
-            || (kind == Kind::Video && keyframe)
-            || at.saturating_sub(began) >= span
-            || ready >= fragment_bytes;
-        if !cut {
-            return Ok(Vec::new());
+        // Audio from before the first keyframe belongs to its group of pictures.
+        let began = self.video.ready_bytes() > 0;
+        if (kind == Kind::Video && began && (keyframe || anchored)) || ready >= fragment_bytes {
+            return self.fragment();
         }
-        let out = self.fragment()?;
-        if !out.is_empty() {
-            self.video_began = None;
-            self.audio_began = None;
-            *self.began(kind) = Some(at);
+        if anchored {
+            // The audio's: the video's samples wait for their keyframe.
+            let run = self.audio.as_mut().map(TrackWriter::take_ready);
+            return self.write(run.as_slice());
         }
-        Ok(out)
+        Ok(Vec::new())
     }
 
     /// The fragment of the samples ready, if any.
     fn fragment(&mut self) -> Result<Vec<Bytes>, RecordingError> {
         let mut runs = vec![self.video.take_ready()];
         runs.extend(self.audio.as_mut().map(TrackWriter::take_ready));
+        self.write(&runs)
+    }
+
+    /// The next fragment, of `runs`, behind its `prft` once the wall clock is
+    /// known; nothing when no run has samples.
+    fn write(&mut self, runs: &[Run]) -> Result<Vec<Bytes>, RecordingError> {
         let sequence = self.sequence.wrapping_add(1);
-        let out = fragment::fragment(sequence, &runs)?;
+        let mut out = fragment::fragment(sequence, runs)?;
         if !out.is_empty() {
             self.sequence = sequence;
+            if let Some(prft) = fragment::reference_time(runs)? {
+                out.insert(0, prft);
+            }
         }
         Ok(out)
     }
@@ -246,8 +229,6 @@ impl Recording {
 /// One recording's fragmented MP4 writer.
 #[derive(Debug)]
 pub struct Muxer {
-    /// The longest a fragment spans.
-    span: Duration,
     /// The bounds it keeps.
     limits: Limits,
     /// Where it is.
@@ -255,14 +236,12 @@ pub struct Muxer {
 }
 
 impl Muxer {
-    /// A muxer whose fragments span at most `policy.fragment` and end
-    /// once their samples hold `policy.queue_bytes`, the recording's queue's
-    /// bound, or [`MAX_FRAGMENT_BYTES`] if that is less: the recording's
-    /// memory budget, so the fragment it writes holds no more than its
-    /// queue does.
+    /// A muxer whose fragments end at a keyframe, or before it once their
+    /// samples hold `policy.queue_bytes`, the recording's queue's bound, or
+    /// [`MAX_FRAGMENT_BYTES`] if that is less: the recording's memory budget,
+    /// so the fragment it writes holds no more than its queue does.
     pub fn new(policy: &RecordingPolicy) -> Self {
         Self {
-            span: policy.fragment,
             limits: Limits {
                 sample_bytes: MAX_SAMPLE_BYTES,
                 fragment_bytes: u64::try_from(policy.queue_bytes)
@@ -301,6 +280,15 @@ impl RecordingMuxer for Muxer {
         }
     }
 
+    fn set_wall_clock(&mut self, anchor: WallAnchor) {
+        if let State::Running(recording) = &mut self.state {
+            recording.video.set_wall_clock(anchor);
+            if let Some(audio) = &mut recording.audio {
+                audio.set_wall_clock(anchor);
+            }
+        }
+    }
+
     fn push(&mut self, track: Kind, frame: Arc<MediaFrame>) -> Result<Vec<Bytes>, RecordingError> {
         let State::Running(recording) = &mut self.state else {
             return Err(out_of_order("push"));
@@ -312,7 +300,7 @@ impl RecordingMuxer for Muxer {
                 self.limits.sample_bytes
             )));
         }
-        recording.push(track, frame, self.span, self.limits.fragment_bytes)
+        recording.push(track, frame, self.limits.fragment_bytes)
     }
 
     fn media_time(&self, track: Kind) -> Duration {
