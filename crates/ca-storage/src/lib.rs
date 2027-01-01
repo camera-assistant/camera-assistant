@@ -41,7 +41,7 @@ pub trait Location: Send + Sync {
 
     /// Start writing a file; missing folders on the way to it are created.
     ///
-    /// A path has one writer at a time; the caller sees to that.
+    /// A path has one writer at a time: while it has one, the answer is [`Error::Busy`].
     fn write(
         &self,
         path: &RelPath,
@@ -73,6 +73,9 @@ pub trait Location: Send + Sync {
 ///
 /// After an append or sync that failed, or whose future was dropped before it was done, the end
 /// of the file is unknown. Every later call except `abort` then fails with [`Error::Writer`].
+///
+/// An operation whose future is dropped still runs to its end, and the path keeps its writer
+/// until then.
 pub trait LocationWriter: Send {
     /// Add bytes to the end of the file. A growing file can be read up to here afterwards.
     fn append(&mut self, bytes: Bytes) -> BoxFuture<'_, Result<()>>;
@@ -151,6 +154,8 @@ pub enum Error {
     NotFound(RelPath),
     #[error("{0} already exists")]
     Exists(RelPath),
+    #[error("{0} is still being written")]
+    Busy(RelPath),
     #[error("bytes {start} to {end} are not within the file's {size} bytes")]
     Range { start: u64, end: u64, size: u64 },
     #[error("the file takes no more writes after an earlier one failed")]

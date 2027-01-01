@@ -1,5 +1,6 @@
 //! The location in the file system that the server is given.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write as _};
 use std::ops::Range;
@@ -37,6 +38,7 @@ impl FolderLocation {
             root: Arc::new(Root {
                 path: root.into(),
                 folders: Mutex::new(()),
+                writing: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -135,7 +137,9 @@ impl Location for FolderLocation {
 }
 
 struct FolderWriter {
-    root: Arc<Root>,
+    /// Shared with every operation that runs, so the file stays this writer's until the last
+    /// of them has ended.
+    claim: Arc<Claim>,
     /// Where the bytes go.
     path: PathBuf,
     /// The name that a whole file gets once it is complete.
@@ -147,12 +151,14 @@ struct FolderWriter {
 impl FolderWriter {
     fn create(root: Arc<Root>, path: &RelPath, mode: WriteMode) -> Result<Self> {
         let target = root.resolve(path);
+        let claim = Claim::take(root, &target).ok_or_else(|| Error::Busy(path.clone()))?;
         let (written, rename_to) = match mode {
             WriteMode::Growing => (target, None),
             // The fixed name lets the next write of this file clear what a crash left behind.
             WriteMode::Whole => (partial(&target), Some(target)),
         };
-        let file = root
+        let file = claim
+            .root
             .create(&written, rename_to.is_some())
             .map_err(|error| match error.kind() {
                 ErrorKind::AlreadyExists => Error::Exists(path.clone()),
@@ -163,7 +169,7 @@ impl FolderWriter {
             sync_parent(&written)?;
         }
         Ok(Self {
-            root,
+            claim: Arc::new(claim),
             path: written,
             rename_to,
             file: Some(file),
@@ -177,7 +183,10 @@ impl FolderWriter {
         operation: impl FnOnce(&File) -> io::Result<()> + Send + 'static,
     ) -> Result<()> {
         let file = self.file.take().ok_or(Error::Writer)?;
+        let claim = Arc::clone(&self.claim);
         let file = blocking(name, move || {
+            // Held to the end of the operation, also when nobody waits for it any more.
+            let _claim = claim;
             operation(&file)?;
             Ok(file)
         })
@@ -204,7 +213,7 @@ impl LocationWriter for FolderWriter {
             };
             if result.is_err() && self.rename_to.is_some() {
                 // The first error is the one to report.
-                let _ = self.root.remove(&self.path);
+                let _ = self.claim.root.remove(&self.path);
             }
             result
         }))
@@ -212,8 +221,39 @@ impl LocationWriter for FolderWriter {
 
     fn abort(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
         Box::pin(blocking("storage.abort", move || {
-            self.root.remove(&self.path)
+            self.claim.root.remove(&self.path)
         }))
+    }
+}
+
+/// A file's place in [`Root::writing`], given back when it is dropped.
+struct Claim {
+    root: Arc<Root>,
+    target: PathBuf,
+}
+
+impl Claim {
+    /// Nothing while the file has a writer.
+    fn take(root: Arc<Root>, target: &Path) -> Option<Self> {
+        let free = root
+            .writing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(target.to_owned());
+        free.then(|| Self {
+            root,
+            target: target.to_owned(),
+        })
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.root
+            .writing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.target);
     }
 }
 
@@ -223,6 +263,8 @@ struct Root {
     /// Held while folders are created or removed, so that a new file never loses its folder
     /// between the two.
     folders: Mutex<()>,
+    /// The files that have a writer.
+    writing: Mutex<HashSet<PathBuf>>,
 }
 
 impl Root {
@@ -250,8 +292,6 @@ impl Root {
             }
         }
         if replace {
-            // Removed, not emptied: a write still running for a dropped writer holds the old
-            // file and must not reach the new one.
             match fs::remove_file(path) {
                 Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
                 _ => {}
@@ -312,7 +352,8 @@ impl Root {
             else {
                 continue;
             };
-            let meta = match item.metadata() {
+            // Through a link, as every other operation goes: a folder may live on another disk.
+            let meta = match fs::metadata(item.path()) {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 meta => meta?,
             };
@@ -523,23 +564,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_whole_file_is_out_of_reach_of_a_write_of_a_dropped_writer() {
-        let folder = Folder::new("stale");
+    async fn a_file_has_one_writer_until_that_one_is_done() {
+        let folder = Folder::new("busy");
         let location = folder.location();
-        // What the write of a dropped writer still holds while it runs.
-        let mut stale = File::create(folder.0.join(".copy.partial")).unwrap();
-        let mut writer = location
-            .write(&path("copy"), WriteMode::Whole)
-            .await
-            .unwrap();
-        writer.append(Bytes::from_static(b"this")).await.unwrap();
-        stale.write_all(b"longer than").unwrap();
-        writer.finish().await.unwrap();
-        assert_eq!(read(&*location, "copy", 0..4).await.unwrap(), b"this");
-        assert_eq!(
-            list(&*location, "copy").await.unwrap(),
-            [("copy".to_owned(), 4)]
-        );
+        let name = path("a/file");
+        for mode in [WriteMode::Whole, WriteMode::Growing] {
+            let writer = location.write(&name, mode).await.unwrap();
+            let refused = location.write(&name, WriteMode::Whole).await;
+            assert!(matches!(refused, Err(Error::Busy(busy)) if busy == name));
+            writer.abort().await.unwrap();
+        }
+        drop(location.write(&name, WriteMode::Whole).await.unwrap());
+        put(&*location, "a/file", b"done").await;
+        put(&*location, "a/file", b"again").await;
+        assert_eq!(read(&*location, "a/file", 0..5).await.unwrap(), b"again");
     }
 
     #[tokio::test]
@@ -643,6 +681,20 @@ mod tests {
             ["rec/3", "rec/a/1", "rec/a/b/2"].map(|name| (name.to_owned(), 2))
         );
         assert_eq!(list(&*location, "nothing").await.unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn a_listing_goes_through_a_linked_folder() {
+        let folder = Folder::new("linked");
+        let elsewhere = Folder::new("elsewhere");
+        let location = folder.location();
+        fs::create_dir(folder.0.join("rec")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere.0, folder.0.join("rec/cam")).unwrap();
+        put(&*location, "rec/cam/1", b"footage").await;
+        assert_eq!(
+            list(&*location, "rec").await.unwrap(),
+            [("rec/cam/1".to_owned(), 7)]
+        );
     }
 
     #[tokio::test]
