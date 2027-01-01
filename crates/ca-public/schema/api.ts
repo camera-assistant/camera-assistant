@@ -2,7 +2,7 @@
 
 export type Camera = { "enabled": boolean; "external_ids": Record<string, string>; "id": string; "name": string; "owner": Owner; "recording": Recording } & ({ "source": "rtsp"; "streams": { "main": string; "sub"?: string | null } } | { "source": "matter"; "streams": { "node_id": string } });
 
-export type Code = "invalid_request" | "unauthorized" | "forbidden" | "not_found" | "conflict" | "read_only" | "internal_error";
+export type Code = "invalid_request" | "unauthorized" | "forbidden" | "not_found" | "conflict" | "read_only" | "internal_error" | "stream_unavailable" | "limit_reached";
 
 export type Confirm = "yes";
 
@@ -10,15 +10,19 @@ export type Credentials = { "password": string; "username": string };
 
 export type Edit = { "camera": Input; "credentials"?: Credentials | null; "id": string } | { "id": string; "recording": Recording } | { "clear_credentials": Confirm; "id": string };
 
-export type Event = { "data": Record<string, never>; "event": "health_changed" } | { "data": { "id": string }; "event": "camera_added" } | { "data": { "id": string }; "event": "camera_updated" } | { "data": { "id": string }; "event": "camera_removed" };
+export type Event = { "data": Record<string, never>; "event": "health_changed" } | { "data": { "id": string }; "event": "camera_added" } | { "data": { "id": string }; "event": "camera_updated" } | { "data": { "id": string }; "event": "camera_removed" } | { "data": { "sdp": string; "session_id": string }; "event": "live_answer" } | { "data": { "candidate": string; "sdp_mid"?: string | null; "sdp_mline_index"?: number | null; "session_id": string }; "event": "live_candidate" } | { "data": { "code": LiveEnd; "details": string; "session_id": string }; "event": "live_closed" };
 
 export type HealthItem = { "key": string; "message": string; "numbers"?: Record<string, number>; "state": HealthState };
 
 export type HealthState = "ok" | "warning" | "error";
 
+export type IceServer = { "credential"?: string | null; "urls": Array<string>; "username"?: string | null };
+
 export type Input = { "enabled": boolean; "external_ids": Record<string, string>; "name": string; "recording": Recording } & ({ "source": "rtsp"; "streams": { "main": string; "sub"?: string | null } } | { "source": "matter"; "streams": { "node_id": string } });
 
 export type Line = { "camera_id"?: string | null; "level": string; "message": string; "target": string };
+
+export type LiveEnd = "source_unreachable" | "source_auth_failed" | "source_timeout" | "source_protocol_error" | "source_ended" | "source_not_live" | "invalid_sdp" | "no_video_track" | "shutting_down" | "internal_error" | "peer_closed" | "session_closed" | "stream_deleted" | "stream_changed" | "worker_crashed" | "ice_failed" | "video_codec_unsupported";
 
 export type LogLevel = "off" | "error" | "warn" | "info" | "debug" | "trace";
 
@@ -28,7 +32,7 @@ export type Login = { "password": string; "username": string; "token"?: never } 
 
 export type Mode = "off" | "events" | "continuous";
 
-export type Output = { "id": string; "token": string } | Array<TokenInfo> | ServerInfo | Array<Camera> | Camera | Array<Line> | Array<HealthItem> | Record<string, never>;
+export type Output = { "id": string; "token": string } | Array<TokenInfo> | ServerInfo | Array<Camera> | Camera | Array<Line> | Array<HealthItem> | { "session_id": string } | Record<string, never>;
 
 export type Owner = "local" | "home_assistant";
 
@@ -36,7 +40,7 @@ export type Recording = { "mode": Mode; "pre_roll": number; "streams": Array<Str
 
 export type Reply = { "message_id": string; "result": Output } | { "details": string; "error_code": Code; "message_id": string };
 
-export type Request = { "message_id": string } & ({ "args": Login; "command": "auth/login" } | { "args": { "home_assistant"?: boolean; "name": string }; "command": "auth/token_create" } | { "args": Record<string, never>; "command": "auth/tokens_list" } | { "args": { "id": string }; "command": "auth/token_revoke" } | { "args": Record<string, never>; "command": "health/get" } | { "args": Record<string, never>; "command": "server/info" } | { "args": Record<string, never>; "command": "subscribe_events" } | { "args": Record<string, never>; "command": "cameras/list" } | { "args": { "id": string }; "command": "cameras/get" } | { "args": { "camera": Input; "credentials"?: Credentials | null }; "command": "cameras/add" } | { "args": Edit; "command": "cameras/update" } | { "args": { "id": string }; "command": "cameras/remove" } | { "args": { "level": LogLevel; "overrides"?: LogOverrides }; "command": "logs/set_level" } | { "args": Record<string, never>; "command": "logs/get" });
+export type Request = { "message_id": string } & ({ "args": Login; "command": "auth/login" } | { "args": { "home_assistant"?: boolean; "name": string }; "command": "auth/token_create" } | { "args": Record<string, never>; "command": "auth/tokens_list" } | { "args": { "id": string }; "command": "auth/token_revoke" } | { "args": Record<string, never>; "command": "health/get" } | { "args": Record<string, never>; "command": "server/info" } | { "args": Record<string, never>; "command": "subscribe_events" } | { "args": Record<string, never>; "command": "cameras/list" } | { "args": { "id": string }; "command": "cameras/get" } | { "args": { "camera": Input; "credentials"?: Credentials | null }; "command": "cameras/add" } | { "args": Edit; "command": "cameras/update" } | { "args": { "id": string }; "command": "cameras/remove" } | { "args": { "camera_id": string; "ice_servers"?: Array<IceServer> | null; "sdp": string }; "command": "live/offer" } | { "args": { "candidate": string; "sdp_mid"?: string | null; "sdp_mline_index"?: number | null; "session_id": string }; "command": "live/candidate" } | { "args": { "session_id": string }; "command": "live/close" } | { "args": { "level": LogLevel; "overrides"?: LogOverrides }; "command": "logs/set_level" } | { "args": Record<string, never>; "command": "logs/get" });
 
 export type ServerInfo = { "min_supported_schema_version": number; "schema_version": number; "server_id": string; "server_version": string };
 

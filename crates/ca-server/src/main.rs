@@ -35,6 +35,7 @@ mod config;
 mod ctl;
 mod demand;
 mod health;
+mod live;
 mod logging;
 
 /// Parses the command line and dispatches. Exit code 0 on a clean stop, 1
@@ -552,6 +553,7 @@ fn run_core(
         move |health| {
             logging::collect()?;
             let state = ca_public::Health::default();
+            let (live, live_requests) = ca_public::Live::channel();
             let (api, retained) = match public.zip(info) {
                 Some((listener, hello)) => (
                     Some(ca_public::prepare(
@@ -559,8 +561,8 @@ fn run_core(
                         hello,
                         registry,
                         state.clone(),
-                        settings.ingress_peer,
-                        settings.ingress_origin,
+                        live,
+                        settings.ingress,
                     )?),
                     None,
                 ),
@@ -569,9 +571,14 @@ fn run_core(
             Ok(async move {
                 // Keep the demand publisher alive even without a TCP listener.
                 let _registry = retained;
-                let follow = demand::follow(socket, demand);
+                let follow = demand::follow(socket.clone(), demand);
                 if let Some(api) = api {
-                    tokio::join!(follow, api, health::run(state, health, main_memory, parent));
+                    tokio::join!(
+                        follow,
+                        api,
+                        health::run(state, health, main_memory, parent),
+                        live::run(socket, live_requests)
+                    );
                 } else {
                     follow.await;
                 }

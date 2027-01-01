@@ -28,6 +28,7 @@ fn stored(
         identity: None,
         auth: Arc::new(auth),
         health: Health::default(),
+        live: Live::channel().0,
         ingress: false,
         ingress_origin: None,
         info: ServerInfo::load(None).unwrap(),
@@ -144,6 +145,9 @@ async fn anonymous_clients_only_get_server_info() {
         "health/get",
         "logs/get",
         "logs/set_level",
+        "live/offer",
+        "live/candidate",
+        "live/close",
         "auth/tokens_list",
         "auth/login",
     ] {
@@ -153,10 +157,12 @@ async fn anonymous_clients_only_get_server_info() {
             call(
                 &mut client,
                 command,
-                if command == "logs/set_level" {
-                    json!({"level":"debug"})
-                } else {
-                    json!({})
+                match command {
+                    "logs/set_level" => json!({"level":"debug"}),
+                    "live/offer" => json!({"camera_id":"front","sdp":"v=0"}),
+                    "live/candidate" => json!({"session_id":"front","candidate":""}),
+                    "live/close" => json!({"session_id":"front"}),
+                    _ => json!({}),
                 }
             )
             .await["error_code"],
@@ -963,8 +969,16 @@ async fn revocation_after_poll_blocks_log_reads_and_queued_events() {
     s.auth.active.send_replace(vec![]);
     assert!(s.admit_event(queued).is_none());
     assert!(s.authorized_read(|| panic!("revoked read")).is_none());
+    let mut viewer = Viewer::new(s.live.clone());
     let command = r#"{"message_id":"1","command":"logs/get","args":{}}"#;
-    let reply = dispatch(&mut s, command, &mut None, "127.0.0.1".parse().unwrap()).await;
+    let reply = dispatch(
+        &mut s,
+        command,
+        &mut None,
+        &mut viewer,
+        "127.0.0.1".parse().unwrap(),
+    )
+    .await;
     assert!(matches!(
         reply,
         Reply::Failure {
@@ -1137,4 +1151,367 @@ fn log_policy_rejects_unknown_parts_and_free_form_filters() {
         serde_json::from_value(json!({"worker":"trace","core":"error"})).unwrap();
     assert_eq!(args.encode(LogLevel::Warn), 194);
     assert_eq!(LogOverrides::default().encode(LogLevel::Info), 130);
+}
+
+/// A signed-in socket, the ID of a camera it added and the live requests.
+async fn viewing() -> (
+    Services,
+    Client,
+    Value,
+    tokio::sync::mpsc::UnboundedReceiver<LiveRequest>,
+) {
+    let (live, requests) = Live::channel();
+    let s = Services {
+        live,
+        ..services(Some(Owner::Local))
+    };
+    let mut ws = connect(s.clone()).await;
+    read(&mut ws).await;
+    let camera = json!({"name":"front","source":"rtsp","streams":{"main":"rtsp://cam/front"},"recording":{"mode":"off","streams":["main"],"pre_roll":0},"enabled":true,"external_ids":{}});
+    let added = call(&mut ws, "cameras/add", json!({"camera":camera})).await;
+    (s, ws, added["result"]["id"].clone(), requests)
+}
+
+/// Offers, accepts the offer as the live service and returns the session.
+async fn offer(
+    ws: &mut Client,
+    camera: &Value,
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<LiveRequest>,
+) -> (String, broadcast::Sender<Event>) {
+    let accept = async {
+        let Some(LiveRequest::Offer {
+            session_id,
+            stream_id,
+            events,
+            reply,
+            ..
+        }) = requests.recv().await
+        else {
+            panic!("no offer");
+        };
+        assert_eq!(stream_id, format!("{}.main", camera.as_str().unwrap()));
+        reply.send(Ok(())).unwrap();
+        (session_id, events)
+    };
+    let args = json!({"camera_id":camera,"sdp":"v=0"});
+    let (reply, accepted) = tokio::join!(call(ws, "live/offer", args), accept);
+    assert_eq!(reply["result"], json!({"session_id":accepted.0}));
+    accepted
+}
+
+async fn closed(
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<LiveRequest>,
+) -> Option<String> {
+    match timeout(Duration::from_secs(3), requests.recv())
+        .await
+        .expect("no live request")
+    {
+        Some(LiveRequest::Close { session_id }) => Some(session_id),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn live_session_passes_signalling_between_its_socket_and_the_service() {
+    let (_s, mut ws, camera, mut requests) = viewing().await;
+    let servers = json!([{"urls":["turn:relay.example"],"username":"user","credential":"secret"}]);
+    let args = json!({"camera_id":camera,"sdp":"v=0 offer","ice_servers":servers});
+    let service = async {
+        let Some(LiveRequest::Offer {
+            session_id,
+            sdp,
+            ice_servers,
+            events,
+            reply,
+            ..
+        }) = requests.recv().await
+        else {
+            panic!("no offer");
+        };
+        assert_eq!(sdp, "v=0 offer");
+        let server = ice_servers.unwrap().remove(0);
+        assert_eq!(server.urls, ["turn:relay.example"]);
+        assert_eq!(server.username.as_deref(), Some("user"));
+        assert_eq!(server.credential.as_deref(), Some("secret"));
+        // Events queued with the reply must still follow it.
+        reply.send(Ok(())).unwrap();
+        for event in [
+            Event::LiveAnswer {
+                session_id: session_id.clone(),
+                sdp: "v=0 answer".into(),
+            },
+            Event::LiveCandidate {
+                session_id: session_id.clone(),
+                candidate: String::new(),
+                sdp_mid: Some("0".into()),
+                sdp_mline_index: None,
+            },
+        ] {
+            assert!(events.send(event).is_ok());
+        }
+        (session_id, events)
+    };
+    let (reply, (id, events)) = tokio::join!(call(&mut ws, "live/offer", args), service);
+    assert_eq!(reply["result"], json!({"session_id":id}));
+    assert_eq!(
+        read(&mut ws).await,
+        json!({"event":"live_answer","data":{"session_id":id,"sdp":"v=0 answer"}})
+    );
+    assert_eq!(
+        read(&mut ws).await,
+        json!({"event":"live_candidate","data":{"session_id":id,"candidate":"","sdp_mid":"0"}})
+    );
+
+    let args = json!({"session_id":id,"candidate":"candidate:1","sdp_mid":"0","sdp_mline_index":0});
+    let service = async {
+        let Some(LiveRequest::Candidate {
+            session_id,
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+            reply,
+        }) = requests.recv().await
+        else {
+            panic!("no candidate");
+        };
+        assert_eq!(session_id, id);
+        assert_eq!(candidate, "candidate:1");
+        assert_eq!(sdp_mid.as_deref(), Some("0"));
+        assert_eq!(sdp_mline_index, Some(0));
+        reply.send(Ok(())).unwrap();
+    };
+    let (reply, ()) = tokio::join!(call(&mut ws, "live/candidate", args), service);
+    assert_eq!(reply["result"], json!({}));
+
+    let end = Event::LiveClosed {
+        session_id: id.clone(),
+        code: LiveEnd::SourceUnreachable,
+        details: "connection refused".into(),
+    };
+    assert!(events.send(end).is_ok());
+    assert_eq!(
+        read(&mut ws).await,
+        json!({"event":"live_closed","data":{"session_id":id,"code":"source_unreachable","details":"connection refused"}})
+    );
+    // The session is over, so nothing is left to close.
+    assert_eq!(
+        call(&mut ws, "live/close", json!({"session_id":id})).await["error_code"],
+        "not_found"
+    );
+    drop(ws);
+    assert!(
+        timeout(Duration::from_millis(100), requests.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn live_session_belongs_to_the_connection_that_opened_it() {
+    let (s, mut ws, camera, mut requests) = viewing().await;
+    let (id, _events) = offer(&mut ws, &camera, &mut requests).await;
+    let mut other = connect(s).await;
+    read(&mut other).await;
+    for (command, args) in [
+        (
+            "live/candidate",
+            json!({"session_id":id,"candidate":"candidate:1"}),
+        ),
+        ("live/close", json!({"session_id":id})),
+    ] {
+        assert_eq!(
+            call(&mut other, command, args).await["error_code"],
+            "not_found"
+        );
+    }
+    drop(other);
+    assert!(requests.try_recv().is_err());
+    // Losing the connection ends its own sessions.
+    let (second, _events) = offer(&mut ws, &camera, &mut requests).await;
+    drop(ws);
+    let mut ended = [
+        closed(&mut requests).await.unwrap(),
+        closed(&mut requests).await.unwrap(),
+    ];
+    ended.sort();
+    let mut expected = [id, second];
+    expected.sort();
+    assert_eq!(ended, expected);
+}
+
+#[tokio::test]
+async fn live_close_ends_the_session_and_drops_its_queued_events() {
+    let (_s, mut ws, camera, mut requests) = viewing().await;
+    let (id, events) = offer(&mut ws, &camera, &mut requests).await;
+    assert_eq!(
+        call(&mut ws, "live/close", json!({"session_id":id})).await["result"],
+        json!({})
+    );
+    assert_eq!(closed(&mut requests).await, Some(id.clone()));
+    let late = Event::LiveAnswer {
+        session_id: id,
+        sdp: "late".into(),
+    };
+    assert!(events.send(late).is_ok());
+    assert!(call(&mut ws, "server/info", json!({})).await["result"].is_object());
+}
+
+#[tokio::test]
+async fn live_offer_errors_name_the_camera_the_stream_or_the_limit() {
+    let (_s, mut ws, camera, mut requests) = viewing().await;
+    let unknown = call(
+        &mut ws,
+        "live/offer",
+        json!({"camera_id":"none","sdp":"v=0"}),
+    )
+    .await;
+    assert_eq!(unknown["error_code"], "not_found");
+    assert_eq!(unknown["details"], "Camera not found");
+    let base = json!({"name":"other","recording":{"mode":"off","streams":["main"],"pre_roll":0},"external_ids":{}});
+    for (source, streams, enabled) in [
+        ("rtsp", json!({"main":"rtsp://cam/disabled"}), false),
+        ("matter", json!({"node_id":"1"}), true),
+    ] {
+        let mut input = base.clone();
+        input["source"] = json!(source);
+        input["streams"] = streams;
+        input["enabled"] = json!(enabled);
+        let added = call(&mut ws, "cameras/add", json!({"camera":input})).await;
+        let args = json!({"camera_id":added["result"]["id"],"sdp":"v=0"});
+        let reply = call(&mut ws, "live/offer", args).await;
+        assert_eq!(reply["error_code"], "stream_unavailable", "{source}");
+    }
+    assert!(requests.try_recv().is_err());
+
+    for (answer, code, details) in [
+        (Some(Code::LimitReached), "limit_reached", "Too many"),
+        (
+            Some(Code::InvalidRequest),
+            "invalid_request",
+            "Invalid offer",
+        ),
+        (Some(Code::NotFound), "not_found", "no live session"),
+        (Some(Code::InternalError), "internal_error", "failed"),
+        (None, "stream_unavailable", "no live stream"),
+    ] {
+        let service = async {
+            let Some(LiveRequest::Offer { reply, .. }) = requests.recv().await else {
+                panic!("no offer");
+            };
+            if let Some(answer) = answer {
+                reply.send(Err(answer)).unwrap();
+            }
+        };
+        let args = json!({"camera_id":camera,"sdp":"v=0"});
+        let (reply, ()) = tokio::join!(call(&mut ws, "live/offer", args), service);
+        assert_eq!(reply["error_code"], code);
+        assert!(reply["details"].as_str().unwrap().contains(details));
+    }
+    // A refused offer leaves no session to close.
+    drop(ws);
+    assert!(
+        timeout(Duration::from_millis(100), requests.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn live_events_end_a_connection_that_missed_some() {
+    let (_s, mut ws, camera, mut requests) = viewing().await;
+    let (id, events) = offer(&mut ws, &camera, &mut requests).await;
+    // Queued without yielding, so the socket cannot keep up.
+    for _ in 0..1000 {
+        let session_id = id.clone();
+        let sdp = String::new();
+        assert!(events.send(Event::LiveAnswer { session_id, sdp }).is_ok());
+    }
+    let frame = timeout(Duration::from_secs(3), ws.next()).await.unwrap();
+    assert!(!matches!(frame, Some(Ok(Frame::Text(_)))));
+    assert_eq!(closed(&mut requests).await, Some(id));
+}
+
+#[tokio::test]
+async fn revoked_token_cannot_start_live_view_and_ends_its_sessions() {
+    let (service, mut requests) = Live::channel();
+    let mut s = services(Some(Owner::Local));
+    s.live = service;
+    s.identity.as_mut().unwrap().token = Some("session".into());
+    s.auth.active.send_replace(vec!["session".into()]);
+    let mut ws = connect(s.clone()).await;
+    read(&mut ws).await;
+    let camera = json!({"name":"front","source":"rtsp","streams":{"main":"rtsp://cam/front"},"recording":{"mode":"off","streams":["main"],"pre_roll":0},"enabled":true,"external_ids":{}});
+    let added = call(&mut ws, "cameras/add", json!({"camera":camera})).await;
+    let (id, _events) = offer(&mut ws, &added["result"]["id"], &mut requests).await;
+    s.auth.active.send_replace(vec![]);
+    assert_eq!(closed(&mut requests).await, Some(id));
+
+    let mut viewer = Viewer::new(s.live.clone());
+    let command = Command::LiveOffer {
+        camera_id: added["result"]["id"].as_str().unwrap().into(),
+        sdp: "v=0".into(),
+        ice_servers: None,
+    };
+    let refused = timeout(Duration::from_secs(3), live(&s, &mut viewer, command)).await;
+    assert!(matches!(refused, Ok(Err((Code::Unauthorized, _)))));
+}
+
+#[tokio::test]
+async fn token_revoked_while_an_offer_waits_for_the_registry_starts_no_session() {
+    let (service, mut requests) = Live::channel();
+    let mut s = services(Some(Owner::Local));
+    s.live = service;
+    s.identity.as_mut().unwrap().token = Some("session".into());
+    s.auth.active.send_replace(vec!["session".into()]);
+    let mut viewer = Viewer::new(s.live.clone());
+    let command = Command::LiveOffer {
+        camera_id: "front".into(),
+        sdp: "v=0".into(),
+        ice_servers: None,
+    };
+    let registry = s.registry.clone();
+    let locked = registry.lock().unwrap();
+    let mut pending = std::pin::pin!(live(&s, &mut viewer, command));
+    // Passes the check on entry, then waits for the registry.
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(pending.as_mut().poll(&mut context).is_pending());
+    s.auth.active.send_replace(vec![]);
+    drop(locked);
+    assert!(matches!(pending.await, Err((Code::Unauthorized, _))));
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_requests_wait_ten_seconds_for_a_reply_and_close_an_unanswered_offer() {
+    let (service, mut requests) = Live::channel();
+    let mut viewer = Viewer::new(service);
+    let asked = tokio::time::Instant::now();
+    let unanswered = viewer.offer("front.main".into(), "v=0".into(), None).await;
+    assert!(matches!(unanswered, Err(Code::StreamUnavailable)));
+    assert_eq!(asked.elapsed(), Duration::from_secs(10));
+    // The service can still open the session, so it is told to end it.
+    let Some(LiveRequest::Offer {
+        session_id,
+        reply: _unanswered,
+        ..
+    }) = requests.recv().await
+    else {
+        panic!("no offer");
+    };
+    assert_eq!(closed(&mut requests).await, Some(session_id));
+
+    let accept = async {
+        let Some(LiveRequest::Offer { reply, .. }) = requests.recv().await else {
+            panic!("no offer");
+        };
+        reply.send(Ok(())).unwrap();
+    };
+    let offered = viewer.offer("front.main".into(), "v=0".into(), None);
+    let (session_id, ()) = tokio::join!(offered, accept);
+    let asked = tokio::time::Instant::now();
+    let unanswered = viewer
+        .candidate(session_id.unwrap(), "candidate:1".into(), None, None)
+        .await;
+    assert!(matches!(unanswered, Err(Code::StreamUnavailable)));
+    assert_eq!(asked.elapsed(), Duration::from_secs(10));
 }

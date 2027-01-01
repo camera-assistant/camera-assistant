@@ -467,3 +467,27 @@ fn matter_ids_remain_numeric_on_disk_and_exact_on_restart() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn live_view_plays_the_main_stream_that_the_supervisor_knows() {
+    let (tx, rx) = mpsc::channel();
+    let mut registry = Registry::open(None, false, LIMITS, move |d| tx.send(d).unwrap()).unwrap();
+    let camera = registry.add(Owner::Local, input(), None).unwrap();
+    let id = camera.id();
+    let main = rx.recv().unwrap().swap_remove(0);
+    assert!(main.address.ends_with("/main"));
+    assert_eq!(registry.live_stream(id).unwrap(), Some(main.stream_id));
+    let disabled = Input {
+        enabled: false,
+        ..input()
+    };
+    registry.update(Owner::Local, id, disabled, None).unwrap();
+    assert_eq!(registry.live_stream(id).unwrap(), None);
+    let matter = Input {
+        source: Source::Matter { node_id: 42 },
+        ..input()
+    };
+    registry.update(Owner::Local, id, matter, None).unwrap();
+    assert_eq!(registry.live_stream(id).unwrap(), None);
+    assert!(matches!(registry.live_stream("none"), Err(Error::Missing)));
+}

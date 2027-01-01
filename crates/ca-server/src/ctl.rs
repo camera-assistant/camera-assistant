@@ -670,7 +670,7 @@ impl Client {
     }
 
     /// Sends `command` with an id, returning the id.
-    async fn send(&mut self, mut command: Value) -> anyhow::Result<u64> {
+    pub(crate) async fn send(&mut self, mut command: Value) -> anyhow::Result<u64> {
         let object = command
             .as_object_mut()
             .context("a command is a JSON object")?;

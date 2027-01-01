@@ -237,10 +237,8 @@ fn rust_log_filter(value: Option<&OsStr>) -> Result<Option<String>, IgnoredRustL
 pub(crate) struct Settings {
     /// Optional public listener.
     pub(crate) api_listen: Option<SocketAddr>,
-    /// Trusted Supervisor ingress source, disabled by default.
-    pub(crate) ingress_peer: Option<std::net::IpAddr>,
-    /// Exact browser origin required for ingress WebSocket login.
-    pub(crate) ingress_origin: Option<ca_public::IngressOrigin>,
+    /// Supervisor ingress, disabled by default.
+    pub(crate) ingress: ca_public::Ingress,
     /// Optional persistent state.
     pub(crate) data_dir: Option<PathBuf>,
     /// For `ca-sandbox`.
@@ -986,13 +984,15 @@ pub(crate) fn load(
 
     let settings = Settings {
         api_listen,
-        ingress_origin: r.ingress_origin(args, file.ingress_origin),
-        ingress_peer: r.pick_required(
-            "ingress_peer",
-            "ingress_peer",
-            args.ingress_peer,
-            file.ingress_peer,
-        ),
+        ingress: ca_public::Ingress {
+            origin: r.ingress_origin(args, file.ingress_origin),
+            peer: r.pick_required(
+                "ingress_peer",
+                "ingress_peer",
+                args.ingress_peer,
+                file.ingress_peer,
+            ),
+        },
         data_dir,
         sandbox: SandboxConfig {
             #[cfg(coverage)]
@@ -1545,8 +1545,8 @@ mod tests {
             ("/data".into(), Source::Flag)
         );
         assert_eq!(settings.api_listen, None);
-        assert_eq!(settings.ingress_peer, None);
-        assert!(settings.ingress_origin.is_none());
+        assert_eq!(settings.ingress.peer, None);
+        assert!(settings.ingress.origin.is_none());
         let (enabled, _) = resolve(&[
             "ca-server",
             "serve",
@@ -1562,10 +1562,10 @@ mod tests {
         .unwrap();
         assert_eq!(enabled.api_listen, Some("127.0.0.1:0".parse().unwrap()));
         assert_eq!(
-            enabled.ingress_origin.unwrap().to_string(),
+            enabled.ingress.origin.unwrap().to_string(),
             "https://ha.example:8123"
         );
-        assert_eq!(enabled.ingress_peer, Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(enabled.ingress.peer, Some("192.0.2.1".parse().unwrap()));
     }
 
     #[test]

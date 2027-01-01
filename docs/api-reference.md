@@ -51,6 +51,9 @@ For `auth/login`, send a username and password or a token. Only trusted
 | `cameras/add` | `{ "camera": Input; "credentials"?: Credentials \| null }` | Camera with assigned ID and owner |
 | `cameras/update` | `Edit` | Camera on replacement, {} otherwise |
 | `cameras/remove` | `{ "id": string }` | {} |
+| `live/offer` | `{ "camera_id": string; "ice_servers"?: Array<IceServer> \| null; "sdp": string }` | { session_id: string } (the answer follows as an event) |
+| `live/candidate` | `{ "candidate": string; "sdp_mid"?: string \| null; "sdp_mline_index"?: number \| null; "session_id": string }` | {} |
+| `live/close` | `{ "session_id": string }` | {} |
 | `logs/set_level` | `{ "level": LogLevel; "overrides"?: LogOverrides }` | {} |
 | `logs/get` | `{}` | Line[] (up to 256 entries, oldest first) |
 
@@ -58,6 +61,8 @@ For `auth/login`, send a username and password or a token. Only trusted
 
 After `subscribe_events`, events can arrive between replies. They have no
 `message_id`. Fetch added or updated records with `cameras/get` using `data.id`.
+The `live_*` events need no subscription. They go only to the connection that
+sent the offer. See [live view](public-api.md#live-view).
 
 | event | data |
 | --- | --- |
@@ -65,6 +70,9 @@ After `subscribe_events`, events can arrive between replies. They have no
 | `camera_added` | `{ "id": string }` |
 | `camera_updated` | `{ "id": string }` |
 | `camera_removed` | `{ "id": string }` |
+| `live_answer` | `{ "sdp": string; "session_id": string }` |
+| `live_candidate` | `{ "candidate": string; "sdp_mid"?: string \| null; "sdp_mline_index"?: number \| null; "session_id": string }` |
+| `live_closed` | `{ "code": LiveEnd; "details": string; "session_id": string }` |
 
 ## Types
 
@@ -74,19 +82,21 @@ constraints such as the decimal string representation of Matter node IDs.
 | Type | Shape |
 | --- | --- |
 | `Camera` | `{ "enabled": boolean; "external_ids": Record<string, string>; "id": string; "name": string; "owner": Owner; "recording": Recording } & ({ "source": "rtsp"; "streams": { "main": string; "sub"?: string \| null } } \| { "source": "matter"; "streams": { "node_id": string } })` |
-| `Code` | `"invalid_request" \| "unauthorized" \| "forbidden" \| "not_found" \| "conflict" \| "read_only" \| "internal_error"` |
+| `Code` | `"invalid_request" \| "unauthorized" \| "forbidden" \| "not_found" \| "conflict" \| "read_only" \| "internal_error" \| "stream_unavailable" \| "limit_reached"` |
 | `Confirm` | `"yes"` |
 | `Credentials` | `{ "password": string; "username": string }` |
 | `Edit` | `{ "camera": Input; "credentials"?: Credentials \| null; "id": string } \| { "id": string; "recording": Recording } \| { "clear_credentials": Confirm; "id": string }` |
 | `HealthItem` | `{ "key": string; "message": string; "numbers"?: Record<string, number>; "state": HealthState }` |
 | `HealthState` | `"ok" \| "warning" \| "error"` |
+| `IceServer` | `{ "credential"?: string \| null; "urls": Array<string>; "username"?: string \| null }` |
 | `Input` | `{ "enabled": boolean; "external_ids": Record<string, string>; "name": string; "recording": Recording } & ({ "source": "rtsp"; "streams": { "main": string; "sub"?: string \| null } } \| { "source": "matter"; "streams": { "node_id": string } })` |
 | `Line` | `{ "camera_id"?: string \| null; "level": string; "message": string; "target": string }` |
+| `LiveEnd` | `"source_unreachable" \| "source_auth_failed" \| "source_timeout" \| "source_protocol_error" \| "source_ended" \| "source_not_live" \| "invalid_sdp" \| "no_video_track" \| "shutting_down" \| "internal_error" \| "peer_closed" \| "session_closed" \| "stream_deleted" \| "stream_changed" \| "worker_crashed" \| "ice_failed" \| "video_codec_unsupported"` |
 | `LogLevel` | `"off" \| "error" \| "warn" \| "info" \| "debug" \| "trace"` |
 | `LogOverrides` | `{ "core"?: LogLevel \| null; "supervisor"?: LogLevel \| null; "worker"?: LogLevel \| null }` |
 | `Login` | `{ "password": string; "username": string; "token"?: never } \| { "token": string; "password"?: never; "username"?: never } \| {}` |
 | `Mode` | `"off" \| "events" \| "continuous"` |
-| `Output` | `{ "id": string; "token": string } \| Array<TokenInfo> \| ServerInfo \| Array<Camera> \| Camera \| Array<Line> \| Array<HealthItem> \| {}` |
+| `Output` | `{ "id": string; "token": string } \| Array<TokenInfo> \| ServerInfo \| Array<Camera> \| Camera \| Array<Line> \| Array<HealthItem> \| { "session_id": string } \| {}` |
 | `Owner` | `"local" \| "home_assistant"` |
 | `Recording` | `{ "mode": Mode; "pre_roll": number; "streams": Array<Stream> }` |
 | `Reply` | `{ "message_id": string; "result": Output } \| { "details": string; "error_code": Code; "message_id": string }` |
